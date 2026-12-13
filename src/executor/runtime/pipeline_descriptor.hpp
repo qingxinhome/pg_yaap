@@ -90,6 +90,7 @@ enum class OpKind : uint8_t {
 	INDEX_ONLY_SCAN        = 21,
 	STREAMING_WINDOW       = 22,
 	RANGE_JOIN             = 23,
+	HEAP_FETCH             = 24,
 };
 
 enum ColumnSchemaFlags : uint8_t {
@@ -402,6 +403,33 @@ struct SeqScanTopNFilterSpec {
 	uint8_t                  enabled;             /* 1 iff TopN dynamic filter is attached */
 	uint8_t                  is_hash_agg_channel; /* 1 iff topn_channel_id points to HashAggSharedPayload */
 };
+
+/* Query-local physical Heap tuple locator packed into an INT64 DataChunk slot
+ * for cross-pipeline Top-N Late Materialization (`SeqScan -> TopN -> HeapFetch`).
+ * Bit layout (unsigned 64-bit, big-endian lexicographic on (part_idx, blkno, offnum)):
+ *   bits [63..48]: 16-bit leaf partition index (0 for non-partitioned relations)
+ *   bits [47..16]: 32-bit PostgreSQL BlockNumber
+ *   bits [15.. 0]: 16-bit PostgreSQL OffsetNumber */
+inline int64_t
+PackHeapRowRef(uint16_t part_idx, BlockNumber blkno, OffsetNumber offnum) noexcept
+{
+	const uint64_t u = (static_cast<uint64_t>(part_idx) << 48) |
+	                   (static_cast<uint64_t>(static_cast<uint32_t>(blkno)) << 16) |
+	                   static_cast<uint64_t>(static_cast<uint16_t>(offnum));
+	return static_cast<int64_t>(u);
+}
+
+inline void
+UnpackHeapRowRef(int64_t packed,
+                 uint16_t &out_part_idx,
+                 BlockNumber &out_blkno,
+                 OffsetNumber &out_offnum) noexcept
+{
+	const uint64_t u = static_cast<uint64_t>(packed);
+	out_part_idx = static_cast<uint16_t>(u >> 48);
+	out_blkno = static_cast<BlockNumber>((u >> 16) & UINT64_C(0xFFFFFFFF));
+	out_offnum = static_cast<OffsetNumber>(u & UINT64_C(0xFFFF));
+}
 
 struct HashJoinOpBody {
 	yaap::core::RelOffset                          left_key_layout;
@@ -818,11 +846,24 @@ struct SeqScanOpBody {
 	uint8_t                                    is_partitioned;
 	uint8_t                                    sample_mode;
 	uint8_t                                    sample_has_seed;
-	uint8_t                                    _sample_pad[2];
+	uint8_t                                    emit_rowref;
+	uint8_t                                    _sample_pad;
+	uint16_t                                   rowref_chunk_slot;
+	uint16_t                                   _rowref_pad;
 	uint32_t                                   sample_seed;
 	uint64_t                                   sample_cutoff;
 	SeqScanRuntimeFilterSpec                   runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
 	SeqScanTopNFilterSpec                      topn_filter;
+};
+
+struct HeapFetchOpBody {
+	Oid                                        relid;
+	uint32_t                                   n_partitions;
+	yaap::core::RelOffset                      fetch_schema;
+	yaap::core::RelSlice<SeqScanPartitionDesc> partitions;
+	uint16_t                                   rowref_chunk_slot;
+	uint8_t                                    is_partitioned;
+	uint8_t                                    _pad0;
 };
 
 enum class IndexKeyBoundKindDesc : uint8_t {
@@ -1191,6 +1232,7 @@ struct OpDescriptor {
 
 	union OpBodyUnion {
 		SeqScanOpBody      seq_scan;
+		HeapFetchOpBody    heap_fetch;
 		BitmapScanOpBody   bitmap_scan;
 		IndexScanOpBody    index_scan;
 		DummyScanOpBody    dummy_scan;

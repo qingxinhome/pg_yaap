@@ -1161,29 +1161,551 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 					out = std::move(child);
 					return true;
 				}
-				CompiledStream child;
-				if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
-					return false;
-				std::vector<SortKeyDesc> sort_keys;
-				if (!BuildFinalSortKeys(order,
-						&child.outputs,
-						child.cols,
-						child.schema,
-						sort_keys))
-					return false;
-				TupleDataLayoutSpec payload_layout;
-				if (!BuildColumnOnlyLayout(child.schema, payload_layout))
-					return false;
 				auto &arena = lctx.builder->arena();
-				const yaap::core::RelOffset payload_layout_off = PackTupleDataLayout(arena, payload_layout);
-				const auto sort_keys_slice = arena.AppendSlice(sort_keys.data(), sort_keys.size());
-				if (payload_layout_off.empty())
-					return false;
 				const uint64_t keep_rows_u64 = has_limit
 					? ((limit_offset <= UINT64_MAX - limit_count)
 						? (limit_count + limit_offset)
 						: UINT64_MAX)
 					: UINT64_MAX;
+
+				auto expr_is_deterministic_for_late_topn = [](const Expression *root) -> bool {
+					auto rec = [](auto &self, const Expression *e) -> bool {
+						if (e == nullptr)
+							return false;
+						switch (e->type)
+						{
+							case ExpressionType::BOUND_COLUMN_REF:
+							case ExpressionType::BOUND_CONSTANT:
+							case ExpressionType::BOUND_SQL_VALUE:
+							case ExpressionType::BOUND_PARAM:
+								return true;
+							case ExpressionType::BOUND_FUNCTION:
+							{
+								const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+								if (fn->winref != 0 || fn->filter_expr != nullptr ||
+								    !fn->bound_fn.properties.deterministic)
+									return false;
+								for (const auto &ch : fn->children)
+								{
+									if (!self(self, ch.get()))
+										return false;
+								}
+								return true;
+							}
+							case ExpressionType::BOUND_CAST:
+							{
+								const auto *cs = static_cast<const BoundCastExpression *>(e);
+								if (!cs->bound_fn.properties.deterministic)
+									return false;
+								return self(self, cs->child.get());
+							}
+							case ExpressionType::BOUND_CONJUNCTION:
+							{
+								const auto *cj = static_cast<const BoundConjunctionExpression *>(e);
+								for (const auto &ch : cj->children)
+								{
+									if (!self(self, ch.get()))
+										return false;
+								}
+								return true;
+							}
+							case ExpressionType::BOUND_CASE:
+							{
+								const auto *ce = static_cast<const BoundCaseExpression *>(e);
+								for (const auto &ck : ce->case_checks)
+								{
+									if (!self(self, ck.when_expr.get()) ||
+									    !self(self, ck.then_expr.get()))
+										return false;
+								}
+								return ce->else_expr == nullptr || self(self, ce->else_expr.get());
+							}
+							default:
+								return false;
+						}
+					};
+					return rec(rec, root);
+				};
+
+				auto collect_expr_col_refs = [](const Expression *root,
+				                                std::vector<const BoundColumnRefExpression *> &refs) {
+					auto rec = [&](auto &self, const Expression *e) -> void {
+						if (e == nullptr)
+							return;
+						switch (e->type)
+						{
+							case ExpressionType::BOUND_COLUMN_REF:
+								refs.push_back(static_cast<const BoundColumnRefExpression *>(e));
+								return;
+							case ExpressionType::BOUND_FUNCTION:
+							{
+								const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+								for (const auto &ch : fn->children)
+									self(self, ch.get());
+								return;
+							}
+							case ExpressionType::BOUND_CAST:
+								self(self, static_cast<const BoundCastExpression *>(e)->child.get());
+								return;
+							case ExpressionType::BOUND_CONJUNCTION:
+							{
+								const auto *cj = static_cast<const BoundConjunctionExpression *>(e);
+								for (const auto &ch : cj->children)
+									self(self, ch.get());
+								return;
+							}
+							case ExpressionType::BOUND_CASE:
+							{
+								const auto *ce = static_cast<const BoundCaseExpression *>(e);
+								for (const auto &ck : ce->case_checks)
+								{
+									self(self, ck.when_expr.get());
+									self(self, ck.then_expr.get());
+								}
+								self(self, ce->else_expr.get());
+								return;
+							}
+							default:
+								return;
+						}
+					};
+					rec(rec, root);
+				};
+
+				const PhysicalProjection *opt_proj =
+					(order.children[0] != nullptr &&
+					 order.children[0]->type == PhysicalOperatorType::PROJECTION)
+						? static_cast<const PhysicalProjection *>(order.children[0].get())
+						: nullptr;
+				bool peel_opt_proj = false;
+				if (!has_runtime_param && has_limit && limit_count > 0 &&
+				    keep_rows_u64 <= 4096 && opt_proj != nullptr &&
+				    opt_proj->children.size() == 1 && opt_proj->children[0] != nullptr &&
+				    opt_proj->select_list.size() == opt_proj->outputs.size() &&
+				    !opt_proj->select_list.empty())
+				{
+					const PhysicalOperator *cur = opt_proj->children[0].get();
+					while (cur != nullptr &&
+					       cur->type == PhysicalOperatorType::FILTER &&
+					       cur->children.size() == 1)
+						cur = cur->children[0].get();
+					if (cur != nullptr && cur->type == PhysicalOperatorType::TABLE_SCAN)
+					{
+						peel_opt_proj = true;
+						for (const Expression *pe : opt_proj->select_list)
+						{
+							if (!expr_is_deterministic_for_late_topn(pe))
+							{
+								peel_opt_proj = false;
+								break;
+							}
+						}
+					}
+				}
+
+				CompiledStream child;
+				if (peel_opt_proj)
+				{
+					if (!CompileOptimizerNode(*opt_proj->children[0], lctx, child) || !child.valid())
+						return false;
+				}
+				else
+				{
+					if (!CompileOptimizerNode(*order.children[0], lctx, child) || !child.valid())
+						return false;
+				}
+
+				std::vector<SortKeyDesc> sort_keys;
+				if (!peel_opt_proj)
+				{
+					if (!BuildFinalSortKeys(order,
+							&child.outputs,
+							child.cols,
+							child.schema,
+							sort_keys))
+						return false;
+				}
+
+				/* Cross-pipeline Top-N Late Materialization
+				 * (`SeqScan -> [Filter] -> [SortExprProj] -> TopN -> HeapFetch -> [PostProj]`):
+				 * When a bounded Top-N (`keep_rows <= 4096`) sits over a single Heap
+				 * `SEQ_SCAN` (with optional `FILTER` mid-ops and an optional deterministic
+				 * `PhysicalProjection`) and projects varlena/wide payload columns not
+				 * referenced by any filter or sort key, have `SEQ_SCAN` emit only the
+				 * eager columns + a packed 64-bit `HeapRowRef` into `TOP_N`, batch-fetch
+				 * deferred columns via `HEAP_FETCH` after `TOP_N`, and evaluate any
+				 * remaining targetlist expressions strictly on the final Top-N survivors. */
+				bool use_late_heap_fetch = false;
+				uint16_t late_rowref_slot = 0;
+				std::vector<ColumnSchema> late_eager_schema;
+				std::vector<ColumnSchema> late_topn_schema;
+				std::vector<ColumnSchema> late_deferred_schema;
+				std::vector<SortKeyDesc> late_topn_sort_keys;
+				bool has_pre_sort_proj = false;
+				yaap::core::ExprProgram pre_sort_prog;
+				if (!has_runtime_param && has_limit && limit_count > 0 &&
+				    keep_rows_u64 <= 4096 && !child.schema.empty() && !order.orders.empty() &&
+				    lctx.builder->MetaPipelineMembers(child.pipeline_id).size() == 1)
+				{
+					DraftPipeline &cand_pipe = lctx.builder->Pipeline(child.pipeline_id);
+					bool pipe_eligible = cand_pipe.has_source &&
+						cand_pipe.source.kind == pipeline::OpKind::SEQ_SCAN &&
+						cand_pipe.source.body.seq_scan.n_partitions <= 65534u &&
+						child.cols.size() == child.schema.size();
+					if (pipe_eligible)
+					{
+						for (const pipeline::OpDescriptor &mid : cand_pipe.ops)
+						{
+							if (mid.kind != pipeline::OpKind::FILTER)
+							{
+								pipe_eligible = false;
+								break;
+							}
+						}
+					}
+					if (pipe_eligible)
+					{
+						std::vector<uint8_t> slot_needed_early(kDataChunkMaxSlots, 0);
+						const void *arena_base = arena.MutableHeader<pipeline::CompiledPlanHeader>();
+						const uint32_t arena_bytes = static_cast<uint32_t>(arena.CurrentBytes());
+						for (const pipeline::OpDescriptor &mid : cand_pipe.ops)
+						{
+							const auto fprog = yaap::core::CompiledPlanArenaBuilder::BindExprProgramView(
+								arena_base, arena_bytes, mid.body.filter.program);
+							const auto steps = fprog.StepsView();
+							const auto extra_args = fprog.ExtraArgsView();
+							for (const auto &st : steps)
+							{
+								const uint8_t n_in = std::min<uint8_t>(st.n_args, yaap::core::kExprStepInlineArgs);
+								for (uint8_t k = 0; k < n_in; ++k)
+								{
+									const uint16_t s = st.inline_args[k].slot;
+									if (!yaap::core::IsExprScratchSlot(s) && s < kDataChunkMaxSlots)
+										slot_needed_early[s] = 1;
+								}
+								for (uint8_t k = yaap::core::kExprStepInlineArgs; k < st.n_args; ++k)
+								{
+									const size_t ea_idx = static_cast<size_t>(st.extra_args_offset) +
+										(k - yaap::core::kExprStepInlineArgs);
+									if (ea_idx < extra_args.size())
+									{
+										const uint16_t s = extra_args[ea_idx].slot;
+										if (!yaap::core::IsExprScratchSlot(s) && s < kDataChunkMaxSlots)
+											slot_needed_early[s] = 1;
+									}
+								}
+							}
+							for (const auto &ed : fprog.ExprsView())
+							{
+								if (ed.n_steps == 0 &&
+								    !yaap::core::IsExprScratchSlot(ed.output_slot) &&
+								    ed.output_slot < kDataChunkMaxSlots)
+									slot_needed_early[ed.output_slot] = 1;
+							}
+						}
+
+						auto lookup_scan_col_idx = [&](const BoundColumnRefExpression *cr) -> int32_t {
+							ColumnRef ref{};
+							const ColumnSchema *col = nullptr;
+							if (!LookupNamedExprInputColumn(
+									cr, &child.outputs, child.cols, child.schema, ref, col) ||
+							    col == nullptr)
+								return -1;
+							for (size_t ci = 0; ci < child.cols.size(); ++ci)
+							{
+								if (child.cols[ci] == ref)
+									return static_cast<int32_t>(ci);
+							}
+							return -1;
+						};
+
+						std::vector<uint8_t> col_needed_early(child.schema.size(), 0);
+						std::vector<uint8_t> col_needed_by_output(child.schema.size(), peel_opt_proj ? 0 : 1);
+
+						struct ResolvedOrderItem {
+							bool                  is_direct_scan_col = false;
+							uint16_t              scan_col_idx = UINT16_MAX;
+							uint16_t              pre_sort_idx = UINT16_MAX;
+							bool                  asc = true;
+							bool                  nulls_first = false;
+							Oid                   sort_coll = InvalidOid;
+						};
+						std::vector<ResolvedOrderItem> resolved_orders;
+						std::vector<ColumnSchema> pre_sort_schemas;
+						uint16_t next_slot = NextFreeSlot(child.schema);
+
+						if (!peel_opt_proj)
+						{
+							for (const SortKeyDesc &sk : sort_keys)
+							{
+								if (sk.col_idx >= child.schema.size())
+								{
+									pipe_eligible = false;
+									break;
+								}
+								col_needed_early[sk.col_idx] = 1;
+								if (child.schema[sk.col_idx].chunk_slot < kDataChunkMaxSlots)
+									slot_needed_early[child.schema[sk.col_idx].chunk_slot] = 1;
+								ResolvedOrderItem roi{};
+								roi.is_direct_scan_col = true;
+								roi.scan_col_idx = sk.col_idx;
+								roi.asc = sk.asc;
+								roi.nulls_first = sk.nulls_first;
+								roi.sort_coll = sk.collation_oid;
+								resolved_orders.push_back(roi);
+							}
+						}
+						else
+						{
+							for (Expression *pe : opt_proj->select_list)
+							{
+								std::vector<const BoundColumnRefExpression *> refs;
+								collect_expr_col_refs(pe, refs);
+								for (const auto *cr : refs)
+								{
+									const int32_t cidx = lookup_scan_col_idx(cr);
+									if (cidx < 0)
+									{
+										pipe_eligible = false;
+										break;
+									}
+									col_needed_by_output[static_cast<size_t>(cidx)] = 1;
+								}
+								if (!pipe_eligible)
+									break;
+							}
+
+							for (size_t oi = 0; pipe_eligible && oi < order.orders.size(); ++oi)
+							{
+								const auto *ord_ref =
+									dynamic_cast<const BoundColumnRefExpression *>(order.orders[oi]);
+								if (ord_ref == nullptr)
+								{
+									pipe_eligible = false;
+									break;
+								}
+								Expression *src_expr = nullptr;
+								for (size_t pi = 0; pi < opt_proj->outputs.size(); ++pi)
+								{
+									if (opt_proj->outputs[pi].binding == ord_ref->binding)
+									{
+										src_expr = opt_proj->select_list[pi];
+										break;
+									}
+								}
+								const bool asc = (oi < order.ascending.size()) ? order.ascending[oi] : true;
+								const bool nf = (oi < order.nulls_first.size()) ? order.nulls_first[oi] : false;
+
+								if (src_expr == nullptr)
+								{
+									const int32_t direct_idx = lookup_scan_col_idx(ord_ref);
+									if (direct_idx < 0)
+									{
+										pipe_eligible = false;
+										break;
+									}
+									const uint16_t sc_idx = static_cast<uint16_t>(direct_idx);
+									col_needed_early[sc_idx] = 1;
+									if (child.schema[sc_idx].chunk_slot < kDataChunkMaxSlots)
+										slot_needed_early[child.schema[sc_idx].chunk_slot] = 1;
+									ResolvedOrderItem roi{};
+									roi.is_direct_scan_col = true;
+									roi.scan_col_idx = sc_idx;
+									roi.asc = asc;
+									roi.nulls_first = nf;
+									roi.sort_coll = NormalizeSortCollationOid(
+										ord_ref->return_type, child.schema[sc_idx].logical_type);
+									resolved_orders.push_back(roi);
+									continue;
+								}
+
+								if (const auto *direct_cr =
+								        dynamic_cast<const BoundColumnRefExpression *>(src_expr))
+								{
+									const int32_t cidx = lookup_scan_col_idx(direct_cr);
+									if (cidx < 0)
+									{
+										pipe_eligible = false;
+										break;
+									}
+									const uint16_t sc_idx = static_cast<uint16_t>(cidx);
+									col_needed_early[sc_idx] = 1;
+									if (child.schema[sc_idx].chunk_slot < kDataChunkMaxSlots)
+										slot_needed_early[child.schema[sc_idx].chunk_slot] = 1;
+									ResolvedOrderItem roi{};
+									roi.is_direct_scan_col = true;
+									roi.scan_col_idx = sc_idx;
+									roi.asc = asc;
+									roi.nulls_first = nf;
+									roi.sort_coll = NormalizeSortCollationOid(
+										ord_ref->return_type, child.schema[sc_idx].logical_type);
+									resolved_orders.push_back(roi);
+								}
+								else
+								{
+									std::vector<const BoundColumnRefExpression *> refs;
+									collect_expr_col_refs(src_expr, refs);
+									for (const auto *cr : refs)
+									{
+										const int32_t cidx = lookup_scan_col_idx(cr);
+										if (cidx < 0)
+										{
+											pipe_eligible = false;
+											break;
+										}
+										const uint16_t sc_idx = static_cast<uint16_t>(cidx);
+										col_needed_early[sc_idx] = 1;
+										if (child.schema[sc_idx].chunk_slot < kDataChunkMaxSlots)
+											slot_needed_early[child.schema[sc_idx].chunk_slot] = 1;
+									}
+									if (!pipe_eligible)
+										break;
+
+									ExprCompileResult comp_res{};
+									ColumnSchema mapped{};
+									if (!CompileOptimizerExpr(
+											src_expr, pre_sort_prog, next_slot,
+											&child.outputs, child.cols, child.schema, nullptr,
+											comp_res, true,
+											lctx.runtime_resolver, lctx.runtime_param_binder) ||
+									    !MapProjectedExprSchema(
+											comp_res.type, lctx.type_registry, comp_res.slot, mapped))
+									{
+										pipe_eligible = false;
+										break;
+									}
+									mapped.src_attno = 0;
+									const uint16_t ps_idx = static_cast<uint16_t>(pre_sort_schemas.size());
+									pre_sort_schemas.push_back(mapped);
+									has_pre_sort_proj = true;
+
+									ResolvedOrderItem roi{};
+									roi.is_direct_scan_col = false;
+									roi.pre_sort_idx = ps_idx;
+									roi.asc = asc;
+									roi.nulls_first = nf;
+									roi.sort_coll = NormalizeSortCollationOid(
+										ord_ref->return_type, mapped.logical_type);
+									resolved_orders.push_back(roi);
+								}
+							}
+						}
+
+						uint32_t deferred_bytes = 0;
+						bool has_deferred_varlena = false;
+						std::vector<uint16_t> orig_to_narrow(child.schema.size(), UINT16_MAX);
+						if (pipe_eligible)
+						{
+							for (size_t i = 0; i < child.schema.size(); ++i)
+							{
+								const ColumnSchema &cs = child.schema[i];
+								if (cs.chunk_slot >= kDataChunkMaxSlots || cs.src_attno <= 0)
+								{
+									pipe_eligible = false;
+									break;
+								}
+								if (slot_needed_early[cs.chunk_slot] != 0)
+									col_needed_early[i] = 1;
+								if (col_needed_early[i] != 0)
+								{
+									orig_to_narrow[i] = static_cast<uint16_t>(late_eager_schema.size());
+									late_eager_schema.push_back(cs);
+								}
+								else if (col_needed_by_output[i] != 0)
+								{
+									late_deferred_schema.push_back(cs);
+									if (cs.storage_phys == yaap::core::PhysicalType::STRING ||
+									    pg_yaap::pipeline::ColumnSchemaIsDecimal(cs))
+									{
+										has_deferred_varlena = true;
+										deferred_bytes += 24u;
+									}
+									else
+									{
+										deferred_bytes += static_cast<uint32_t>(std::max<int16_t>(1, cs.typlen));
+									}
+								}
+							}
+						}
+
+						if (pipe_eligible && !late_deferred_schema.empty() &&
+						    (has_deferred_varlena || deferred_bytes >= 16u))
+						{
+							uint16_t rr_slot = next_slot;
+							if (rr_slot >= kDataChunkMaxSlots)
+								rr_slot = late_deferred_schema[0].chunk_slot;
+							ColumnSchema rr_cs{};
+							if (rr_slot < kDataChunkMaxSlots &&
+							    MapProjectedExprSchema(yaap::core::LogicalType::Bigint(),
+							                           lctx.type_registry,
+							                           rr_slot,
+							                           rr_cs))
+							{
+								rr_cs.src_attno = 0;
+								late_rowref_slot = rr_slot;
+								late_topn_schema = late_eager_schema;
+								const uint16_t pre_sort_base =
+									static_cast<uint16_t>(late_topn_schema.size());
+								for (const ColumnSchema &ps : pre_sort_schemas)
+									late_topn_schema.push_back(ps);
+								late_topn_schema.push_back(rr_cs);
+
+								late_topn_sort_keys.clear();
+								bool keys_ok = true;
+								for (const ResolvedOrderItem &roi : resolved_orders)
+								{
+									uint16_t target_idx = UINT16_MAX;
+									if (roi.is_direct_scan_col)
+									{
+										if (roi.scan_col_idx >= orig_to_narrow.size() ||
+										    orig_to_narrow[roi.scan_col_idx] == UINT16_MAX)
+										{
+											keys_ok = false;
+											break;
+										}
+										target_idx = orig_to_narrow[roi.scan_col_idx];
+									}
+									else
+									{
+										target_idx = static_cast<uint16_t>(pre_sort_base + roi.pre_sort_idx);
+									}
+									late_topn_sort_keys.push_back(
+										SortKeyDesc{roi.sort_coll, target_idx, roi.asc, roi.nulls_first, 0});
+								}
+								use_late_heap_fetch = keys_ok;
+							}
+						}
+					}
+				}
+
+				if (!use_late_heap_fetch && peel_opt_proj)
+				{
+					CompiledStream proj_stream;
+					if (!CompileProjectionFromStream(*opt_proj, lctx, child, proj_stream, 0) ||
+					    !proj_stream.valid())
+						return false;
+					child = std::move(proj_stream);
+					if (!BuildFinalSortKeys(order,
+							&child.outputs,
+							child.cols,
+							child.schema,
+							sort_keys))
+						return false;
+				}
+
+				const std::vector<ColumnSchema> &effective_topn_schema =
+					use_late_heap_fetch ? late_topn_schema : child.schema;
+				const std::vector<SortKeyDesc> &effective_sort_keys =
+					use_late_heap_fetch ? late_topn_sort_keys : sort_keys;
+
+				TupleDataLayoutSpec payload_layout;
+				if (!BuildColumnOnlyLayout(effective_topn_schema, payload_layout))
+					return false;
+				const yaap::core::RelOffset payload_layout_off = PackTupleDataLayout(arena, payload_layout);
+				const auto sort_keys_slice = arena.AppendSlice(
+					effective_sort_keys.data(), effective_sort_keys.size());
+				if (payload_layout_off.empty())
+					return false;
 				const uint64_t topn_fixed_bytes = (keep_rows_u64 <= 65536)
 					? (keep_rows_u64 * static_cast<uint64_t>(std::max<uint32_t>(1u, payload_layout.row_width)))
 					: UINT64_MAX;
@@ -1191,9 +1713,105 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 				    keep_rows_u64 <= 65536 && topn_fixed_bytes <= (8ULL * 1024ULL * 1024ULL))
 				{
 					const uint32_t keep_rows = static_cast<uint32_t>(keep_rows_u64);
-					const yaap::core::RelOffset input_schema_off = PackSchemaDescriptor(arena, child.schema);
+					const yaap::core::RelOffset input_schema_off =
+						PackSchemaDescriptor(arena, effective_topn_schema);
 					if (input_schema_off.empty())
 						return false;
+
+					if (use_late_heap_fetch)
+					{
+						const yaap::core::RelOffset eager_schema_off =
+							PackSchemaDescriptor(arena, late_eager_schema);
+						const yaap::core::RelOffset fetch_schema_off =
+							PackSchemaDescriptor(arena, late_deferred_schema);
+						if (eager_schema_off.empty() || fetch_schema_off.empty())
+							return false;
+
+						DraftPipeline &scan_pipe = lctx.builder->Pipeline(child.pipeline_id);
+						scan_pipe.source.body.seq_scan.output_schema = eager_schema_off;
+						scan_pipe.source.body.seq_scan.emit_rowref = 1;
+						scan_pipe.source.body.seq_scan.rowref_chunk_slot = late_rowref_slot;
+
+						if (has_pre_sort_proj)
+						{
+							pipeline::OpDescriptor pre_proj_desc{};
+							pre_proj_desc.kind = pipeline::OpKind::PROJECTION;
+							pre_proj_desc.body.project.program = arena.PackExprProgram(pre_sort_prog);
+							lctx.builder->AppendMidOp(child.pipeline_id, pre_proj_desc, false);
+						}
+
+						pipeline::OpDescriptor desc{};
+						desc.kind = pipeline::OpKind::TOP_N;
+						desc.body.top_n.input_schema = input_schema_off;
+						desc.body.top_n.layout = payload_layout_off;
+						desc.body.top_n.sort_keys = sort_keys_slice;
+						desc.body.top_n.n_sort_keys = static_cast<uint16_t>(effective_sort_keys.size());
+						desc.body.top_n.with_ties = limit.with_ties ? 1 : 0;
+						desc.body.top_n.max_rows = keep_rows;
+						desc.body.top_n.offset_rows = static_cast<uint32_t>(limit_offset);
+						const uint32_t producer_pid = child.pipeline_id;
+						child.pipeline_id = lctx.builder->EmitPipelineBreaker(producer_pid, desc);
+
+						const DraftPipeline &src_scan_pipe = lctx.builder->Pipeline(producer_pid);
+						pipeline::OpDescriptor fetch_desc{};
+						fetch_desc.kind = pipeline::OpKind::HEAP_FETCH;
+						fetch_desc.body.heap_fetch.relid = src_scan_pipe.source.body.seq_scan.relid;
+						fetch_desc.body.heap_fetch.n_partitions = src_scan_pipe.source.body.seq_scan.n_partitions;
+						fetch_desc.body.heap_fetch.fetch_schema = fetch_schema_off;
+						fetch_desc.body.heap_fetch.partitions = src_scan_pipe.source.body.seq_scan.partitions;
+						fetch_desc.body.heap_fetch.rowref_chunk_slot = late_rowref_slot;
+						fetch_desc.body.heap_fetch.is_partitioned = src_scan_pipe.source.body.seq_scan.is_partitioned;
+						lctx.builder->AppendMidOp(child.pipeline_id, fetch_desc, false);
+
+						/* Attach same-pipeline TopN dynamic cutoff filter to SEQ_SCAN as well. */
+						if (!effective_sort_keys.empty() &&
+						    effective_sort_keys[0].col_idx < late_topn_schema.size())
+						{
+							const ColumnSchema &lead_col = late_topn_schema[effective_sort_keys[0].col_idx];
+							const auto lead_bank = yaap::core::CanonicalBankType(lead_col.storage_phys);
+							const bool lead_supported =
+								!pg_yaap::pipeline::ColumnSchemaIsDecimal(lead_col) &&
+								!pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(lead_col) &&
+								(lead_bank == yaap::core::PhysicalType::INT8 ||
+								 lead_bank == yaap::core::PhysicalType::INT16 ||
+								 lead_bank == yaap::core::PhysicalType::INT32 ||
+								 lead_bank == yaap::core::PhysicalType::UINT32 ||
+								 lead_bank == yaap::core::PhysicalType::INT64 ||
+								 lead_bank == yaap::core::PhysicalType::FLOAT32 ||
+								 lead_bank == yaap::core::PhysicalType::FLOAT64);
+							DraftPipeline &src_pipe = lctx.builder->Pipeline(producer_pid);
+							if (lead_supported && lead_col.src_attno > 0 &&
+							    src_pipe.sink.shared_channel_id != pipeline::kInvalidRuntimeId)
+							{
+								auto &tf = src_pipe.source.body.seq_scan.topn_filter;
+								tf.topn_channel_id = src_pipe.sink.shared_channel_id;
+								tf.attno = static_cast<uint16_t>(lead_col.src_attno);
+								tf.storage_phys = lead_bank;
+								tf.asc = effective_sort_keys[0].asc ? 1 : 0;
+								tf.nulls_first = effective_sort_keys[0].nulls_first ? 1 : 0;
+								tf.has_null = (payload_layout.validity_width > 0) ? 1 : 0;
+								tf.enabled = 1;
+								tf.is_hash_agg_channel = 0;
+							}
+						}
+
+						if (peel_opt_proj)
+						{
+							CompiledStream proj_out;
+							if (!CompileProjectionFromStream(
+									*opt_proj, lctx, child, proj_out,
+									static_cast<uint16_t>(late_rowref_slot + 1u)) ||
+							    !proj_out.valid())
+								return false;
+							out = std::move(proj_out);
+						}
+						else
+						{
+							out = std::move(child);
+						}
+						return true;
+					}
+
 					pipeline::OpDescriptor desc{};
 					desc.kind = pipeline::OpKind::TOP_N;
 					desc.body.top_n.input_schema = input_schema_off;

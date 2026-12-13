@@ -51,6 +51,7 @@ public:
 	bool            runtime_filters_ready = false;
 	SeqScanReadStreamState read_stream_state{};
 	uint32_t        next_partition_idx = 0;
+	uint32_t        current_partition_idx = 0;
 	const int16_t  *attno_map = nullptr;
 	uint16_t        attno_map_len = 0;
 	bool            bernoulli_sample_active = false;
@@ -247,6 +248,12 @@ public:
 	void AttachTopNFilter(const TopNFilterBinding &tf) {
 		topn_filter_ = tf;
 	}
+	void SetRowRefOutput(bool enabled, uint16_t chunk_slot) {
+		emit_rowref_ = enabled;
+		rowref_chunk_slot_ = chunk_slot;
+	}
+	bool emit_rowref() const { return emit_rowref_; }
+	uint16_t rowref_chunk_slot() const { return rowref_chunk_slot_; }
 	void SetTableSample(TableSampleModeDesc mode, uint64_t cutoff, bool has_seed, uint32_t seed) {
 		sample_mode_ = mode;
 		sample_cutoff_ = cutoff;
@@ -274,6 +281,8 @@ private:
 	SeqScanRuntimeFilterDesc    runtime_filters_[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
 	uint8_t                     n_runtime_filters_ = 0;
 	TopNFilterBinding           topn_filter_{};
+	bool                        emit_rowref_ = false;
+	uint16_t                    rowref_chunk_slot_ = 0;
 	TableSampleModeDesc         sample_mode_ = TableSampleModeDesc::NONE;
 	bool                        sample_has_seed_ = false;
 	uint32_t                    sample_seed_ = 0;

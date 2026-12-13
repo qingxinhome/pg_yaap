@@ -361,12 +361,16 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
                              uint16_t n_filter_inputs,
                              TupleDesc tupdesc,
                              MemoryContext parent_mcxt,
-                             SeqScanLocalState &local)
+                             SeqScanLocalState &local,
+                             bool emit_rowref = false,
+                             uint16_t rowref_chunk_slot = 0)
 {
 	if (out_schema == nullptr || out_schema->n_columns == 0 ||
 	    filter_inputs == nullptr || n_filter_inputs == 0 ||
 	    n_filter_inputs > kDataChunkMaxSlots ||
 	    !local.filter_eval.initialized)
+		return false;
+	if (emit_rowref && rowref_chunk_slot >= kDataChunkMaxSlots)
 		return false;
 
 	local.single_pass_deform_program.reset();
@@ -376,7 +380,7 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 	if (n_proj > kDataChunkMaxSlots)
 		return false;
 
-	uint16_t max_proj_slot = 0;
+	uint16_t max_proj_slot = emit_rowref ? rowref_chunk_slot : 0;
 	for (uint16_t s = 0; s < n_proj; ++s)
 	{
 		if (out_schema->columns[s].chunk_slot >= kDataChunkMaxSlots)
@@ -389,6 +393,8 @@ BuildSinglePassDeformProgram(const SchemaDescriptor *out_schema,
 		kDataChunkMaxSlots,
 		static_cast<size_t>(max_proj_slot) + static_cast<size_t>(n_filter_inputs) + 1u);
 	std::vector<uint8_t> used_slots(used_slots_cap, 0);
+	if (emit_rowref)
+		used_slots[rowref_chunk_slot] = 1;
 	std::vector<uint16_t> slot_map(n_filter_inputs, 0);
 	local.single_pass_deform_program.reserve(static_cast<size_t>(n_proj) + n_filter_inputs);
 
@@ -1603,6 +1609,7 @@ ExecSeqScan::OpenNextPartition(SeqScanLocalState &local,
 		if (states[idx].nblocks == 0)
 			continue;
 
+		local.current_partition_idx = idx;
 		local.rel = relation_open(parts[idx].relid, AccessShareLock);
 		local.scan_tupdesc = RelationGetDescr(local.rel);
 		local.attno_map_len = parts[idx].n_attno_map;
@@ -2038,8 +2045,19 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 
 		uint32_t tuple_checks = 0;
 		bool partition_eof = false;
+		const uint16_t cur_part_idx = is_partitioned_
+			? static_cast<uint16_t>(local.current_partition_idx)
+			: 0u;
+		auto write_rowrefs = [&](BlockNumber blk, const OffsetNumber *offs, uint16_t base_r, uint16_t cnt) {
+			if (!emit_rowref_ || cnt == 0)
+				return;
+			int64_t *__restrict dst = out.int64_col(rowref_chunk_slot_);
+			for (uint16_t i = 0; i < cnt; ++i)
+				dst[base_r + i] = PackHeapRowRef(cur_part_idx, blk, offs[i]);
+			out.validity(rowref_chunk_slot_).set_range_valid(base_r, cnt);
+		};
 		const bool zero_col_output = (out_schema->n_columns == 0 || local.proj_deformer == nullptr);
-		if (zero_col_output && !has_filter && local.n_active_runtime_filters == 0 && !local.active_topn_filter.active)
+		if (zero_col_output && !emit_rowref_ && !has_filter && local.n_active_runtime_filters == 0 && !local.active_topn_filter.active)
 		{
 			while (out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 			{
@@ -2134,6 +2152,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 						local.single_pass_deformer->deform_tuple_headers_batch(
 							batch_hdrs, batch_n, base_row, single_pass_bindings);
 						NoteDeformDecimalSpecial(out, local.single_pass_deform_program);
+						write_rowrefs(blkno, batch_offs, base_row, batch_n);
 						out.count = static_cast<uint16_t>(base_row + batch_n);
 					}
 				}
@@ -2231,6 +2250,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 								batch_hdrs, batch_n, base_row, proj_bindings);
 							NoteDeformDecimalSpecial(out, local.proj_deform_program);
 						}
+						write_rowrefs(blkno, batch_offs, base_row, batch_n);
 						out.count = static_cast<uint16_t>(base_row + batch_n);
 					}
 				}
@@ -2279,6 +2299,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					 *   evaluate conjunctive predicates with active-row narrowing.
 					 * - Finally deform projected columns strictly for surviving tuples. */
 					HeapTupleHeader surv_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
+					OffsetNumber surv_offs[PIPELINE_DEFAULT_CHUNK_SIZE];
 					uint16_t surviving_n = 0;
 
 					if (local.use_prewhere_split &&
@@ -2306,8 +2327,13 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 						if (stage1_n > 0)
 						{
 							HeapTupleHeader stage1_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
+							OffsetNumber stage1_offs[PIPELINE_DEFAULT_CHUNK_SIZE];
 							for (uint16_t k = 0; k < stage1_n; ++k)
+							{
 								stage1_hdrs[k] = cand_hdrs[stage1_ids[k]];
+								if (emit_rowref_)
+									stage1_offs[k] = cand_offs[stage1_ids[k]];
+							}
 
 							local.filter_chunk->reset_lightweight();
 							ResetDeformDecimalSpecial(*local.filter_chunk,
@@ -2331,6 +2357,11 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 							{
 								for (uint16_t s = 0; s < surviving_n; ++s)
 									surv_hdrs[s] = stage1_hdrs[stage2_ids[s]];
+							}
+							if (emit_rowref_)
+							{
+								for (uint16_t s = 0; s < surviving_n; ++s)
+									surv_offs[s] = stage1_offs[stage2_ids[s]];
 							}
 						}
 					}
@@ -2359,6 +2390,11 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 							for (uint16_t s = 0; s < surviving_n; ++s)
 								surv_hdrs[s] = cand_hdrs[surviving_ids[s]];
 						}
+						if (emit_rowref_)
+						{
+							for (uint16_t s = 0; s < surviving_n; ++s)
+								surv_offs[s] = cand_offs[surviving_ids[s]];
+						}
 					}
 
 					local.adaptive_eval_rows += cand_n;
@@ -2371,7 +2407,8 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 						    static_cast<uint64_t>(local.adaptive_pass_rows) * 100ull >=
 						    static_cast<uint64_t>(local.adaptive_eval_rows) * 60ull &&
 						    BuildSinglePassDeformProgram(
-						        out_schema, filter_inputs, n_filter_inputs_, local.scan_tupdesc, parent_mcxt, local))
+						        out_schema, filter_inputs, n_filter_inputs_, local.scan_tupdesc,
+						        parent_mcxt, local, emit_rowref_, rowref_chunk_slot_))
 						{
 							local.single_pass_deformer = std::make_unique<DataChunkDeformer>(
 								local.scan_tupdesc, &local.single_pass_deform_program);
@@ -2465,6 +2502,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 							surv_hdrs, surviving_n, base_row, proj_bindings);
 						NoteDeformDecimalSpecial(out, local.proj_deform_program);
 					}
+					write_rowrefs(blkno, surv_offs, base_row, surviving_n);
 					out.count = static_cast<uint16_t>(base_row + surviving_n);
 				}
 			}

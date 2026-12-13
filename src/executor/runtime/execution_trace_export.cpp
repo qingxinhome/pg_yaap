@@ -280,6 +280,7 @@ OpKindShortName(OpKind kind) noexcept
 		case OpKind::PROJECTION:             return "PROJECTION";
 		case OpKind::WINDOW:                 return "WINDOW";
 		case OpKind::STREAMING_WINDOW:       return "STREAMING_WINDOW";
+		case OpKind::HEAP_FETCH:             return "HEAP_FETCH";
 	}
 	return "OP";
 }
