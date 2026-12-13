@@ -100,6 +100,7 @@ struct HashAggPartition
 	bool        combine_done;
 	bool        all_spilled;
 	bool        bypass_local_aht;
+	bool        freeze_local_aht;
 	dsa_pointer local_spill_head_dp;
 	dsa_pointer flat_spill_extent_dp;
 	dsa_pointer bypass_head_dp;
@@ -409,6 +410,14 @@ void AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
                                          AggregateHashTableBatchProbeResult *results,
                                          dsa_area *segment_dsa = nullptr,
                                          dsa_pointer segment_arena_dp = InvalidDsaPointer);
+
+uint16_t AggregateHashTableProbeOnlyBatch(const AggregateHashTable *aht,
+                                          const TupleDataCollection *tdc,
+                                          const TupleDataLayout *layout,
+                                          const PipelineChunk &chunk,
+                                          const AggregateHashTableBatchProbeInput *inputs,
+                                          uint16_t count,
+                                          AggregateHashTableBatchProbeResult *results);
 
 bool AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
                                              dsa_area *dsa,

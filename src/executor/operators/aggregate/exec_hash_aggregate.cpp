@@ -1068,9 +1068,17 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		state->local_partitions = static_cast<HashAggPartition *>(
 			dsa_get_address(ctx.dsa, state->local_partitions_dp));
 		state->segmented_writers.resize(state->partition_count);
-		if (state->partition_count > 0 && state->local_partitions[0].bypass_local_aht)
+		bool any_bypass = false;
+		bool any_frozen = false;
+		for (uint32_t p = 0; p < state->partition_count; ++p)
 		{
-			state->local_aht_bypassed = true;
+			any_bypass |= state->local_partitions[p].bypass_local_aht;
+			any_frozen |= state->local_partitions[p].freeze_local_aht;
+		}
+		if (any_bypass || any_frozen)
+		{
+			state->local_aht_frozen = any_frozen;
+			state->local_aht_bypassed = !any_frozen && any_bypass;
 			state->local_aht_checked = true;
 			if (auto *slabs = ResolveLocalBypassSlabs(ctx.dsa, global.payload);
 				slabs != nullptr && slot < global.payload->local_state_slot_count)
@@ -1514,7 +1522,7 @@ CollapseConsecutiveIntRuns(uint16_t n,
 static void
 MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t min_probes)
 {
-	if (local.local_aht_checked || local.local_aht_bypassed ||
+	if (local.local_aht_checked || local.local_aht_bypassed || local.local_aht_frozen ||
 		local.local_probe_count < min_probes)
 		return;
 	local.local_aht_checked = true;
@@ -1530,17 +1538,83 @@ MaybeEnableLocalAhtBypass(ExecCtx &ctx, HashAggLocalSinkState &local, uint64_t m
 		budget != nullptr && budget->hard_limit > 0 &&
 		budget->hard_limit < (256ULL * 1024ULL * 1024ULL))
 		return;
-	if (local.local_insert_count * 10u < local.local_probe_count * 9u)
-		return;
 	for (uint32_t p = 0; p < local.partition_count; ++p)
 	{
 		if (local.local_partitions[p].segment_backed)
 			return;
 	}
+
+	/* 3-way ClickHouse-style Adaptive Aggregation policy:
+	 * 1) >= 95% insert rate: near-unique stream -> Pure Bypass (destroy local AHT).
+	 * 2) 55% .. 95% insert rate: skewed / Zipf high-cardinality stream -> Freeze
+	 *    bounded L2-resident local AHT to absorb hot keys in-place while streaming
+	 *    cold misses into sequential 64 KiB bypass blocks (zero local grow/rehash).
+	 * 3) < 55% insert rate: low/medium cardinality -> keep full local merging AHT. */
+	if (local.local_insert_count * 20u >= local.local_probe_count * 19u)
+	{
+		local.local_aht_bypassed = true;
+		for (uint32_t p = 0; p < local.partition_count; ++p)
+		{
+			HashAggPartition &part = local.local_partitions[p];
+			part.bypass_local_aht = true;
+			part.freeze_local_aht = false;
+			if (DsaPointerIsValid(part.aht_dp))
+			{
+				DestroyAht(ctx, part.aht_dp);
+				part.aht_dp = InvalidDsaPointer;
+			}
+		}
+		return;
+	}
+
+	if (local.local_insert_count * 20u >= local.local_probe_count * 11u)
+	{
+		bool any_frozen = false;
+		for (uint32_t p = 0; p < local.partition_count; ++p)
+		{
+			HashAggPartition &part = local.local_partitions[p];
+			const TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			const uint32_t existing = tdc != nullptr
+				? pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&tdc->row_count))
+				: 0u;
+			if (existing > 0 && DsaPointerIsValid(part.aht_dp))
+			{
+				part.freeze_local_aht = true;
+				any_frozen = true;
+			}
+			else
+			{
+				part.bypass_local_aht = true;
+				if (DsaPointerIsValid(part.aht_dp))
+				{
+					DestroyAht(ctx, part.aht_dp);
+					part.aht_dp = InvalidDsaPointer;
+				}
+			}
+		}
+		local.local_aht_frozen = any_frozen;
+		local.local_aht_bypassed = !any_frozen;
+	}
+}
+
+static void
+MaybePromoteFrozenLocalAhtToBypass(ExecCtx &ctx, HashAggLocalSinkState &local)
+{
+	if (!local.local_aht_frozen || local.local_aht_frozen_verified ||
+		local.frozen_probe_count < 65536u)
+		return;
+	local.local_aht_frozen_verified = true;
+	/* If hit rate on the frozen working set falls below 5% (e.g. clustered/sorted
+	 * stream whose warmup keys never recur), drop probe overhead and promote to
+	 * pure bypass while keeping the already-accumulated unique local TDC rows. */
+	if (local.frozen_hit_count * 20u >= local.frozen_probe_count)
+		return;
+	local.local_aht_frozen = false;
 	local.local_aht_bypassed = true;
 	for (uint32_t p = 0; p < local.partition_count; ++p)
 	{
 		HashAggPartition &part = local.local_partitions[p];
+		part.freeze_local_aht = false;
 		part.bypass_local_aht = true;
 		if (DsaPointerIsValid(part.aht_dp))
 		{
@@ -1941,6 +2015,77 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			part.bypass_row_count += probe_count;
 			continue;
 		}
+		if (part.freeze_local_aht)
+		{
+			TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			const AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
+			if (tdc == nullptr || aht == nullptr)
+				elog(ERROR, "pg_yaap: frozen local hash aggregate partition TDC/AHT missing");
+			for (uint16_t i = 0; i < probe_count; ++i)
+			{
+				const uint16_t r = part_rows[i];
+				probe_inputs[i].row_idx = r;
+				probe_inputs[i].hash = hashes[r];
+			}
+			const uint16_t hits = AggregateHashTableProbeOnlyBatch(
+				aht, tdc, local.layout, in, probe_inputs.data(), probe_count, probe_results.data());
+			if (!local.local_aht_frozen_verified)
+			{
+				local.frozen_probe_count += probe_count;
+				local.frozen_hit_count += hits;
+			}
+			uint8_t *const rows_base = tdc->rows;
+			const uint32_t row_width = tdc->row_width;
+			std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> miss_rows;
+			uint16_t miss_count = 0;
+			for (uint16_t i = 0; i < probe_count; ++i)
+			{
+				const uint16_t r = probe_results[i].row_idx;
+				const uint32_t canon = probe_results[i].canonical_row_idx;
+				if (canon != AHT_INVALID_ROW_INDEX)
+				{
+					uint8_t *row_ptr = rows_base + static_cast<size_t>(canon) * row_width;
+					ApplyPreAggDelta(agg, row_ptr, run_sum128[r], run_sum64[r], run_cnt[r]);
+				}
+				else
+				{
+					miss_rows[miss_count++] = r;
+				}
+			}
+			if (miss_count > 0)
+			{
+				const uint32_t val_off = (local.layout->validity_width > 0)
+					? TupleDataLayoutValidityOffset(local.layout)
+					: 0u;
+				uint16_t done = 0;
+				while (done < miss_count)
+				{
+					HashAggBypassBlock *block = AcquireBypassBlockForAppend(ctx, global, local, part_idx);
+					TupleDataCollection *btdc = &block->tdc;
+					const uint32_t row_count = pg_atomic_read_u32(&btdc->row_count);
+					const uint32_t avail = btdc->row_capacity - row_count;
+					const uint16_t take = static_cast<uint16_t>(
+						std::min<uint32_t>(avail, miss_count - done));
+					const uint32_t brow_width = btdc->row_width;
+					uint8_t *dst_base = btdc->rows + static_cast<size_t>(row_count) * brow_width;
+					std::memset(dst_base, 0, static_cast<size_t>(take) * brow_width);
+					for (uint16_t i = 0; i < take; ++i)
+					{
+						const uint16_t r = miss_rows[done + i];
+						uint8_t *row_ptr = dst_base + static_cast<size_t>(i) * brow_width;
+						if (key_has_nulls && run_key_nulls[r] != 0)
+							row_ptr[val_off] |= 1u;
+						else
+							std::memcpy(row_ptr + col0.offset, &run_keys[r], sizeof(KeyT));
+						ApplyPreAggDelta(agg, row_ptr, run_sum128[r], run_sum64[r], run_cnt[r]);
+					}
+					pg_atomic_write_u32(&btdc->row_count, row_count + take);
+					done += take;
+				}
+				part.bypass_row_count += miss_count;
+			}
+			continue;
+		}
 		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 		if (tdc == nullptr)
 			elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
@@ -2015,6 +2160,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 	}
 
 	MaybeEnableLocalAhtBypass(ctx, local, 16384u);
+	MaybePromoteFrozenLocalAhtToBypass(ctx, local);
 
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
 		if (local.local_partitions[part_idx].segment_backed)
@@ -2362,6 +2508,97 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			part.bypass_row_count += probe_count;
 			continue;
 		}
+		if (part.freeze_local_aht)
+		{
+			TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			const AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
+			if (tdc == nullptr || aht == nullptr)
+				elog(ERROR, "pg_yaap: frozen local hash aggregate partition TDC/AHT missing");
+			for (uint16_t i = 0; i < probe_count; ++i)
+			{
+				const uint16_t row_idx = part_rows[i];
+				probe_inputs[i].row_idx = row_idx;
+				probe_inputs[i].hash = hashes[row_idx];
+			}
+			const uint16_t hits = AggregateHashTableProbeOnlyBatch(
+				aht, tdc, local.layout, in, probe_inputs.data(), probe_count, probe_results.data());
+			if (!local.local_aht_frozen_verified)
+			{
+				local.frozen_probe_count += probe_count;
+				local.frozen_hit_count += hits;
+			}
+
+			std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> miss_rows;
+			uint16_t hit_count = 0;
+			uint16_t miss_count = 0;
+			for (uint16_t i = 0; i < probe_count; ++i)
+			{
+				const uint32_t canon = probe_results[i].canonical_row_idx;
+				if (canon != AHT_INVALID_ROW_INDEX)
+				{
+					update_row_indices[hit_count] = probe_results[i].row_idx;
+					update_canonical_rows[hit_count] = canon;
+					++hit_count;
+				}
+				else
+				{
+					miss_rows[miss_count++] = probe_results[i].row_idx;
+				}
+			}
+
+			auto *buf_state = ResolveBufferState(ctx);
+			if (hit_count > 0 && local.layout->aggregate_count > 0)
+			{
+				UpdateAggregatesGather(local.layout,
+					tdc->rows,
+					tdc->row_width,
+					update_canonical_rows.data(),
+					in,
+					update_row_indices.data(),
+					hit_count,
+					tdc,
+					ctx.dsa,
+					buf_state);
+			}
+
+			if (miss_count > 0)
+			{
+				const bool has_aggs = local.layout->aggregate_count > 0;
+				const bool decimal_special_input = has_aggs && DecimalAggInputMayHaveSpecial(local.layout, in);
+				uint16_t done = 0;
+				while (done < miss_count)
+				{
+					HashAggBypassBlock *block = AcquireBypassBlockForAppend(ctx, global, local, part_idx);
+					TupleDataCollection *btdc = &block->tdc;
+					const uint32_t row_count = pg_atomic_read_u32(&btdc->row_count);
+					const uint32_t avail = btdc->row_capacity - row_count;
+					const uint16_t take = static_cast<uint16_t>(
+						std::min<uint32_t>(avail, miss_count - done));
+					const uint32_t brow_width = btdc->row_width;
+					uint8_t *dst_base = btdc->rows + static_cast<size_t>(row_count) * brow_width;
+					std::memset(dst_base, 0, static_cast<size_t>(take) * brow_width);
+					for (uint16_t i = 0; i < take; ++i)
+					{
+						const uint16_t row_idx = miss_rows[done + i];
+						uint8_t *cand_row = dst_base + static_cast<size_t>(i) * brow_width;
+						ScatterGroupOnly(local.layout, btdc, cand_row, in, row_idx);
+						if (has_aggs)
+						{
+							if (decimal_special_input)
+								UpdateAggregatesSpecial(local.layout, cand_row, in, row_idx,
+									btdc, ctx.dsa, buf_state);
+							else
+								UpdateAggregates(local.layout, cand_row, in, row_idx,
+									btdc, ctx.dsa, buf_state);
+						}
+					}
+					pg_atomic_write_u32(&btdc->row_count, row_count + take);
+					done += take;
+				}
+				part.bypass_row_count += miss_count;
+			}
+			continue;
+		}
 		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 		if (tdc == nullptr)
 			elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
@@ -2463,6 +2700,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 	}
 
 	MaybeEnableLocalAhtBypass(ctx, local, 131072u);
+	MaybePromoteFrozenLocalAhtToBypass(ctx, local);
 
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)
 		if (local.local_partitions[part_idx].segment_backed)

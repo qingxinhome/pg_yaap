@@ -796,6 +796,145 @@ AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
 	SpinLockRelease(&aht->mutex);
 }
 
+uint16_t
+AggregateHashTableProbeOnlyBatch(const AggregateHashTable *aht,
+                                 const TupleDataCollection *tdc,
+                                 const TupleDataLayout *layout,
+                                 const PipelineChunk &chunk,
+                                 const AggregateHashTableBatchProbeInput *inputs,
+                                 uint16_t count,
+                                 AggregateHashTableBatchProbeResult *results)
+{
+	Assert(aht != nullptr && tdc != nullptr && layout != nullptr);
+	Assert(inputs != nullptr && results != nullptr);
+	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
+
+	const uint32_t mask = aht->capacity_mask;
+	const uint32_t max_groups = aht->capacity >> 3;
+	const uint16_t *const __restrict fps = AggregateHashTableFingerprints(aht);
+	const uint32_t *const __restrict idxs = AggregateHashTableRowIndices(aht);
+	const uint32_t row_width = tdc->row_width;
+	const uint8_t *const __restrict rows_base = tdc->rows;
+	uint16_t hits = 0;
+
+	if (!DsaPointerIsValid(aht->row_refs_dp) &&
+	    layout->column_count == 1 &&
+	    (layout->columns[0].kind == TdcColumnKind::INT32 ||
+	     layout->columns[0].kind == TdcColumnKind::INT64) &&
+	    !chunk.has_any_dictionary_on_slot(layout->columns[0].src_col_idx) &&
+	    !chunk.is_constant(layout->columns[0].src_col_idx))
+	{
+		const TdcColumnDesc &col = layout->columns[0];
+		const uint32_t val_width = layout->validity_width;
+		bool any_null = false;
+		if (val_width > 0)
+		{
+			const auto *vm = chunk.try_validity(col.src_col_idx);
+			if (vm != nullptr && !vm->all_valid)
+			{
+				for (uint16_t i = 0; i < count; ++i)
+				{
+					if (vm->row_is_null(inputs[i].row_idx))
+					{
+						any_null = true;
+						break;
+					}
+				}
+			}
+		}
+		if (!any_null)
+		{
+			const uint32_t key_off = col.offset;
+			const uint32_t val_off = val_width > 0 ? TupleDataLayoutValidityOffset(layout) : 0;
+			auto probe_typed = [&](const auto *__restrict key_col) {
+				using KeyT = std::remove_cv_t<std::remove_reference_t<decltype(*key_col)>>;
+				for (uint16_t i = 0; i < count; ++i)
+				{
+					const uint16_t row_idx = inputs[i].row_idx;
+					const uint64_t hash = inputs[i].hash;
+					const KeyT key = key_col[row_idx];
+					const uint16_t tag = AggregateHashTableSalt(hash);
+					uint32_t pos = static_cast<uint32_t>(hash) & mask;
+					uint32_t jump = 0;
+					uint32_t matched_idx = AHT_INVALID_ROW_INDEX;
+
+					for (uint32_t g = 0; g < max_groups; ++g)
+					{
+						uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+						while (m != 0)
+						{
+							const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+							const uint32_t existing = idxs[slot];
+							const uint8_t *erow = rows_base + static_cast<size_t>(existing) * row_width;
+							KeyT existing_key;
+							std::memcpy(&existing_key, erow + key_off, sizeof(KeyT));
+							if (existing_key == key && (val_width == 0 || (erow[val_off] & 1u) == 0))
+							{
+								matched_idx = existing;
+								break;
+							}
+							m &= m - 1u;
+						}
+						if (matched_idx != AHT_INVALID_ROW_INDEX ||
+						    AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP) != 0)
+							break;
+						jump += AHT_GROUP_WIDTH;
+						pos = (pos + jump) & mask;
+					}
+
+					results[i].row_idx = row_idx;
+					results[i].canonical_row_idx = matched_idx;
+					results[i].inserted = false;
+					hits += static_cast<uint16_t>(matched_idx != AHT_INVALID_ROW_INDEX);
+				}
+			};
+			if (col.kind == TdcColumnKind::INT32)
+				probe_typed(chunk.try_int32_col(col.src_col_idx));
+			else
+				probe_typed(chunk.try_int64_col(col.src_col_idx));
+			return hits;
+		}
+	}
+
+	for (uint16_t i = 0; i < count; ++i)
+	{
+		const uint16_t input_row_idx = inputs[i].row_idx;
+		const uint64_t hash = inputs[i].hash;
+		const uint16_t tag = AggregateHashTableSalt(hash);
+		uint32_t pos = static_cast<uint32_t>(hash) & mask;
+		uint32_t jump = 0;
+		uint32_t matched_idx = AHT_INVALID_ROW_INDEX;
+
+		for (uint32_t g = 0; g < max_groups; ++g)
+		{
+			uint64_t m = AhtSwiss16MatchMask(fps + pos, tag);
+			while (m != 0)
+			{
+				const uint32_t slot = (pos + AhtSwiss16FirstLane(m)) & mask;
+				const uint32_t existing_idx = idxs[slot];
+				const uint8_t *existing_row = rows_base + static_cast<size_t>(existing_idx) * row_width;
+				if (MatchGroup(layout, tdc, existing_row, const_cast<PipelineChunk &>(chunk), input_row_idx))
+				{
+					matched_idx = existing_idx;
+					break;
+				}
+				m &= m - 1u;
+			}
+			if (matched_idx != AHT_INVALID_ROW_INDEX ||
+			    AhtSwiss16MatchMask(fps + pos, AHT_EMPTY_FP) != 0)
+				break;
+			jump += AHT_GROUP_WIDTH;
+			pos = (pos + jump) & mask;
+		}
+
+		results[i].row_idx = input_row_idx;
+		results[i].canonical_row_idx = matched_idx;
+		results[i].inserted = false;
+		hits += static_cast<uint16_t>(matched_idx != AHT_INVALID_ROW_INDEX);
+	}
+	return hits;
+}
+
 void
 AggregateHashTableCombineRow(AggregateHashTable *aht,
                              TupleDataCollection *tdc,

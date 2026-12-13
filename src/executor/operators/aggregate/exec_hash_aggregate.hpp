@@ -77,8 +77,12 @@ public:
 	uint64_t             spill_seq = 0;
 	uint64_t             local_probe_count = 0;
 	uint64_t             local_insert_count = 0;
+	uint64_t             frozen_probe_count = 0;
+	uint64_t             frozen_hit_count = 0;
 	bool                 local_aht_checked = false;
 	bool                 local_aht_bypassed = false;
+	bool                 local_aht_frozen = false;
+	bool                 local_aht_frozen_verified = false;
 	dsa_pointer          bypass_slab_dp = InvalidDsaPointer;
 	uint8_t             *bypass_slab_base = nullptr;
 	uint32_t             bypass_slab_offset = 0;
