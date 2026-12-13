@@ -50,6 +50,7 @@ enum class ExecOperatorType : uint8_t {
 	WINDOW,
 	STREAMING_WINDOW,
 	RANGE_JOIN,
+	HEAP_FETCH,
 };
 
 struct Pipeline;

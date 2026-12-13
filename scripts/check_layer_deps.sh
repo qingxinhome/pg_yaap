@@ -153,6 +153,7 @@ check_zero_matches \
   --glob '!src/executor/operators/scan/exec_bitmap_heap_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_index_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_index_scan_common.hpp' \
+  --glob '!src/executor/operators/scan/exec_heap_fetch.cpp' \
   src/
 
 check_zero_matches \

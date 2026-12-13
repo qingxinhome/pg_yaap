@@ -1251,6 +1251,220 @@ DenseSmallMinMaxIntHasVal(uint8_t *tdc_base,
 	}
 }
 
+static inline bool
+CanDenseSmallHandleEncodedAgg(const TdcAggregateDesc &agg, const PipelineChunk &chunk) noexcept
+{
+	if (agg.kind == TdcAggKind::COUNT_STAR)
+		return true;
+	const uint16_t s = agg.src_col_idx;
+	if (!chunk.has_any_dictionary_on_slot(s) && !chunk.is_constant(s))
+		return true;
+	if (agg.kind != TdcAggKind::SUM_INT64 &&
+	    agg.kind != TdcAggKind::SUM_NUMERIC &&
+	    agg.kind != TdcAggKind::AVG_NUMERIC &&
+	    agg.kind != TdcAggKind::COUNT_NONNULL &&
+	    agg.kind != TdcAggKind::COUNT_DISTINCT_NONNULL)
+		return false;
+	const auto in_bank = yaap::core::CanonicalBankType(agg.input_phys);
+	if (agg.kind != TdcAggKind::COUNT_NONNULL &&
+	    agg.kind != TdcAggKind::COUNT_DISTINCT_NONNULL &&
+	    in_bank != yaap::core::PhysicalType::INT8 &&
+	    in_bank != yaap::core::PhysicalType::INT16 &&
+	    in_bank != yaap::core::PhysicalType::INT32 &&
+	    in_bank != yaap::core::PhysicalType::UINT32 &&
+	    in_bank != yaap::core::PhysicalType::INT64 &&
+	    !(in_bank == yaap::core::PhysicalType::INT128 &&
+	      (agg.kind == TdcAggKind::SUM_NUMERIC || agg.kind == TdcAggKind::AVG_NUMERIC)))
+		return false;
+	const ColumnVector *cv = chunk.try_col(s);
+	if (cv == nullptr)
+		return false;
+	if (cv->is_constant())
+		return true;
+	return cv->is_dictionary() &&
+	       cv->dict_size() > 0 &&
+	       cv->dict_size() <= PIPELINE_DEFAULT_CHUNK_SIZE &&
+	       cv->dict_indices() != nullptr;
+}
+
+template <typename T>
+static inline void
+DenseSmallSumIntDict(uint8_t *tdc_base,
+                     uint32_t row_width,
+                     uint16_t agg_off,
+                     const uint32_t *canonical_row_indices,
+                     const uint16_t *row_indices,
+                     uint16_t count,
+                     uint32_t distinct_count,
+                     const ColumnVector &cv,
+                     bool &have_group_counts,
+                     int64_t *group_counts)
+{
+	const T *__restrict d_vals = cv.template TryPayloadData<T>();
+	const uint16_t *__restrict d_sel = cv.dict_indices();
+	const uint16_t dsize = cv.dict_size();
+	const auto *d_vm = cv.try_validity();
+	const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(dsize));
+	uint64_t acc[64]{};
+	if (!has_nulls)
+	{
+		if (!have_group_counts)
+		{
+			for (uint16_t i = 0; i < count; ++i)
+				++group_counts[canonical_row_indices[i]];
+			have_group_counts = true;
+		}
+		if (row_indices == nullptr)
+		{
+			for (uint16_t i = 0; i < count; ++i)
+			{
+				const uint16_t d = d_sel[i];
+				Assert(d < dsize);
+				acc[canonical_row_indices[i]] += static_cast<uint64_t>(static_cast<int64_t>(d_vals[d]));
+			}
+		}
+		else
+		{
+			for (uint16_t i = 0; i < count; ++i)
+			{
+				const uint16_t d = d_sel[row_indices[i]];
+				Assert(d < dsize);
+				acc[canonical_row_indices[i]] += static_cast<uint64_t>(static_cast<int64_t>(d_vals[d]));
+			}
+		}
+		for (uint32_t g = 0; g < distinct_count; ++g)
+		{
+			if (group_counts[g] != 0)
+			{
+				uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+				AddInt64At(rp, agg_off, static_cast<int64_t>(acc[g]));
+				AddInt64At(rp, agg_off + 8, group_counts[g]);
+			}
+		}
+		return;
+	}
+	int64_t cnt[64]{};
+	for (uint16_t i = 0; i < count; ++i)
+	{
+		const uint16_t r = row_indices == nullptr ? i : row_indices[i];
+		const uint16_t d = d_sel[r];
+		Assert(d < dsize);
+		if (d_vm->row_is_null(d))
+			continue;
+		const uint32_t g = canonical_row_indices[i];
+		acc[g] += static_cast<uint64_t>(static_cast<int64_t>(d_vals[d]));
+		++cnt[g];
+	}
+	for (uint32_t g = 0; g < distinct_count; ++g)
+	{
+		if (cnt[g] != 0)
+		{
+			uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+			AddInt64At(rp, agg_off, static_cast<int64_t>(acc[g]));
+			AddInt64At(rp, agg_off + 8, cnt[g]);
+		}
+	}
+}
+
+template <typename T>
+static inline void
+DenseSmallSumWideDict(uint8_t *tdc_base,
+                      uint32_t row_width,
+                      uint16_t agg_off,
+                      const uint32_t *canonical_row_indices,
+                      const uint16_t *row_indices,
+                      uint16_t count,
+                      uint32_t distinct_count,
+                      const ColumnVector &cv,
+                      bool &have_group_counts,
+                      int64_t *group_counts)
+{
+	using AccumType = std::conditional_t<
+		std::is_same_v<T, NumericWideInt>,
+		yaap::core::agg_kernels::DecimalAccum192,
+		NumericWideInt>;
+	const T *__restrict d_vals = cv.template TryPayloadData<T>();
+	const uint16_t *__restrict d_sel = cv.dict_indices();
+	const uint16_t dsize = cv.dict_size();
+	const auto *d_vm = cv.try_validity();
+	const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(dsize));
+	AccumType acc[64]{};
+	auto widen = [](T v) -> NumericWideInt {
+		if constexpr (std::is_same_v<T, NumericWideInt>)
+			return v;
+		else
+			return WideIntFromInt64(static_cast<int64_t>(v));
+	};
+	auto add_to_group = [&](uint32_t g, NumericWideInt v) {
+		if constexpr (std::is_same_v<T, NumericWideInt>)
+			acc[g].AddWide(v);
+		else
+			acc[g] += v;
+	};
+	auto flush_group = [&](uint8_t *rp, uint32_t g, int64_t cnt_g) {
+		if constexpr (std::is_same_v<T, NumericWideInt>)
+			yaap::core::agg_kernels::DecimalSumStateOps::AddAccum192(rp + agg_off, acc[g], cnt_g);
+		else
+			yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(rp + agg_off, acc[g], cnt_g);
+	};
+	if (!has_nulls)
+	{
+		if (!have_group_counts)
+		{
+			for (uint16_t i = 0; i < count; ++i)
+				++group_counts[canonical_row_indices[i]];
+			have_group_counts = true;
+		}
+		if (row_indices == nullptr)
+		{
+			for (uint16_t i = 0; i < count; ++i)
+			{
+				const uint16_t d = d_sel[i];
+				Assert(d < dsize);
+				add_to_group(canonical_row_indices[i], widen(d_vals[d]));
+			}
+		}
+		else
+		{
+			for (uint16_t i = 0; i < count; ++i)
+			{
+				const uint16_t d = d_sel[row_indices[i]];
+				Assert(d < dsize);
+				add_to_group(canonical_row_indices[i], widen(d_vals[d]));
+			}
+		}
+		for (uint32_t g = 0; g < distinct_count; ++g)
+		{
+			if (group_counts[g] != 0)
+			{
+				uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+				flush_group(rp, g, group_counts[g]);
+			}
+		}
+		return;
+	}
+	int64_t cnt[64]{};
+	for (uint16_t i = 0; i < count; ++i)
+	{
+		const uint16_t r = row_indices == nullptr ? i : row_indices[i];
+		const uint16_t d = d_sel[r];
+		Assert(d < dsize);
+		if (d_vm->row_is_null(d))
+			continue;
+		const uint32_t g = canonical_row_indices[i];
+		add_to_group(g, widen(d_vals[d]));
+		++cnt[g];
+	}
+	for (uint32_t g = 0; g < distinct_count; ++g)
+	{
+		if (cnt[g] != 0)
+		{
+			uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+			flush_group(rp, g, cnt[g]);
+		}
+	}
+}
+
 void
 UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
                                  uint8_t *tdc_base,
@@ -1292,21 +1506,17 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 		}
 		return;
 	}
-	bool agg_slot_encoded = false;
+	bool agg_slot_unsupported_encoded = false;
 	const TdcAggregateDesc *aggs = layout->aggregates();
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
-		const TdcAggregateDesc &agg = aggs[a];
-		if (agg.kind == TdcAggKind::COUNT_STAR)
-			continue;
-		const uint16_t s = agg.src_col_idx;
-		if (chunk.has_any_dictionary_on_slot(s) || chunk.is_constant(s))
+		if (!CanDenseSmallHandleEncodedAgg(aggs[a], chunk))
 		{
-			agg_slot_encoded = true;
+			agg_slot_unsupported_encoded = true;
 			break;
 		}
 	}
-	if (distinct_count == 0 || distinct_count > 64 || agg_slot_encoded)
+	if (distinct_count == 0 || distinct_count > 64 || agg_slot_unsupported_encoded)
 	{
 		if (row_indices != nullptr)
 		{
@@ -1348,6 +1558,59 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 		{
 			case TdcAggKind::SUM_INT64:
 			{
+				const ColumnVector *cv = chunk.try_col(agg.src_col_idx);
+				if (cv != nullptr && cv->is_constant())
+				{
+					if (cv->ConstantIsNull())
+						break;
+					if (!have_group_counts)
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							++group_counts[canonical_row_indices[i]];
+						have_group_counts = true;
+					}
+					const int64_t cval = ReadChunkSignedInt64(chunk, agg.src_col_idx, 0, agg.input_phys);
+					for (uint32_t g = 0; g < distinct_count; ++g)
+					{
+						if (group_counts[g] != 0)
+						{
+							uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+							AddInt64At(rp, agg_off, cval * group_counts[g]);
+							AddInt64At(rp, agg_off + 8, group_counts[g]);
+						}
+					}
+					break;
+				}
+				if (cv != nullptr && cv->is_dictionary())
+				{
+					switch (in_bank)
+					{
+						case yaap::core::PhysicalType::INT64:
+							DenseSmallSumIntDict<int64_t>(tdc_base, row_width, agg_off, canonical_row_indices,
+								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::INT32:
+							DenseSmallSumIntDict<int32_t>(tdc_base, row_width, agg_off, canonical_row_indices,
+								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::INT16:
+							DenseSmallSumIntDict<int16_t>(tdc_base, row_width, agg_off, canonical_row_indices,
+								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::UINT32:
+							DenseSmallSumIntDict<uint32_t>(tdc_base, row_width, agg_off, canonical_row_indices,
+								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::INT8:
+							DenseSmallSumIntDict<uint8_t>(tdc_base, row_width, agg_off, canonical_row_indices,
+								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
+							break;
+						default:
+							Assert(false);
+							break;
+					}
+					break;
+				}
 				const auto *vm = chunk.try_validity(agg.src_col_idx);
 				const uint16_t vm_len = chunk.count;
 				const auto *eff_vm = (vm != nullptr && vm->has_any_null(vm_len)) ? vm : nullptr;
@@ -1387,6 +1650,71 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			case TdcAggKind::SUM_NUMERIC:
 			case TdcAggKind::AVG_NUMERIC:
 			{
+				const ColumnVector *cv = chunk.try_col(agg.src_col_idx);
+				if (cv != nullptr && cv->is_constant())
+				{
+					if (cv->ConstantIsNull())
+						break;
+					if (!have_group_counts)
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							++group_counts[canonical_row_indices[i]];
+						have_group_counts = true;
+					}
+					const NumericWideInt cval = ReadChunkWideInt(chunk, agg.src_col_idx, 0, agg.input_phys);
+					for (uint32_t g = 0; g < distinct_count; ++g)
+					{
+						if (group_counts[g] == 0)
+							continue;
+						uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
+						yaap::core::agg_kernels::DecimalAccum192 acc192{};
+						for (int64_t k = 0; k < group_counts[g]; ++k)
+							acc192.AddWide(cval);
+						yaap::core::agg_kernels::DecimalSumStateOps::AddAccum192(
+							rp + agg_off, acc192, group_counts[g]);
+					}
+					break;
+				}
+				if (cv != nullptr && cv->is_dictionary())
+				{
+					switch (in_bank)
+					{
+						case yaap::core::PhysicalType::INT128:
+							DenseSmallSumWideDict<NumericWideInt>(tdc_base, row_width, agg_off,
+								canonical_row_indices, row_indices, count, distinct_count, *cv,
+								have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::INT64:
+							DenseSmallSumWideDict<int64_t>(tdc_base, row_width, agg_off,
+								canonical_row_indices, row_indices, count, distinct_count, *cv,
+								have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::INT32:
+							DenseSmallSumWideDict<int32_t>(tdc_base, row_width, agg_off,
+								canonical_row_indices, row_indices, count, distinct_count, *cv,
+								have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::INT16:
+							DenseSmallSumWideDict<int16_t>(tdc_base, row_width, agg_off,
+								canonical_row_indices, row_indices, count, distinct_count, *cv,
+								have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::UINT32:
+							DenseSmallSumWideDict<uint32_t>(tdc_base, row_width, agg_off,
+								canonical_row_indices, row_indices, count, distinct_count, *cv,
+								have_group_counts, group_counts);
+							break;
+						case yaap::core::PhysicalType::INT8:
+							DenseSmallSumWideDict<uint8_t>(tdc_base, row_width, agg_off,
+								canonical_row_indices, row_indices, count, distinct_count, *cv,
+								have_group_counts, group_counts);
+							break;
+						default:
+							Assert(false);
+							break;
+					}
+					break;
+				}
 				const auto *vm = chunk.try_validity(agg.src_col_idx);
 				const auto *eff_vm = (vm != nullptr && vm->has_any_null(chunk.count)) ? vm : nullptr;
 				switch (in_bank)
@@ -1525,6 +1853,44 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 			case TdcAggKind::COUNT_NONNULL:
 			case TdcAggKind::COUNT_DISTINCT_NONNULL:
 			{
+				const ColumnVector *cv = chunk.try_col(agg.src_col_idx);
+				if (cv != nullptr && cv->is_constant())
+				{
+					if (cv->ConstantIsNull())
+						break;
+					if (!have_group_counts)
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							++group_counts[canonical_row_indices[i]];
+						have_group_counts = true;
+					}
+					for (uint32_t g = 0; g < distinct_count; ++g)
+						AddInt64At(tdc_base + static_cast<size_t>(g) * row_width, agg_off, group_counts[g]);
+					break;
+				}
+				if (cv != nullptr && cv->is_dictionary())
+				{
+					const uint16_t *__restrict d_sel = cv->dict_indices();
+					const auto *d_vm = cv->try_validity();
+					const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(cv->dict_size()));
+					int64_t acc[64]{};
+					if (!has_nulls)
+					{
+						for (uint16_t i = 0; i < count; ++i)
+							++acc[canonical_row_indices[i]];
+					}
+					else
+					{
+						for (uint16_t i = 0; i < count; ++i)
+						{
+							const uint16_t r = row_indices == nullptr ? i : row_indices[i];
+							acc[canonical_row_indices[i]] += (d_vm->row_is_valid(d_sel[r]) ? 1 : 0);
+						}
+					}
+					for (uint32_t g = 0; g < distinct_count; ++g)
+						AddInt64At(tdc_base + static_cast<size_t>(g) * row_width, agg_off, acc[g]);
+					break;
+				}
 				const auto *vm = chunk.try_validity(agg.src_col_idx);
 				const bool has_nulls = (vm != nullptr && !vm->all_valid);
 				int64_t acc[64]{};

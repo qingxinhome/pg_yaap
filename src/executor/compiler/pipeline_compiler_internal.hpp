@@ -449,6 +449,11 @@ bool AttachOutputSink(CompiledStream &node,
                       LoweringContext &lctx);
 
 /* Per-node compilers (compile_scan_agg.cpp, compile_join.cpp, pipeline_compiler.cpp). */
+bool CompileProjectionFromStream(const PhysicalProjection &projection,
+                                 LoweringContext &lctx,
+                                 CompiledStream &child,
+                                 CompiledStream &out,
+                                 uint16_t min_free_slot = 0);
 bool CompileProjectionNode(const PhysicalProjection &projection,
                            LoweringContext &lctx,
                            CompiledStream &out);

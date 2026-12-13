@@ -100,6 +100,7 @@ struct HashAggPartition
 	bool        combine_done;
 	bool        all_spilled;
 	bool        bypass_local_aht;
+	bool        freeze_local_aht;
 	dsa_pointer local_spill_head_dp;
 	dsa_pointer flat_spill_extent_dp;
 	dsa_pointer bypass_head_dp;
@@ -127,6 +128,7 @@ struct HashAggSharedPayload
 	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
 	dsa_pointer local_bypass_slabs_dp;        /* dsa_pointer[local_state_slot_count] */
 	dsa_pointer publication_dp; /* YaapSegmentPublicationDirectory, optional */
+	pg_atomic_uint64 topn_bound_w0;
 	pg_atomic_uint32 combine_partitions_done;
 	pg_atomic_uint32 distinct_saw_input;
 };
@@ -409,6 +411,14 @@ void AggregateHashTableFindOrInsertBatch(AggregateHashTable *aht,
                                          AggregateHashTableBatchProbeResult *results,
                                          dsa_area *segment_dsa = nullptr,
                                          dsa_pointer segment_arena_dp = InvalidDsaPointer);
+
+uint16_t AggregateHashTableProbeOnlyBatch(const AggregateHashTable *aht,
+                                          const TupleDataCollection *tdc,
+                                          const TupleDataLayout *layout,
+                                          const PipelineChunk &chunk,
+                                          const AggregateHashTableBatchProbeInput *inputs,
+                                          uint16_t count,
+                                          AggregateHashTableBatchProbeResult *results);
 
 bool AggregateHashTableFindOrInsertSegmented(AggregateHashTable *aht,
                                              dsa_area *dsa,

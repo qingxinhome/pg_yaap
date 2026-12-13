@@ -1,27 +1,134 @@
 #include "vector/yaap_jit_provider.h"
 
+#include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/LLJIT.h>
+#include <llvm-c/Orc.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 #include <llvm/Config/llvm-config.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace {
 
 static constexpr int64_t kNumericNBase = 10000;
-static std::atomic<uint64_t> g_deform_jit_serial{0};
-static bool g_native_target_initialized = false;
+static std::atomic<uint64_t> g_jit_symbol_serial{0};
+
+/*
+ * Process-local bound runtime helper table:
+ *
+ * Emitted deform IR never bakes virtual function pointers as integer constants
+ * (`inttoptr` is forbidden for cross-process PIC .o sharing). Instead, deform
+ * modules call external symbol names (`yaap_df_hlp_*`) registered once into
+ * the process's singleton MainJITDylib via LLVMOrcAbsoluteSymbols.
+ */
+static YaapJitRuntimeHelpers g_bound_deform_helpers{};
+
+extern "C" {
+
+static void
+yaap_df_hlp_num64_fast(const char *ptr, int64_t *dst)
+{
+	g_bound_deform_helpers.store_numeric64_fast(ptr, dst);
+}
+
+static void
+yaap_df_hlp_num64_scaled(const char *ptr, int64_t *dst, int32_t prec, int32_t scale)
+{
+	g_bound_deform_helpers.store_numeric64_scaled(ptr, dst, prec, scale);
+}
+
+static void
+yaap_df_hlp_num128_scaled(const char *ptr, void *dst, int32_t scale)
+{
+	g_bound_deform_helpers.store_numeric128_scaled(ptr, dst, scale);
+}
+
+static void
+yaap_df_hlp_str_owned(const char *ptr, void *dst, void *chunk_ptr)
+{
+	g_bound_deform_helpers.store_stringref_owned(ptr, dst, chunk_ptr);
+}
+
+static void
+yaap_df_hlp_name_owned(const char *ptr, void *dst, void *chunk_ptr)
+{
+	g_bound_deform_helpers.store_nameref_owned(ptr, dst, chunk_ptr);
+}
+
+static void
+yaap_df_hlp_fixed_bytes(const char *ptr, void *dst, void *chunk_ptr, uint32_t len)
+{
+	g_bound_deform_helpers.store_fixed_bytes(ptr, dst, chunk_ptr, len);
+}
+
+static void
+yaap_df_hlp_bpchar1_u8(const char *ptr, uint8_t *dst)
+{
+	g_bound_deform_helpers.store_bpchar1_uint8(ptr, dst);
+}
+
+static size_t
+yaap_df_hlp_varsize_any(const void *ptr)
+{
+	return g_bound_deform_helpers.varsize_any(ptr);
+}
+
+}  // extern "C"
+
+struct SharedOrcModuleEntry {
+	LLVMOrcResourceTrackerRef rt = nullptr;
+	uint64_t generation = 0;
+	uint64_t key_hash = 0;
+	std::vector<uint8_t> key_bytes;
+	uint64_t scalar_addr = 0;
+	uint64_t batch_addr = 0;
+	uint32_t refcount = 1;
+	bool uses_hash_sym = false;
+};
+
+struct YaapOrcModuleHandle {
+	SharedOrcModuleEntry *entry = nullptr;
+};
+
+struct SingletonEngineState {
+	bool initialized = false;
+	bool native_target_ready = false;
+	uint64_t generation = 1;
+	LLVMOrcLLJITRef lljit = nullptr;
+	LLVMTargetRef target = nullptr;
+	std::string triple;
+	std::string cpu;
+	std::string features;
+	LLVMTargetMachineRef pass_tm_fast = nullptr;
+	LLVMTargetMachineRef pass_tm_o1 = nullptr;
+	LLVMTargetMachineRef pass_tm_default = nullptr;
+	LLVMTargetMachineRef pass_tm_aggressive = nullptr;
+	std::vector<SharedOrcModuleEntry *> active_modules;
+
+	uint64_t lljit_init_count = 0;
+	uint64_t total_modules_compiled = 0;
+	uint64_t live_tracked_modules = 0;
+	uint64_t evicted_modules = 0;
+	uint64_t object_cache_hits = 0;
+	uint64_t object_cache_stores = 0;
+};
+
+static std::mutex g_engine_mu;
+static SingletonEngineState g_engine;
+static YaapJitObjCacheCallbacks g_obj_cache_cbs{};
 
 static void
 write_err(char *err_buf, size_t err_buf_len, const char *msg)
@@ -46,15 +153,239 @@ consume_llvm_error(LLVMErrorRef err, std::string *out_msg)
 	return true;
 }
 
-static void
-ensure_llvm_native_target_initialized()
+static bool
+register_deform_helper_symbols_locked(LLVMOrcLLJITRef lljit, std::string *out_err)
 {
-	if (g_native_target_initialized)
-		return;
-	LLVMInitializeNativeTarget();
-	LLVMInitializeNativeAsmPrinter();
-	LLVMInitializeNativeAsmParser();
-	g_native_target_initialized = true;
+	struct SymBind {
+		const char *name;
+		uintptr_t addr;
+	};
+	const SymBind binds[8] = {
+		{"yaap_df_hlp_num64_fast",    reinterpret_cast<uintptr_t>(&yaap_df_hlp_num64_fast)},
+		{"yaap_df_hlp_num64_scaled",  reinterpret_cast<uintptr_t>(&yaap_df_hlp_num64_scaled)},
+		{"yaap_df_hlp_num128_scaled", reinterpret_cast<uintptr_t>(&yaap_df_hlp_num128_scaled)},
+		{"yaap_df_hlp_str_owned",     reinterpret_cast<uintptr_t>(&yaap_df_hlp_str_owned)},
+		{"yaap_df_hlp_name_owned",    reinterpret_cast<uintptr_t>(&yaap_df_hlp_name_owned)},
+		{"yaap_df_hlp_fixed_bytes",   reinterpret_cast<uintptr_t>(&yaap_df_hlp_fixed_bytes)},
+		{"yaap_df_hlp_bpchar1_u8",    reinterpret_cast<uintptr_t>(&yaap_df_hlp_bpchar1_u8)},
+		{"yaap_df_hlp_varsize_any",   reinterpret_cast<uintptr_t>(&yaap_df_hlp_varsize_any)},
+	};
+
+	LLVMOrcCSymbolMapPair pairs[8]{};
+	for (size_t i = 0; i < 8; ++i)
+	{
+		pairs[i].Name = LLVMOrcLLJITMangleAndIntern(lljit, binds[i].name);
+		pairs[i].Sym.Address = static_cast<LLVMOrcExecutorAddress>(binds[i].addr);
+		pairs[i].Sym.Flags.GenericFlags =
+			LLVMJITSymbolGenericFlagsExported | LLVMJITSymbolGenericFlagsCallable;
+		pairs[i].Sym.Flags.TargetFlags = 0;
+	}
+
+	LLVMOrcMaterializationUnitRef mu = LLVMOrcAbsoluteSymbols(pairs, 8);
+	LLVMOrcJITDylibRef main_jd = LLVMOrcLLJITGetMainJITDylib(lljit);
+	LLVMErrorRef def_err = LLVMOrcJITDylibDefine(main_jd, mu);
+	if (def_err != nullptr)
+	{
+		LLVMOrcDisposeMaterializationUnit(mu);
+		(void) consume_llvm_error(def_err, out_err);
+		return false;
+	}
+	return true;
+}
+
+static bool
+ensure_singleton_engine_locked(uint64_t *out_init_ns, std::string *out_err)
+{
+	if (out_init_ns != nullptr)
+		*out_init_ns = 0;
+	if (g_engine.initialized && g_engine.lljit != nullptr)
+		return true;
+
+	const auto t0 = std::chrono::steady_clock::now();
+	if (!g_engine.native_target_ready)
+	{
+		LLVMInitializeNativeTarget();
+		LLVMInitializeNativeAsmPrinter();
+		LLVMInitializeNativeAsmParser();
+		g_engine.native_target_ready = true;
+	}
+
+	char *triple_raw = LLVMGetDefaultTargetTriple();
+	LLVMTargetRef target = nullptr;
+	char *target_err = nullptr;
+	if (triple_raw == nullptr || LLVMGetTargetFromTriple(triple_raw, &target, &target_err) != 0 || target == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = (target_err != nullptr) ? target_err : "LLVMGetTargetFromTriple failed";
+		if (target_err != nullptr)
+			LLVMDisposeMessage(target_err);
+		if (triple_raw != nullptr)
+			LLVMDisposeMessage(triple_raw);
+		return false;
+	}
+	if (target_err != nullptr)
+		LLVMDisposeMessage(target_err);
+
+	char *cpu_raw = LLVMGetHostCPUName();
+	char *feat_raw = LLVMGetHostCPUFeatures();
+	const std::string triple_str = triple_raw;
+	const std::string cpu_str = (cpu_raw != nullptr) ? cpu_raw : "";
+	const std::string feat_str = (feat_raw != nullptr) ? feat_raw : "";
+	LLVMDisposeMessage(triple_raw);
+	if (cpu_raw != nullptr)
+		LLVMDisposeMessage(cpu_raw);
+	if (feat_raw != nullptr)
+		LLVMDisposeMessage(feat_raw);
+
+	LLVMTargetMachineRef lljit_tm = LLVMCreateTargetMachine(
+		target,
+		triple_str.c_str(),
+		cpu_str.c_str(),
+		feat_str.c_str(),
+		LLVMCodeGenLevelDefault,
+		LLVMRelocPIC,
+		LLVMCodeModelDefault);
+	if (lljit_tm == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = "LLVMCreateTargetMachine for LLJIT PIC failed";
+		return false;
+	}
+
+	/* Takes ownership of lljit_tm and destroys it before returning. */
+	LLVMOrcJITTargetMachineBuilderRef jtmb =
+		LLVMOrcJITTargetMachineBuilderCreateFromTargetMachine(lljit_tm);
+
+	LLVMOrcLLJITBuilderRef builder = LLVMOrcCreateLLJITBuilder();
+	LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(builder, jtmb);
+
+	LLVMOrcLLJITRef lljit = nullptr;
+	if (consume_llvm_error(LLVMOrcCreateLLJIT(&lljit, builder), out_err))
+		return false;
+
+	LLVMOrcDefinitionGeneratorRef dg = nullptr;
+	LLVMErrorRef dg_err = LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
+		&dg, LLVMOrcLLJITGetGlobalPrefix(lljit), nullptr, nullptr);
+	if (dg_err == nullptr && dg != nullptr)
+		LLVMOrcJITDylibAddGenerator(LLVMOrcLLJITGetMainJITDylib(lljit), dg);
+	else if (dg_err != nullptr)
+		LLVMConsumeError(dg_err);
+
+	if (!register_deform_helper_symbols_locked(lljit, out_err))
+	{
+		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
+		if (d_err != nullptr)
+			LLVMConsumeError(d_err);
+		return false;
+	}
+
+	g_engine.triple = triple_str;
+	g_engine.cpu = cpu_str;
+	g_engine.features = feat_str;
+	g_engine.lljit = lljit;
+	g_engine.target = target;
+	g_engine.initialized = true;
+	++g_engine.lljit_init_count;
+
+	const auto t1 = std::chrono::steady_clock::now();
+	if (out_init_ns != nullptr)
+	{
+		*out_init_ns = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+	}
+	return true;
+}
+
+static uint8_t
+resolve_effective_opt_tier(uint8_t tier)
+{
+	if (tier > YAAP_JIT_OPT_AGGRESSIVE_O3)
+		return YAAP_JIT_OPT_LIGHT_O1;
+	return tier;
+}
+
+static const char *
+pass_pipeline_for_tier(uint8_t eff_tier)
+{
+	switch (eff_tier)
+	{
+		case YAAP_JIT_OPT_BASELINE_FAST: return "default<O0>";
+		case YAAP_JIT_OPT_LIGHT_O1:      return "default<O1>";
+		case YAAP_JIT_OPT_DEFAULT_O2:    return "default<O2>";
+		case YAAP_JIT_OPT_AGGRESSIVE_O3: return "default<O3>";
+		default:                         return "default<O1>";
+	}
+}
+
+static LLVMTargetMachineRef
+pass_target_machine_for_tier_locked(uint8_t eff_tier)
+{
+	LLVMTargetMachineRef *slot = &g_engine.pass_tm_o1;
+	LLVMCodeGenOptLevel cg_level = LLVMCodeGenLevelLess;
+	switch (eff_tier)
+	{
+		case YAAP_JIT_OPT_BASELINE_FAST:
+			slot = &g_engine.pass_tm_fast;
+			cg_level = LLVMCodeGenLevelNone;
+			break;
+		case YAAP_JIT_OPT_LIGHT_O1:
+			slot = &g_engine.pass_tm_o1;
+			cg_level = LLVMCodeGenLevelLess;
+			break;
+		case YAAP_JIT_OPT_DEFAULT_O2:
+			slot = &g_engine.pass_tm_default;
+			cg_level = LLVMCodeGenLevelDefault;
+			break;
+		case YAAP_JIT_OPT_AGGRESSIVE_O3:
+			slot = &g_engine.pass_tm_aggressive;
+			cg_level = LLVMCodeGenLevelAggressive;
+			break;
+		default:
+			break;
+	}
+	if (*slot == nullptr && g_engine.target != nullptr)
+	{
+		*slot = LLVMCreateTargetMachine(
+			g_engine.target,
+			g_engine.triple.c_str(),
+			g_engine.cpu.c_str(),
+			g_engine.features.c_str(),
+			cg_level,
+			LLVMRelocPIC,
+			LLVMCodeModelDefault);
+	}
+	return *slot;
+}
+
+static bool
+allocate_thread_safe_llvm_context(LLVMOrcThreadSafeContextRef *out_tsc,
+								  LLVMContextRef *out_lc)
+{
+#if LLVM_VERSION_MAJOR >= 21
+	LLVMContextRef lc = LLVMContextCreate();
+	if (lc == nullptr)
+		return false;
+	LLVMOrcThreadSafeContextRef tsc =
+		LLVMOrcCreateNewThreadSafeContextFromLLVMContext(lc);
+	if (tsc == nullptr)
+	{
+		LLVMContextDispose(lc);
+		return false;
+	}
+#else
+	LLVMOrcThreadSafeContextRef tsc = LLVMOrcCreateNewThreadSafeContext();
+	if (tsc == nullptr)
+		return false;
+	LLVMContextRef lc = LLVMOrcThreadSafeContextGetContext(tsc);
+	if (lc == nullptr)
+	{
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		return false;
+	}
+#endif
+	*out_tsc = tsc;
+	*out_lc = lc;
+	return true;
 }
 
 static inline LLVMTypeRef
@@ -67,13 +398,6 @@ static inline LLVMValueRef
 l_sizet_const(LLVMTypeRef type_sizet, size_t i)
 {
 	return LLVMConstInt(type_sizet, i, 0);
-}
-
-static inline LLVMValueRef
-l_ptr_const(LLVMTypeRef type_sizet, const void *ptr, LLVMTypeRef type)
-{
-	LLVMValueRef c = LLVMConstInt(type_sizet, reinterpret_cast<uintptr_t>(ptr), 0);
-	return LLVMConstIntToPtr(c, type);
 }
 
 static inline LLVMValueRef
@@ -112,6 +436,15 @@ l_call(LLVMBuilderRef b, LLVMTypeRef fn_ty, LLVMValueRef fn, LLVMValueRef *args,
 	return LLVMBuildCall2(b, fn_ty, fn, args, nargs, name);
 }
 
+static inline LLVMValueRef
+l_declare_ext_fn(LLVMModuleRef mod, const char *name, LLVMTypeRef fn_ty)
+{
+	LLVMValueRef fn = LLVMGetNamedFunction(mod, name);
+	if (fn == nullptr)
+		fn = LLVMAddFunction(mod, name, fn_ty);
+	return fn;
+}
+
 static inline LLVMBasicBlockRef
 l_bb_append_v(LLVMValueRef f, const char *fmt, ...)
 {
@@ -125,6 +458,27 @@ l_bb_append_v(LLVMValueRef f, const char *fmt, ...)
 }
 
 static inline void
+l_func_alwaysinline(LLVMValueRef fn_val)
+{
+	static const char attr_name[] = "alwaysinline";
+	unsigned id = LLVMGetEnumAttributeKindForName(attr_name, sizeof(attr_name) - 1);
+	LLVMContextRef lc = LLVMGetTypeContext(LLVMTypeOf(fn_val));
+	LLVMAttributeRef ctx_attr = LLVMCreateEnumAttribute(lc, id, 0);
+	LLVMAddAttributeAtIndex(fn_val, LLVMAttributeFunctionIndex, ctx_attr);
+}
+
+static inline void
+l_param_add_enum_attr(LLVMValueRef fn_val, unsigned arg_zero_based, const char *attr_name, size_t attr_len)
+{
+	unsigned id = LLVMGetEnumAttributeKindForName(attr_name, attr_len);
+	if (id == 0)
+		return;
+	LLVMContextRef lc = LLVMGetTypeContext(LLVMTypeOf(fn_val));
+	LLVMAttributeRef attr = LLVMCreateEnumAttribute(lc, id, 0);
+	LLVMAddAttributeAtIndex(fn_val, static_cast<LLVMAttributeIndex>(arg_zero_based + 1u), attr);
+}
+
+static inline void
 l_callsite_alwaysinline(LLVMValueRef call_val)
 {
 	static const char attr_name[] = "alwaysinline";
@@ -132,6 +486,14 @@ l_callsite_alwaysinline(LLVMValueRef call_val)
 	LLVMAttributeRef attr =
 		LLVMCreateEnumAttribute(LLVMGetTypeContext(LLVMTypeOf(call_val)), id, 0);
 	LLVMAddCallSiteAttribute(call_val, LLVMAttributeFunctionIndex, attr);
+}
+
+static inline void
+l_mark_invariant_load(LLVMContextRef lc, LLVMValueRef load_inst)
+{
+	unsigned kind = LLVMGetMDKindIDInContext(lc, "invariant.load", 14);
+	LLVMMetadataRef empty_md = LLVMMDNodeInContext2(lc, nullptr, 0);
+	LLVMSetMetadata(load_inst, kind, LLVMMetadataAsValue(lc, empty_md));
 }
 
 static LLVMTypeRef
@@ -152,17 +514,193 @@ build_heap_tuple_header_llvm_type(LLVMContextRef lc, const YaapJitLayoutInfo *la
 	return hdr_ty;
 }
 
-struct YaapOrcJitHandle {
-	LLVMOrcLLJITRef lljit = nullptr;
-};
+/*
+ * Fast inline 16B YaapStringView builder for short 1-byte varlenas (<= 12B payload).
+ *
+ * Uses exact 8-4-2-1 power-of-two unaligned loads so it never reads past the
+ * end of the tuple (page-boundary safe on 8 KiB PostgreSQL Heap buffers) and
+ * leaves unused inline bytes zero-padded, bypassing C++ helper calls completely
+ * for short VARCHAR / TEXT / BPCHAR values.
+ */
+static LLVMValueRef
+build_inline_stringref_store_helper(LLVMModuleRef mod,
+									LLVMContextRef lc,
+									LLVMTypeRef str_fn_ty,
+									LLVMValueRef v_str_fallback_fn,
+									const char *parent_funcname)
+{
+	LLVMTypeRef type_i8 = LLVMInt8TypeInContext(lc);
+	LLVMTypeRef type_i16 = LLVMInt16TypeInContext(lc);
+	LLVMTypeRef type_i32 = LLVMInt32TypeInContext(lc);
+	LLVMTypeRef type_i64 = LLVMInt64TypeInContext(lc);
+	LLVMBuilderRef b = LLVMCreateBuilderInContext(lc);
+
+	char helper_name[160];
+	std::snprintf(helper_name, sizeof(helper_name), "%s_str_inl12", parent_funcname);
+	LLVMValueRef v_func = LLVMAddFunction(mod, helper_name, str_fn_ty);
+	LLVMSetLinkage(v_func, LLVMInternalLinkage);
+
+	LLVMValueRef v_ptr = LLVMGetParam(v_func, 0);
+	LLVMValueRef v_dst = LLVMGetParam(v_func, 1);
+	LLVMValueRef v_chunk = LLVMGetParam(v_func, 2);
+
+	LLVMBasicBlockRef b_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
+	LLVMBasicBlockRef b_chk_len = LLVMAppendBasicBlockInContext(lc, v_func, "chk_len");
+	LLVMBasicBlockRef b_inl = LLVMAppendBasicBlockInContext(lc, v_func, "inl");
+	LLVMBasicBlockRef b_c8 = LLVMAppendBasicBlockInContext(lc, v_func, "c8");
+	LLVMBasicBlockRef b_m8 = LLVMAppendBasicBlockInContext(lc, v_func, "m8");
+	LLVMBasicBlockRef b_c4 = LLVMAppendBasicBlockInContext(lc, v_func, "c4");
+	LLVMBasicBlockRef b_m4 = LLVMAppendBasicBlockInContext(lc, v_func, "m4");
+	LLVMBasicBlockRef b_c2 = LLVMAppendBasicBlockInContext(lc, v_func, "c2");
+	LLVMBasicBlockRef b_m2 = LLVMAppendBasicBlockInContext(lc, v_func, "m2");
+	LLVMBasicBlockRef b_c1 = LLVMAppendBasicBlockInContext(lc, v_func, "c1");
+	LLVMBasicBlockRef b_done = LLVMAppendBasicBlockInContext(lc, v_func, "done");
+	LLVMBasicBlockRef b_fallback = LLVMAppendBasicBlockInContext(lc, v_func, "fallback");
+
+	auto gep_i8_const = [&](LLVMValueRef base, uint32_t off) {
+		LLVMValueRef idx = LLVMConstInt(type_i32, off, 0);
+		return LLVMBuildGEP2(b, type_i8, base, &idx, 1, "");
+	};
+	auto gep_i8_dyn = [&](LLVMValueRef base, LLVMValueRef off32) {
+		return LLVMBuildGEP2(b, type_i8, base, &off32, 1, "");
+	};
+
+	LLVMPositionBuilderAtEnd(b, b_entry);
+	LLVMValueRef v_hdr = LLVMBuildLoad2(b, type_i8, v_ptr, "hdr");
+	LLVMValueRef v_tag1 = LLVMBuildICmp(
+		b, LLVMIntEQ,
+		LLVMBuildAnd(b, v_hdr, LLVMConstInt(type_i8, 0x01, 0), ""),
+		LLVMConstInt(type_i8, 0x01, 0), "is_1b");
+	LLVMValueRef v_not_ext = LLVMBuildICmp(
+		b, LLVMIntNE, v_hdr, LLVMConstInt(type_i8, 0x01, 0), "not_1be");
+	LLVMBuildCondBr(b, LLVMBuildAnd(b, v_tag1, v_not_ext, ""), b_chk_len, b_fallback);
+
+	LLVMPositionBuilderAtEnd(b, b_chk_len);
+	LLVMValueRef v_tot = LLVMBuildZExt(
+		b, LLVMBuildLShr(b, v_hdr, LLVMConstInt(type_i8, 1, 0), ""), type_i32, "tot_len");
+	LLVMValueRef v_ge1 = LLVMBuildICmp(b, LLVMIntUGE, v_tot, LLVMConstInt(type_i32, 1, 0), "");
+	LLVMValueRef v_le13 = LLVMBuildICmp(b, LLVMIntULE, v_tot, LLVMConstInt(type_i32, 13, 0), "");
+	LLVMBuildCondBr(b, LLVMBuildAnd(b, v_ge1, v_le13, ""), b_inl, b_fallback);
+
+	LLVMPositionBuilderAtEnd(b, b_inl);
+	LLVMValueRef v_len = LLVMBuildSub(b, v_tot, LLVMConstInt(type_i32, 1, 0), "pay_len");
+	/* Zero-init 16-byte YaapStringView and write 32-bit length at offset 0 */
+	LLVMValueRef st_z0 = LLVMBuildStore(
+		b, LLVMConstInt(type_i64, 0, 0), LLVMBuildBitCast(b, v_dst, l_ptr(type_i64), ""));
+	LLVMSetAlignment(st_z0, 4);
+	LLVMValueRef st_z1 = LLVMBuildStore(
+		b, LLVMConstInt(type_i64, 0, 0),
+		LLVMBuildBitCast(b, gep_i8_const(v_dst, 8), l_ptr(type_i64), ""));
+	LLVMSetAlignment(st_z1, 4);
+	LLVMValueRef st_len = LLVMBuildStore(
+		b, v_len, LLVMBuildBitCast(b, v_dst, l_ptr(type_i32), ""));
+	LLVMSetAlignment(st_len, 4);
+
+	LLVMValueRef v_src = gep_i8_const(v_ptr, 1);
+	LLVMValueRef v_out = gep_i8_const(v_dst, 4);
+
+	LLVMValueRef v_has8 = LLVMBuildICmp(
+		b, LLVMIntNE, LLVMBuildAnd(b, v_len, LLVMConstInt(type_i32, 8, 0), ""),
+		LLVMConstInt(type_i32, 0, 0), "");
+	LLVMBuildCondBr(b, v_has8, b_c8, b_m8);
+
+	LLVMPositionBuilderAtEnd(b, b_c8);
+	{
+		LLVMValueRef ld8 = LLVMBuildLoad2(b, type_i64, LLVMBuildBitCast(b, v_src, l_ptr(type_i64), ""), "");
+		LLVMSetAlignment(ld8, 1);
+		LLVMValueRef st8 = LLVMBuildStore(b, ld8, LLVMBuildBitCast(b, v_out, l_ptr(type_i64), ""));
+		LLVMSetAlignment(st8, 4);
+		LLVMBuildBr(b, b_m8);
+	}
+
+	LLVMPositionBuilderAtEnd(b, b_m8);
+	LLVMValueRef off1 = LLVMBuildPhi(b, type_i32, "off1");
+	{
+		LLVMValueRef vals[2] = {LLVMConstInt(type_i32, 0, 0), LLVMConstInt(type_i32, 8, 0)};
+		LLVMBasicBlockRef bbs[2] = {b_inl, b_c8};
+		LLVMAddIncoming(off1, vals, bbs, 2);
+	}
+	LLVMValueRef v_has4 = LLVMBuildICmp(
+		b, LLVMIntNE, LLVMBuildAnd(b, v_len, LLVMConstInt(type_i32, 4, 0), ""),
+		LLVMConstInt(type_i32, 0, 0), "");
+	LLVMBuildCondBr(b, v_has4, b_c4, b_m4);
+
+	LLVMPositionBuilderAtEnd(b, b_c4);
+	{
+		LLVMValueRef ld4 = LLVMBuildLoad2(
+			b, type_i32, LLVMBuildBitCast(b, gep_i8_dyn(v_src, off1), l_ptr(type_i32), ""), "");
+		LLVMSetAlignment(ld4, 1);
+		LLVMValueRef st4 = LLVMBuildStore(
+			b, ld4, LLVMBuildBitCast(b, gep_i8_dyn(v_out, off1), l_ptr(type_i32), ""));
+		LLVMSetAlignment(st4, 4);
+	}
+	LLVMValueRef off1_p4 = LLVMBuildAdd(b, off1, LLVMConstInt(type_i32, 4, 0), "off1_p4");
+	LLVMBuildBr(b, b_m4);
+
+	LLVMPositionBuilderAtEnd(b, b_m4);
+	LLVMValueRef off2 = LLVMBuildPhi(b, type_i32, "off2");
+	{
+		LLVMValueRef vals[2] = {off1, off1_p4};
+		LLVMBasicBlockRef bbs[2] = {b_m8, b_c4};
+		LLVMAddIncoming(off2, vals, bbs, 2);
+	}
+	LLVMValueRef v_has2 = LLVMBuildICmp(
+		b, LLVMIntNE, LLVMBuildAnd(b, v_len, LLVMConstInt(type_i32, 2, 0), ""),
+		LLVMConstInt(type_i32, 0, 0), "");
+	LLVMBuildCondBr(b, v_has2, b_c2, b_m2);
+
+	LLVMPositionBuilderAtEnd(b, b_c2);
+	{
+		LLVMValueRef ld2 = LLVMBuildLoad2(
+			b, type_i16, LLVMBuildBitCast(b, gep_i8_dyn(v_src, off2), l_ptr(type_i16), ""), "");
+		LLVMSetAlignment(ld2, 1);
+		LLVMValueRef st2 = LLVMBuildStore(
+			b, ld2, LLVMBuildBitCast(b, gep_i8_dyn(v_out, off2), l_ptr(type_i16), ""));
+		LLVMSetAlignment(st2, 2);
+	}
+	LLVMValueRef off2_p2 = LLVMBuildAdd(b, off2, LLVMConstInt(type_i32, 2, 0), "off2_p2");
+	LLVMBuildBr(b, b_m2);
+
+	LLVMPositionBuilderAtEnd(b, b_m2);
+	LLVMValueRef off3 = LLVMBuildPhi(b, type_i32, "off3");
+	{
+		LLVMValueRef vals[2] = {off2, off2_p2};
+		LLVMBasicBlockRef bbs[2] = {b_m4, b_c2};
+		LLVMAddIncoming(off3, vals, bbs, 2);
+	}
+	LLVMValueRef v_has1 = LLVMBuildICmp(
+		b, LLVMIntNE, LLVMBuildAnd(b, v_len, LLVMConstInt(type_i32, 1, 0), ""),
+		LLVMConstInt(type_i32, 0, 0), "");
+	LLVMBuildCondBr(b, v_has1, b_c1, b_done);
+
+	LLVMPositionBuilderAtEnd(b, b_c1);
+	{
+		LLVMValueRef ld1 = LLVMBuildLoad2(b, type_i8, gep_i8_dyn(v_src, off3), "");
+		LLVMBuildStore(b, ld1, gep_i8_dyn(v_out, off3));
+		LLVMBuildBr(b, b_done);
+	}
+
+	LLVMPositionBuilderAtEnd(b, b_done);
+	LLVMBuildRetVoid(b);
+
+	LLVMPositionBuilderAtEnd(b, b_fallback);
+	{
+		LLVMValueRef args[3] = {v_ptr, v_dst, v_chunk};
+		l_call(b, str_fn_ty, v_str_fallback_fn, args, 3, "");
+		LLVMBuildRetVoid(b);
+	}
+
+	LLVMDisposeBuilder(b);
+	return v_func;
+}
 
 static LLVMValueRef
 build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
-										 LLVMContextRef lc,
-										 const YaapJitLayoutInfo *layout,
-										 LLVMTypeRef num_fn_ty,
-										 LLVMValueRef v_num_fallback_fn,
-										 const char *parent_funcname)
+									   LLVMContextRef lc,
+									   const YaapJitLayoutInfo *layout,
+									   LLVMTypeRef num_fn_ty,
+									   LLVMValueRef v_num_fallback_fn,
+									   const char *parent_funcname)
 {
 	LLVMTypeRef type_i1 = LLVMInt1TypeInContext(lc);
 	LLVMTypeRef type_i8 = LLVMInt8TypeInContext(lc);
@@ -199,7 +737,7 @@ build_numeric_scale2_fast_store_helper(LLVMModuleRef mod,
 		return gep_i8(base, idx, name);
 	};
 
-	char helper_name[128];
+	char helper_name[160];
 	std::snprintf(helper_name, sizeof(helper_name), "%s_numeric_s2_fast", parent_funcname);
 	LLVMValueRef v_func = LLVMAddFunction(mod, helper_name, num_fn_ty);
 	LLVMSetLinkage(v_func, LLVMInternalLinkage);
@@ -542,7 +1080,6 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	LLVMContextRef lc = LLVMGetModuleContext(mod);
 	LLVMBuilderRef b = LLVMCreateBuilderInContext(lc);
 	const YaapJitLayoutInfo *layout = req->layout;
-	const YaapJitRuntimeHelpers *helpers = req->helpers;
 
 	LLVMTypeRef type_i8 = LLVMInt8TypeInContext(lc);
 	LLVMTypeRef type_i16 = LLVMInt16TypeInContext(lc);
@@ -560,6 +1097,8 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	};
 	LLVMTypeRef func_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), param_types, 5, 0);
 	LLVMValueRef v_func = LLVMAddFunction(mod, funcname, func_sig);
+	if (req->want_batch)
+		l_func_alwaysinline(v_func);
 	LLVMValueRef v_tuphdr = LLVMGetParam(v_func, 0);
 	LLVMValueRef v_col_data = LLVMGetParam(v_func, 1);
 	LLVMValueRef v_col_validity = LLVMGetParam(v_func, 2);
@@ -582,15 +1121,43 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	LLVMTypeRef bpchar1_fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), bpchar1_fn_args, 2, 0);
 	LLVMTypeRef varsize_any_ty = LLVMFunctionType(type_sizet, varsize_any_args, 1, 0);
 
-	LLVMValueRef v_num_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_numeric64_fast), l_ptr(num_fn_ty));
-	LLVMValueRef v_num64_scaled_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_numeric64_scaled), l_ptr(num64_scaled_fn_ty));
-	LLVMValueRef v_num128_scaled_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_numeric128_scaled), l_ptr(num128_scaled_fn_ty));
-	LLVMValueRef v_str_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_stringref_owned), l_ptr(str_fn_ty));
-	LLVMValueRef v_name_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_nameref_owned), l_ptr(str_fn_ty));
-	LLVMValueRef v_fixed_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_fixed_bytes), l_ptr(fixed_fn_ty));
-	LLVMValueRef v_bpchar1_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->store_bpchar1_uint8), l_ptr(bpchar1_fn_ty));
-	LLVMValueRef v_varsize_any_fn = l_ptr_const(type_sizet, reinterpret_cast<const void *>(helpers->varsize_any), l_ptr(varsize_any_ty));
-	LLVMValueRef v_num_fast_s2_fn = build_numeric_scale2_fast_store_helper(mod, lc, layout, num_fn_ty, v_num_fn, funcname);
+	/* 100% PIC external symbol declarations resolved per-process via JITLink */
+	LLVMValueRef v_num_fn = l_declare_ext_fn(mod, "yaap_df_hlp_num64_fast", num_fn_ty);
+	LLVMValueRef v_num64_scaled_fn = l_declare_ext_fn(mod, "yaap_df_hlp_num64_scaled", num64_scaled_fn_ty);
+	LLVMValueRef v_num128_scaled_fn = l_declare_ext_fn(mod, "yaap_df_hlp_num128_scaled", num128_scaled_fn_ty);
+	LLVMValueRef v_str_fn = l_declare_ext_fn(mod, "yaap_df_hlp_str_owned", str_fn_ty);
+	LLVMValueRef v_name_fn = l_declare_ext_fn(mod, "yaap_df_hlp_name_owned", str_fn_ty);
+	LLVMValueRef v_fixed_fn = l_declare_ext_fn(mod, "yaap_df_hlp_fixed_bytes", fixed_fn_ty);
+	LLVMValueRef v_bpchar1_fn = l_declare_ext_fn(mod, "yaap_df_hlp_bpchar1_u8", bpchar1_fn_ty);
+	LLVMValueRef v_varsize_any_fn = l_declare_ext_fn(mod, "yaap_df_hlp_varsize_any", varsize_any_ty);
+
+	int numeric_fast_target_count = 0;
+	int inline_str_target_count = 0;
+	for (int32_t i = 0; i < req->ntargets; i++)
+	{
+		if (req->targets[i].decode_kind == YAAP_JIT_DECODE_NUMERIC &&
+			req->targets[i].numeric_scale == layout->fast_numeric_scale &&
+			req->targets[i].numeric_prec > 0 &&
+			req->targets[i].numeric_prec <= 18)
+		{
+			++numeric_fast_target_count;
+		}
+		else if (!layout->big_endian &&
+				 (req->targets[i].decode_kind == YAAP_JIT_DECODE_STRING_REF ||
+				  req->targets[i].decode_kind == YAAP_JIT_DECODE_VARLENA_RAW))
+		{
+			++inline_str_target_count;
+		}
+	}
+	LLVMValueRef v_num_fast_s2_fn = (numeric_fast_target_count > 0)
+		? build_numeric_scale2_fast_store_helper(mod, lc, layout, num_fn_ty, v_num_fn, funcname)
+		: nullptr;
+	LLVMValueRef v_str_inl12_fn = (inline_str_target_count > 0)
+		? build_inline_stringref_store_helper(mod, lc, str_fn_ty, v_str_fn, funcname)
+		: nullptr;
+
+	l_param_add_enum_attr(v_func, 1, "noalias", 7);
+	l_param_add_enum_attr(v_func, 2, "noalias", 7);
 
 	LLVMBasicBlockRef b_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
 	LLVMBasicBlockRef b_out = LLVMAppendBasicBlockInContext(lc, v_func, "out");
@@ -614,12 +1181,6 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 	}
 	else
 	{
-		int numeric_target_count = 0;
-		for (int32_t i = 0; i < req->ntargets; i++)
-		{
-			if (req->targets[i].decode_kind == YAAP_JIT_DECODE_NUMERIC)
-				++numeric_target_count;
-		}
 		int bpchar_block_id = 0;
 		std::vector<LLVMBasicBlockRef> attcheck(req->last_att_index + 1);
 		std::vector<LLVMBasicBlockRef> attstart(req->last_att_index + 1);
@@ -644,6 +1205,7 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 			LLVMValueRef v_dst_idx = LLVMConstInt(type_i32, target.dst_col, 0);
 			LLVMValueRef v_vm_ptr_ptr = LLVMBuildGEP2(b, l_ptr(type_i8), v_col_validity, &v_dst_idx, 1, "");
 			LLVMValueRef v_vm_ptr = LLVMBuildLoad2(b, l_ptr(type_i8), v_vm_ptr_ptr, "");
+			l_mark_invariant_load(lc, v_vm_ptr);
 
 			LLVMValueRef v_word_idx = LLVMBuildLShr(b, v_row_idx, LLVMConstInt(type_i32, 6, 0), "");
 			LLVMValueRef v_bit_idx32 = LLVMBuildAnd(b, v_row_idx, LLVMConstInt(type_i32, 63, 0), "");
@@ -666,6 +1228,7 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 			LLVMValueRef v_dst_idx = LLVMConstInt(type_i32, target.dst_col, 0);
 			LLVMValueRef v_data_ptr_ptr = LLVMBuildGEP2(b, l_ptr(type_i8), v_col_data, &v_dst_idx, 1, "");
 			LLVMValueRef v_data_array = LLVMBuildLoad2(b, l_ptr(type_i8), v_data_ptr_ptr, "");
+			l_mark_invariant_load(lc, v_data_array);
 
 			switch (static_cast<YaapJitDecodeKind>(target.decode_kind))
 			{
@@ -776,13 +1339,17 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 				case YAAP_JIT_DECODE_NUMERIC:
 				{
 					LLVMValueRef v_dest = LLVMBuildGEP2(b, type_i64, LLVMBuildBitCast(b, v_data_array, l_ptr(type_i64), ""), &v_row_idx, 1, "dest_num");
-					if (target.numeric_scale == layout->fast_numeric_scale &&
+					if (v_num_fast_s2_fn != nullptr &&
+						target.numeric_scale == layout->fast_numeric_scale &&
 						target.numeric_prec > 0 && target.numeric_prec <= 18)
 					{
 						LLVMValueRef args[] = {v_attdatap, v_dest};
 						LLVMValueRef v_call = l_call(b, num_fn_ty, v_num_fast_s2_fn, args, 2, "");
-						if (numeric_target_count <= 1)
+						if (numeric_fast_target_count <= 1)
+						{
+							l_func_alwaysinline(v_num_fast_s2_fn);
 							l_callsite_alwaysinline(v_call);
+						}
 					}
 					else
 					{
@@ -816,7 +1383,19 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 					LLVMValueRef v_dest_i8 = LLVMBuildBitCast(b, v_dest, l_ptr(type_i8), "");
 					LLVMValueRef v_owner_chunk_i8 = LLVMBuildBitCast(b, v_owner_chunk, l_ptr(type_i8), "");
 					LLVMValueRef args[] = {v_attdatap, v_dest_i8, v_owner_chunk_i8};
-					l_call(b, str_fn_ty, target.decode_kind == YAAP_JIT_DECODE_NAME ? v_name_fn : v_str_fn, args, 3, "");
+					if (target.decode_kind != YAAP_JIT_DECODE_NAME && v_str_inl12_fn != nullptr)
+					{
+						LLVMValueRef v_call = l_call(b, str_fn_ty, v_str_inl12_fn, args, 3, "");
+						if (inline_str_target_count <= 2)
+						{
+							l_func_alwaysinline(v_str_inl12_fn);
+							l_callsite_alwaysinline(v_call);
+						}
+					}
+					else
+					{
+						l_call(b, str_fn_ty, target.decode_kind == YAAP_JIT_DECODE_NAME ? v_name_fn : v_str_fn, args, 3, "");
+					}
 					break;
 				}
 				case YAAP_JIT_DECODE_FIXED_BYTES:
@@ -915,44 +1494,92 @@ compile_deform_to_datachunk(LLVMModuleRef mod,
 				for (int32_t i = current_target_idx; i < target_end_idx; i++)
 					store_target_notnull(req->targets[i], v_attdatap);
 
-				LLVMValueRef v_new_off;
-				if (att.attlen > 0)
+				if (att_index < req->last_att_index)
 				{
-					v_new_off = LLVMBuildAdd(b, v_off, l_sizet_const(type_sizet, static_cast<size_t>(att.attlen)), "next_off");
-					LLVMBuildStore(b, v_new_off, v_offp);
-				}
-				else
-				{
-					LLVMBasicBlockRef bb_short = l_bb_append_v(v_func, "att.%d.varshort", att_index);
-					LLVMBasicBlockRef bb_long = l_bb_append_v(v_func, "att.%d.varlong", att_index);
-					LLVMBasicBlockRef bb_merge = l_bb_append_v(v_func, "att.%d.varmerge", att_index);
+					LLVMValueRef v_new_off;
+					if (att.attlen > 0)
+					{
+						v_new_off = LLVMBuildAdd(b, v_off, l_sizet_const(type_sizet, static_cast<size_t>(att.attlen)), "next_off");
+						LLVMBuildStore(b, v_new_off, v_offp);
+					}
+					else if (!layout->big_endian)
+					{
+						LLVMBasicBlockRef bb_short = l_bb_append_v(v_func, "att.%d.varshort", att_index);
+						LLVMBasicBlockRef bb_check4b = l_bb_append_v(v_func, "att.%d.var4bchk", att_index);
+						LLVMBasicBlockRef bb_4b = l_bb_append_v(v_func, "att.%d.var4b", att_index);
+						LLVMBasicBlockRef bb_long = l_bb_append_v(v_func, "att.%d.varlong", att_index);
+						LLVMBasicBlockRef bb_merge = l_bb_append_v(v_func, "att.%d.varmerge", att_index);
 
-					LLVMValueRef v_byte0 = LLVMBuildLoad2(b, type_i8, v_attdatap, "varhdr_byte0");
-					LLVMValueRef v_has_1b_tag = LLVMBuildICmp(b, LLVMIntEQ,
-															  LLVMBuildAnd(b, v_byte0, LLVMConstInt(type_i8, 0x01, 0), ""),
-															  LLVMConstInt(type_i8, 0x01, 0), "is_1b_hdr");
-					LLVMValueRef v_not_1b_e = LLVMBuildICmp(b, LLVMIntNE, v_byte0, LLVMConstInt(type_i8, 0x01, 0), "not_1b_e");
-					LLVMValueRef v_is_short = LLVMBuildAnd(b, v_has_1b_tag, v_not_1b_e, "is_short_1b");
-					LLVMBuildCondBr(b, v_is_short, bb_short, bb_long);
+						LLVMValueRef v_byte0 = LLVMBuildLoad2(b, type_i8, v_attdatap, "varhdr_byte0");
+						LLVMValueRef v_low_bit1 = LLVMBuildICmp(
+							b, LLVMIntEQ,
+							LLVMBuildAnd(b, v_byte0, LLVMConstInt(type_i8, 0x01, 0), ""),
+							LLVMConstInt(type_i8, 0x01, 0), "is_1b_tag");
+						LLVMValueRef v_not_1b_e = LLVMBuildICmp(b, LLVMIntNE, v_byte0, LLVMConstInt(type_i8, 0x01, 0), "not_1b_e");
+						LLVMBuildCondBr(b, LLVMBuildAnd(b, v_low_bit1, v_not_1b_e, ""), bb_short, bb_check4b);
 
-					LLVMPositionBuilderAtEnd(b, bb_short);
-					LLVMValueRef v_short_len = LLVMBuildAnd(b,
-						LLVMBuildLShr(b, v_byte0, LLVMConstInt(type_i8, 1, 0), ""),
-						LLVMConstInt(type_i8, 0x7F, 0), "short_len");
-					LLVMValueRef v_short_incby = LLVMBuildZExt(b, v_short_len, type_sizet, "short_incby");
-					LLVMBuildBr(b, bb_merge);
+						LLVMPositionBuilderAtEnd(b, bb_short);
+						LLVMValueRef v_short_len = LLVMBuildAnd(
+							b, LLVMBuildLShr(b, v_byte0, LLVMConstInt(type_i8, 1, 0), ""),
+							LLVMConstInt(type_i8, 0x7F, 0), "short_len");
+						LLVMValueRef v_short_incby = LLVMBuildZExt(b, v_short_len, type_sizet, "short_incby");
+						LLVMBuildBr(b, bb_merge);
 
-					LLVMPositionBuilderAtEnd(b, bb_long);
-					LLVMValueRef v_long_incby = l_call(b, varsize_any_ty, v_varsize_any_fn, &v_attdatap, 1, "varsize_any");
-					LLVMBuildBr(b, bb_merge);
+						LLVMPositionBuilderAtEnd(b, bb_check4b);
+						LLVMBuildCondBr(b, v_low_bit1, bb_long, bb_4b);
 
-					LLVMPositionBuilderAtEnd(b, bb_merge);
-					LLVMValueRef v_incby_phi = LLVMBuildPhi(b, type_sizet, "incby_phi");
-					LLVMValueRef incby_vals[2] = { v_short_incby, v_long_incby };
-					LLVMBasicBlockRef incby_bbs[2] = { bb_short, bb_long };
-					LLVMAddIncoming(v_incby_phi, incby_vals, incby_bbs, 2);
-					v_new_off = LLVMBuildAdd(b, v_off, v_incby_phi, "next_off");
-					LLVMBuildStore(b, v_new_off, v_offp);
+						LLVMPositionBuilderAtEnd(b, bb_4b);
+						LLVMValueRef v_hdr32 = LLVMBuildLoad2(b, type_i32, LLVMBuildBitCast(b, v_attdatap, l_ptr(type_i32), ""), "hdr32");
+						LLVMSetAlignment(v_hdr32, 1);
+						LLVMValueRef v_4b_incby = LLVMBuildZExt(
+							b, LLVMBuildLShr(b, v_hdr32, LLVMConstInt(type_i32, 2, 0), ""), type_sizet, "incby_4b");
+						LLVMBuildBr(b, bb_merge);
+
+						LLVMPositionBuilderAtEnd(b, bb_long);
+						LLVMValueRef v_long_incby = l_call(b, varsize_any_ty, v_varsize_any_fn, &v_attdatap, 1, "varsize_any");
+						LLVMBuildBr(b, bb_merge);
+
+						LLVMPositionBuilderAtEnd(b, bb_merge);
+						LLVMValueRef v_incby_phi = LLVMBuildPhi(b, type_sizet, "incby_phi");
+						LLVMValueRef incby_vals[3] = { v_short_incby, v_4b_incby, v_long_incby };
+						LLVMBasicBlockRef incby_bbs[3] = { bb_short, bb_4b, bb_long };
+						LLVMAddIncoming(v_incby_phi, incby_vals, incby_bbs, 3);
+						v_new_off = LLVMBuildAdd(b, v_off, v_incby_phi, "next_off");
+						LLVMBuildStore(b, v_new_off, v_offp);
+					}
+					else
+					{
+						LLVMBasicBlockRef bb_short = l_bb_append_v(v_func, "att.%d.varshort", att_index);
+						LLVMBasicBlockRef bb_long = l_bb_append_v(v_func, "att.%d.varlong", att_index);
+						LLVMBasicBlockRef bb_merge = l_bb_append_v(v_func, "att.%d.varmerge", att_index);
+
+						LLVMValueRef v_byte0 = LLVMBuildLoad2(b, type_i8, v_attdatap, "varhdr_byte0");
+						LLVMValueRef v_has_1b_tag = LLVMBuildICmp(b, LLVMIntEQ,
+																  LLVMBuildAnd(b, v_byte0, LLVMConstInt(type_i8, 0x01, 0), ""),
+																  LLVMConstInt(type_i8, 0x01, 0), "is_1b_hdr");
+						LLVMValueRef v_not_1b_e = LLVMBuildICmp(b, LLVMIntNE, v_byte0, LLVMConstInt(type_i8, 0x01, 0), "not_1b_e");
+						LLVMValueRef v_is_short = LLVMBuildAnd(b, v_has_1b_tag, v_not_1b_e, "is_short_1b");
+						LLVMBuildCondBr(b, v_is_short, bb_short, bb_long);
+
+						LLVMPositionBuilderAtEnd(b, bb_short);
+						LLVMValueRef v_short_len = LLVMBuildAnd(b,
+							LLVMBuildLShr(b, v_byte0, LLVMConstInt(type_i8, 1, 0), ""),
+							LLVMConstInt(type_i8, 0x7F, 0), "short_len");
+						LLVMValueRef v_short_incby = LLVMBuildZExt(b, v_short_len, type_sizet, "short_incby");
+						LLVMBuildBr(b, bb_merge);
+
+						LLVMPositionBuilderAtEnd(b, bb_long);
+						LLVMValueRef v_long_incby = l_call(b, varsize_any_ty, v_varsize_any_fn, &v_attdatap, 1, "varsize_any");
+						LLVMBuildBr(b, bb_merge);
+
+						LLVMPositionBuilderAtEnd(b, bb_merge);
+						LLVMValueRef v_incby_phi = LLVMBuildPhi(b, type_sizet, "incby_phi");
+						LLVMValueRef incby_vals[2] = { v_short_incby, v_long_incby };
+						LLVMBasicBlockRef incby_bbs[2] = { bb_short, bb_long };
+						LLVMAddIncoming(v_incby_phi, incby_vals, incby_bbs, 2);
+						v_new_off = LLVMBuildAdd(b, v_off, v_incby_phi, "next_off");
+						LLVMBuildStore(b, v_new_off, v_offp);
+					}
 				}
 			}
 			LLVMBuildBr(b, b_next);
@@ -1003,6 +1630,9 @@ compile_deform_batch_wrapper(LLVMModuleRef mod,
 	};
 	LLVMTypeRef func_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), param_types, 6, 0);
 	LLVMValueRef v_func = LLVMAddFunction(mod, batch_funcname, func_sig);
+	l_param_add_enum_attr(v_func, 0, "noalias", 7);
+	l_param_add_enum_attr(v_func, 2, "noalias", 7);
+	l_param_add_enum_attr(v_func, 3, "noalias", 7);
 	LLVMValueRef v_tuphdrs = LLVMGetParam(v_func, 0);
 	LLVMValueRef v_n = LLVMGetParam(v_func, 1);
 	LLVMValueRef v_col_data = LLVMGetParam(v_func, 2);
@@ -1010,9 +1640,17 @@ compile_deform_batch_wrapper(LLVMModuleRef mod,
 	LLVMValueRef v_base_row_idx = LLVMGetParam(v_func, 4);
 	LLVMValueRef v_owner_chunk = LLVMGetParam(v_func, 5);
 
+	LLVMTypeRef pf_pt[4] = {l_ptr(type_i8), type_i32, type_i32, type_i32};
+	LLVMTypeRef pf_ty = LLVMFunctionType(LLVMVoidTypeInContext(lc), pf_pt, 4, 0);
+	LLVMValueRef fn_prefetch = LLVMGetNamedFunction(mod, "llvm.prefetch.p0");
+	if (fn_prefetch == nullptr)
+		fn_prefetch = LLVMAddFunction(mod, "llvm.prefetch.p0", pf_ty);
+
 	LLVMBasicBlockRef b_entry = LLVMAppendBasicBlockInContext(lc, v_func, "entry");
 	LLVMBasicBlockRef b_cond = LLVMAppendBasicBlockInContext(lc, v_func, "loop.cond");
 	LLVMBasicBlockRef b_body = LLVMAppendBasicBlockInContext(lc, v_func, "loop.body");
+	LLVMBasicBlockRef b_pf = LLVMAppendBasicBlockInContext(lc, v_func, "loop.pf");
+	LLVMBasicBlockRef b_call = LLVMAppendBasicBlockInContext(lc, v_func, "loop.call");
 	LLVMBasicBlockRef b_out = LLVMAppendBasicBlockInContext(lc, v_func, "out");
 
 	LLVMPositionBuilderAtEnd(b, b_entry);
@@ -1026,8 +1664,26 @@ compile_deform_batch_wrapper(LLVMModuleRef mod,
 	LLVMBuildCondBr(b, v_more, b_body, b_out);
 
 	LLVMPositionBuilderAtEnd(b, b_body);
+	LLVMValueRef v_pf_idx = LLVMBuildAdd(b, v_idx, LLVMConstInt(type_i32, 4, 0), "pf_idx");
+	LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, v_pf_idx, v_n, ""), b_pf, b_call);
+
+	LLVMPositionBuilderAtEnd(b, b_pf);
+	{
+		LLVMValueRef v_pf_hdr = LLVMBuildLoad2(b, type_hdr_ptr, LLVMBuildGEP2(b, type_hdr_ptr, v_tuphdrs, &v_pf_idx, 1, ""), "");
+		LLVMValueRef pf_args[4] = {
+			LLVMBuildBitCast(b, v_pf_hdr, l_ptr(type_i8), ""),
+			LLVMConstInt(type_i32, 0, 0),
+			LLVMConstInt(type_i32, 3, 0),
+			LLVMConstInt(type_i32, 1, 0)
+		};
+		LLVMBuildCall2(b, pf_ty, fn_prefetch, pf_args, 4, "");
+		LLVMBuildBr(b, b_call);
+	}
+
+	LLVMPositionBuilderAtEnd(b, b_call);
 	LLVMValueRef v_hdr_ptr = LLVMBuildGEP2(b, type_hdr_ptr, v_tuphdrs, &v_idx, 1, "hdr_ptr");
 	LLVMValueRef v_tuphdr = LLVMBuildLoad2(b, type_hdr_ptr, v_hdr_ptr, "tuphdr");
+	l_mark_invariant_load(lc, v_tuphdr);
 	LLVMValueRef v_row_idx = LLVMBuildAdd(b, v_base_row_idx, v_idx, "row_idx");
 	LLVMValueRef args[5] = {v_tuphdr, v_col_data, v_col_validity, v_row_idx, v_owner_chunk};
 	LLVMValueRef v_call = l_call(b, scalar_sig, v_scalar_fn, args, 5, "");
@@ -1045,39 +1701,511 @@ compile_deform_batch_wrapper(LLVMModuleRef mod,
 static bool
 yaap_llvmjit_probe_available(char *err_buf, size_t err_buf_len)
 {
-	ensure_llvm_native_target_initialized();
-
-	LLVMOrcJITTargetMachineBuilderRef jtmb = nullptr;
-	std::string msg;
-	LLVMErrorRef err = LLVMOrcJITTargetMachineBuilderDetectHost(&jtmb);
-	if (consume_llvm_error(err, &msg))
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	std::string llvm_err;
+	if (!ensure_singleton_engine_locked(nullptr, &llvm_err))
 	{
-		write_err(err_buf, err_buf_len, msg.c_str());
+		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
 	}
-	LLVMOrcDisposeJITTargetMachineBuilder(jtmb);
 	return true;
 }
 
 static void
 yaap_llvmjit_release_context(void *raw_ctx)
 {
-	auto *handle = static_cast<YaapOrcJitHandle *>(raw_ctx);
+	auto *handle = static_cast<YaapOrcModuleHandle *>(raw_ctx);
 	if (handle == nullptr)
 		return;
-	if (handle->lljit != nullptr)
-	{
-		LLVMErrorRef err = LLVMOrcDisposeLLJIT(handle->lljit);
-		if (err != nullptr)
-			LLVMConsumeError(err);
-		handle->lljit = nullptr;
-	}
+	SharedOrcModuleEntry *entry = handle->entry;
+	handle->entry = nullptr;
 	delete handle;
+	if (entry == nullptr)
+		return;
+
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	if (entry->refcount > 0)
+		--entry->refcount;
+	if (entry->refcount > 0)
+		return;
+
+	auto it = std::find(g_engine.active_modules.begin(),
+						g_engine.active_modules.end(),
+						entry);
+	if (it != g_engine.active_modules.end())
+		g_engine.active_modules.erase(it);
+
+	if (entry->rt != nullptr)
+	{
+		if (g_engine.initialized &&
+			g_engine.lljit != nullptr &&
+			entry->generation == g_engine.generation)
+		{
+			LLVMErrorRef err = LLVMOrcResourceTrackerRemove(entry->rt);
+			if (err != nullptr)
+				LLVMConsumeError(err);
+			if (g_engine.live_tracked_modules > 0)
+				--g_engine.live_tracked_modules;
+			++g_engine.evicted_modules;
+		}
+		LLVMOrcReleaseResourceTracker(entry->rt);
+		entry->rt = nullptr;
+	}
+	delete entry;
 }
 
 static void
 yaap_llvmjit_shutdown()
 {
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	for (SharedOrcModuleEntry *entry : g_engine.active_modules)
+	{
+		if (entry != nullptr && entry->rt != nullptr)
+		{
+			LLVMOrcReleaseResourceTracker(entry->rt);
+			entry->rt = nullptr;
+		}
+	}
+	g_engine.active_modules.clear();
+	if (g_engine.pass_tm_fast != nullptr)
+	{
+		LLVMDisposeTargetMachine(g_engine.pass_tm_fast);
+		g_engine.pass_tm_fast = nullptr;
+	}
+	if (g_engine.pass_tm_o1 != nullptr)
+	{
+		LLVMDisposeTargetMachine(g_engine.pass_tm_o1);
+		g_engine.pass_tm_o1 = nullptr;
+	}
+	if (g_engine.pass_tm_default != nullptr)
+	{
+		LLVMDisposeTargetMachine(g_engine.pass_tm_default);
+		g_engine.pass_tm_default = nullptr;
+	}
+	if (g_engine.pass_tm_aggressive != nullptr)
+	{
+		LLVMDisposeTargetMachine(g_engine.pass_tm_aggressive);
+		g_engine.pass_tm_aggressive = nullptr;
+	}
+	if (g_engine.lljit != nullptr)
+	{
+		LLVMErrorRef err = LLVMOrcDisposeLLJIT(g_engine.lljit);
+		if (err != nullptr)
+			LLVMConsumeError(err);
+		g_engine.lljit = nullptr;
+	}
+	g_engine.target = nullptr;
+	g_engine.initialized = false;
+	g_engine.live_tracked_modules = 0;
+	++g_engine.generation;
+}
+
+static void
+yaap_llvmjit_get_engine_stats(YaapJitEngineStats *out_stats)
+{
+	if (out_stats == nullptr)
+		return;
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	out_stats->lljit_init_count = g_engine.lljit_init_count;
+	out_stats->total_modules_compiled = g_engine.total_modules_compiled;
+	out_stats->live_tracked_modules = g_engine.live_tracked_modules;
+	out_stats->evicted_modules = g_engine.evicted_modules;
+	out_stats->object_cache_hits = g_engine.object_cache_hits;
+	out_stats->object_cache_stores = g_engine.object_cache_stores;
+}
+
+static void
+yaap_llvmjit_set_object_cache_callbacks(const YaapJitObjCacheCallbacks *cbs)
+{
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	if (cbs == nullptr)
+		std::memset(&g_obj_cache_cbs, 0, sizeof(g_obj_cache_cbs));
+	else
+		g_obj_cache_cbs = *cbs;
+}
+
+static std::vector<uint8_t>
+build_canonical_deform_key_locked(const YaapJitCompileRequest *req, uint64_t *out_hash)
+{
+	const size_t req_bytes = yaap_jit_serialize_deform_request(req, nullptr, 0);
+	const size_t env_bytes =
+		g_engine.triple.size() + 1u + g_engine.cpu.size() + 1u + g_engine.features.size() + 1u;
+	std::vector<uint8_t> key(req_bytes + env_bytes, 0);
+	if (req_bytes > 0)
+		(void) yaap_jit_serialize_deform_request(req, key.data(), req_bytes);
+	size_t pos = req_bytes;
+	if (!g_engine.triple.empty())
+	{
+		std::memcpy(key.data() + pos, g_engine.triple.data(), g_engine.triple.size());
+		pos += g_engine.triple.size();
+	}
+	key[pos++] = 0;
+	if (!g_engine.cpu.empty())
+	{
+		std::memcpy(key.data() + pos, g_engine.cpu.data(), g_engine.cpu.size());
+		pos += g_engine.cpu.size();
+	}
+	key[pos++] = 0;
+	if (!g_engine.features.empty())
+	{
+		std::memcpy(key.data() + pos, g_engine.features.data(), g_engine.features.size());
+		pos += g_engine.features.size();
+	}
+	key[pos++] = 0;
+	if (out_hash != nullptr)
+		*out_hash = yaap_jit_hash_bytes_seeded(key.data(), key.size(), 0x594141504A495433ULL);
+	return key;
+}
+
+static bool
+validate_deform_request_and_helpers(const YaapJitCompileRequest *req, std::string *out_err)
+{
+	const YaapJitRuntimeHelpers *h = req->helpers;
+	if (h->store_numeric64_fast == nullptr ||
+		h->store_numeric64_scaled == nullptr ||
+		h->store_numeric128_scaled == nullptr ||
+		h->store_stringref_owned == nullptr ||
+		h->store_nameref_owned == nullptr ||
+		h->store_fixed_bytes == nullptr ||
+		h->store_bpchar1_uint8 == nullptr ||
+		h->varsize_any == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = "JIT runtime helper table contains null function pointer";
+		return false;
+	}
+	if (req->ntargets <= 0 || req->targets == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = "deform request has no target columns";
+		return false;
+	}
+	if (req->last_att_index < -1)
+	{
+		if (out_err != nullptr)
+			*out_err = "deform request has invalid last_att_index";
+		return false;
+	}
+	if (req->last_att_index >= 0)
+	{
+		if (req->atts == nullptr || req->natts <= req->last_att_index)
+		{
+			if (out_err != nullptr)
+				*out_err = "deform request attribute metadata shorter than last_att_index";
+			return false;
+		}
+		for (int32_t a = 0; a <= req->last_att_index; ++a)
+		{
+			const int16_t len = req->atts[a].attlen;
+			if (len != -1 && len <= 0)
+			{
+				if (out_err != nullptr)
+					*out_err = "cstring or invalid-length attributes are not supported by deform JIT";
+				return false;
+			}
+		}
+	}
+	for (int32_t i = 0; i < req->ntargets; ++i)
+	{
+		const int16_t att_idx = req->targets[i].att_index;
+		if (att_idx < 0 || att_idx > req->last_att_index)
+		{
+			if (out_err != nullptr)
+				*out_err = "deform target att_index out of bounds";
+			return false;
+		}
+		if (i > 0 && req->targets[i - 1].att_index > att_idx)
+		{
+			if (out_err != nullptr)
+				*out_err = "deform targets must be sorted by att_index";
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+link_object_buffer_locked(LLVMMemoryBufferRef obj_buf,
+						  const char *sym0_name,
+						  uint64_t *out_sym0_addr,
+						  const char *sym1_name,
+						  uint64_t *out_sym1_addr,
+						  uint64_t key_hash,
+						  std::vector<uint8_t> &&key_bytes,
+						  bool uses_hash_sym,
+						  YaapOrcModuleHandle **out_handle,
+						  std::string *out_err)
+{
+	LLVMOrcJITDylibRef main_jd = LLVMOrcLLJITGetMainJITDylib(g_engine.lljit);
+	LLVMOrcResourceTrackerRef rt = LLVMOrcJITDylibCreateResourceTracker(main_jd);
+	if (rt == nullptr)
+	{
+		LLVMDisposeMemoryBuffer(obj_buf);
+		if (out_err != nullptr)
+			*out_err = "failed to allocate ORC ResourceTracker";
+		return false;
+	}
+
+	/* Ownership of obj_buf transfers unconditionally to LLJIT here */
+	if (consume_llvm_error(LLVMOrcLLJITAddObjectFileWithRT(g_engine.lljit, rt, obj_buf), out_err))
+	{
+		LLVMOrcReleaseResourceTracker(rt);
+		return false;
+	}
+
+	LLVMOrcExecutorAddress addr0 = 0;
+	if (consume_llvm_error(LLVMOrcLLJITLookup(g_engine.lljit, &addr0, sym0_name), out_err) ||
+		addr0 == 0)
+	{
+		LLVMErrorRef rm_err = LLVMOrcResourceTrackerRemove(rt);
+		if (rm_err != nullptr)
+			LLVMConsumeError(rm_err);
+		LLVMOrcReleaseResourceTracker(rt);
+		if (out_err != nullptr && out_err->empty())
+			*out_err = "primary JIT symbol lookup failed";
+		return false;
+	}
+	*out_sym0_addr = static_cast<uint64_t>(addr0);
+
+	uint64_t resolved_sym1 = 0;
+	if (sym1_name != nullptr && out_sym1_addr != nullptr)
+	{
+		LLVMOrcExecutorAddress addr1 = 0;
+		if (consume_llvm_error(LLVMOrcLLJITLookup(g_engine.lljit, &addr1, sym1_name), out_err) ||
+			addr1 == 0)
+		{
+			LLVMErrorRef rm_err = LLVMOrcResourceTrackerRemove(rt);
+			if (rm_err != nullptr)
+				LLVMConsumeError(rm_err);
+			LLVMOrcReleaseResourceTracker(rt);
+			if (out_err != nullptr && out_err->empty())
+				*out_err = "secondary JIT symbol lookup failed";
+			return false;
+		}
+		resolved_sym1 = static_cast<uint64_t>(addr1);
+		*out_sym1_addr = resolved_sym1;
+	}
+
+	auto *entry = new SharedOrcModuleEntry();
+	entry->rt = rt;
+	entry->generation = g_engine.generation;
+	entry->key_hash = key_hash;
+	entry->key_bytes = std::move(key_bytes);
+	entry->scalar_addr = static_cast<uint64_t>(addr0);
+	entry->batch_addr = resolved_sym1;
+	entry->refcount = 1;
+	entry->uses_hash_sym = uses_hash_sym;
+	g_engine.active_modules.push_back(entry);
+	++g_engine.live_tracked_modules;
+
+	auto *handle = new YaapOrcModuleHandle();
+	handle->entry = entry;
+	*out_handle = handle;
+	return true;
+}
+
+/* Returns 1 on HIT, 0 on MISS, -1 on link failure. */
+static int
+try_load_from_obj_cache_locked(uint64_t key_hash,
+							   uint32_t kind_tag,
+							   const std::vector<uint8_t> &key_bytes,
+							   const char *sym0_name,
+							   uint64_t *out_sym0_addr,
+							   const char *sym1_name,
+							   uint64_t *out_sym1_addr,
+							   YaapOrcModuleHandle **out_handle,
+							   uint64_t *out_link_ns,
+							   std::string *out_err)
+{
+	if (g_obj_cache_cbs.lookup == nullptr)
+		return 0;
+	const void *bytes = nullptr;
+	size_t len = 0;
+	void *lease = nullptr;
+	if (!g_obj_cache_cbs.lookup(g_obj_cache_cbs.user_ctx,
+								key_hash,
+								kind_tag,
+								key_bytes.data(),
+								key_bytes.size(),
+								&bytes,
+								&len,
+								&lease))
+		return 0;
+
+	const auto t_link_start = std::chrono::steady_clock::now();
+	LLVMMemoryBufferRef obj_buf = LLVMCreateMemoryBufferWithMemoryRangeCopy(
+		static_cast<const char *>(bytes), len, "yaap_pic_cached_obj");
+	if (g_obj_cache_cbs.release != nullptr)
+		g_obj_cache_cbs.release(g_obj_cache_cbs.user_ctx, lease);
+
+	if (obj_buf == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = "failed to copy cached PIC object buffer";
+		return -1;
+	}
+	std::vector<uint8_t> key_copy = key_bytes;
+	if (!link_object_buffer_locked(obj_buf,
+								   sym0_name,
+								   out_sym0_addr,
+								   sym1_name,
+								   out_sym1_addr,
+								   key_hash,
+								   std::move(key_copy),
+								   /*uses_hash_sym=*/true,
+								   out_handle,
+								   out_err))
+		return -1;
+
+	const auto t_link_end = std::chrono::steady_clock::now();
+	*out_link_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_link_end - t_link_start).count());
+	++g_engine.object_cache_hits;
+	return 1;
+}
+
+static inline void
+abort_obj_cache_compile_if_active(uint64_t key_hash,
+								  uint32_t kind_tag,
+								  const std::vector<uint8_t> &key_bytes)
+{
+	if (kind_tag != 0 && g_obj_cache_cbs.abort_compile != nullptr)
+	{
+		g_obj_cache_cbs.abort_compile(g_obj_cache_cbs.user_ctx,
+									  key_hash,
+									  kind_tag,
+									  key_bytes.data(),
+									  key_bytes.size());
+	}
+}
+
+static bool
+optimize_and_link_module_locked(LLVMModuleRef mod,
+								LLVMOrcThreadSafeContextRef tsc,
+								uint8_t opt_tier,
+								const char *sym0_name,
+								uint64_t *out_sym0_addr,
+								const char *sym1_name,
+								uint64_t *out_sym1_addr,
+								YaapOrcModuleHandle **out_handle,
+								uint64_t *out_opt_ns,
+								uint64_t *out_codegen_ns,
+								std::string *out_err,
+								uint64_t cache_key_hash,
+								uint32_t cache_kind_tag,
+								std::vector<uint8_t> &&cache_key_bytes,
+								bool uses_hash_sym)
+{
+	const uint8_t eff_tier = resolve_effective_opt_tier(opt_tier);
+	const auto t_opt_start = std::chrono::steady_clock::now();
+
+	LLVMTargetMachineRef pass_tm = pass_target_machine_for_tier_locked(eff_tier);
+	if (pass_tm == nullptr)
+	{
+		LLVMDisposeModule(mod);
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
+		if (out_err != nullptr)
+			*out_err = "persistent PIC TargetMachine unavailable";
+		return false;
+	}
+
+	{
+		char *verify_err = nullptr;
+		if (LLVMVerifyModule(mod, LLVMReturnStatusAction, &verify_err) != 0)
+		{
+			if (out_err != nullptr)
+				*out_err = (verify_err != nullptr) ? verify_err : "LLVMVerifyModule failed on deform IR";
+			if (verify_err != nullptr)
+				LLVMDisposeMessage(verify_err);
+			abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
+			LLVMDisposeModule(mod);
+			LLVMOrcDisposeThreadSafeContext(tsc);
+			return false;
+		}
+		if (verify_err != nullptr)
+			LLVMDisposeMessage(verify_err);
+	}
+
+	{
+		LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
+		LLVMErrorRef pass_err = LLVMRunPasses(mod, pass_pipeline_for_tier(eff_tier), pass_tm, opts);
+		LLVMDisposePassBuilderOptions(opts);
+		if (consume_llvm_error(pass_err, out_err))
+		{
+			abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
+			LLVMDisposeModule(mod);
+			LLVMOrcDisposeThreadSafeContext(tsc);
+			return false;
+		}
+	}
+
+	const auto t_opt_end = std::chrono::steady_clock::now();
+	*out_opt_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_opt_end - t_opt_start).count());
+
+	/*
+	 * Emit relocatable PIC object code directly via our persistent singleton
+	 * TargetMachine rather than LLVMOrcLLJITAddLLVMIRModuleWithRT (whose default
+	 * ConcurrentIRCompiler re-creates TargetMachine on every module in ~10 ms),
+	 * then immediately free LLVMModule + LLVMContext so cached kernels retain
+	 * zero IR memory.
+	 */
+	LLVMMemoryBufferRef obj_buf = nullptr;
+	char *emit_err = nullptr;
+	if (LLVMTargetMachineEmitToMemoryBuffer(pass_tm, mod, LLVMObjectFile, &emit_err, &obj_buf) != 0 ||
+		obj_buf == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = (emit_err != nullptr) ? emit_err : "LLVMTargetMachineEmitToMemoryBuffer failed";
+		if (emit_err != nullptr)
+			LLVMDisposeMessage(emit_err);
+		abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
+		LLVMDisposeModule(mod);
+		LLVMOrcDisposeThreadSafeContext(tsc);
+		return false;
+	}
+	if (emit_err != nullptr)
+		LLVMDisposeMessage(emit_err);
+
+	LLVMDisposeModule(mod);
+	LLVMOrcDisposeThreadSafeContext(tsc);
+
+	/* Publish relocatable PIC .o bytes to cross-process shared cache before LLJIT takes ownership */
+	if (cache_kind_tag != 0 && g_obj_cache_cbs.store != nullptr)
+	{
+		const char *obj_bytes = LLVMGetBufferStart(obj_buf);
+		const size_t obj_len = LLVMGetBufferSize(obj_buf);
+		if (obj_bytes != nullptr && obj_len > 0)
+		{
+			g_obj_cache_cbs.store(g_obj_cache_cbs.user_ctx,
+								  cache_key_hash,
+								  cache_kind_tag,
+								  cache_key_bytes.data(),
+								  cache_key_bytes.size(),
+								  obj_bytes,
+								  obj_len);
+			++g_engine.object_cache_stores;
+		}
+	}
+
+	if (!link_object_buffer_locked(obj_buf,
+								   sym0_name,
+								   out_sym0_addr,
+								   sym1_name,
+								   out_sym1_addr,
+								   cache_key_hash,
+								   std::move(cache_key_bytes),
+								   uses_hash_sym,
+								   out_handle,
+								   out_err))
+		return false;
+
+	const auto t_cg_end = std::chrono::steady_clock::now();
+	*out_codegen_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_cg_end - t_opt_end).count());
+	++g_engine.total_modules_compiled;
+	return true;
 }
 
 static bool
@@ -1096,186 +2224,230 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 		write_err(err_buf, err_buf_len, "yaap_llvmjit ABI version mismatch");
 		return false;
 	}
+	std::string validation_err;
+	if (!validate_deform_request_and_helpers(req, &validation_err))
+	{
+		write_err(err_buf, err_buf_len, validation_err.c_str());
+		return false;
+	}
 
+	std::memset(out, 0, sizeof(*out));
 	const auto t_start = std::chrono::steady_clock::now();
-	ensure_llvm_native_target_initialized();
 
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	g_bound_deform_helpers = *req->helpers;
 	std::string llvm_err;
-	LLVMOrcJITTargetMachineBuilderRef jtmb = nullptr;
-	if (consume_llvm_error(LLVMOrcJITTargetMachineBuilderDetectHost(&jtmb), &llvm_err))
+	uint64_t init_ns = 0;
+	if (!ensure_singleton_engine_locked(&init_ns, &llvm_err))
 	{
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
 	}
 
-	LLVMOrcLLJITBuilderRef builder = LLVMOrcCreateLLJITBuilder();
-	LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(builder, jtmb);
+	YaapJitCompileRequest norm_req = *req;
+	norm_req.opt_tier = resolve_effective_opt_tier(req->opt_tier);
 
-	LLVMOrcLLJITRef lljit = nullptr;
-	if (consume_llvm_error(LLVMOrcCreateLLJIT(&lljit, builder), &llvm_err))
+	bool use_obj_cache = !norm_req.bypass_obj_cache && (g_obj_cache_cbs.lookup != nullptr);
+	uint64_t key_hash = 0ULL;
+	std::vector<uint8_t> key_bytes;
+	if (use_obj_cache)
 	{
-		write_err(err_buf, err_buf_len, llvm_err.c_str());
-		return false;
+		key_bytes = build_canonical_deform_key_locked(&norm_req, &key_hash);
+		for (SharedOrcModuleEntry *entry : g_engine.active_modules)
+		{
+			if (entry == nullptr || !entry->uses_hash_sym || entry->key_hash != key_hash)
+				continue;
+			if (entry->key_bytes == key_bytes)
+			{
+				/* Identical deformer already linked in MainJITDylib: retain refcount. */
+				++entry->refcount;
+				++g_engine.object_cache_hits;
+				auto *dup_handle = new YaapOrcModuleHandle();
+				dup_handle->entry = entry;
+				const auto t_end = std::chrono::steady_clock::now();
+				out->context = dup_handle;
+				out->scalar_fn = reinterpret_cast<void *>(static_cast<uintptr_t>(entry->scalar_addr));
+				out->batch_fn = norm_req.want_batch
+					? reinterpret_cast<void *>(static_cast<uintptr_t>(entry->batch_addr))
+					: nullptr;
+				out->compile_ns = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+				out->engine_init_ns = init_ns;
+				out->obj_cache_hit = true;
+				return true;
+			}
+			/* Rare 64-bit hash collision with a distinct live module in MainJITDylib:
+			 * fall back to unique serial symbol naming to prevent duplicate symbol error. */
+			use_obj_cache = false;
+			break;
+		}
 	}
 
-	LLVMOrcDefinitionGeneratorRef dg = nullptr;
-	LLVMErrorRef dg_err = LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
-		&dg, LLVMOrcLLJITGetGlobalPrefix(lljit), nullptr, nullptr);
-	if (dg_err == nullptr && dg != nullptr)
-		LLVMOrcJITDylibAddGenerator(LLVMOrcLLJITGetMainJITDylib(lljit), dg);
-	else if (dg_err != nullptr)
-		LLVMConsumeError(dg_err);
-
-#if LLVM_VERSION_MAJOR >= 21
-	LLVMContextRef lc = LLVMContextCreate();
-	LLVMOrcThreadSafeContextRef tsc =
-		LLVMOrcCreateNewThreadSafeContextFromLLVMContext(lc);
-#else
-	LLVMOrcThreadSafeContextRef tsc = LLVMOrcCreateNewThreadSafeContext();
-	LLVMContextRef lc = LLVMOrcThreadSafeContextGetContext(tsc);
-#endif
-	if (tsc == nullptr || lc == nullptr)
+	char funcname[128];
+	char inner_funcname[144];
+	char batch_funcname[128];
+	if (use_obj_cache)
 	{
-		if (tsc != nullptr)
-			LLVMOrcDisposeThreadSafeContext(tsc);
-#if LLVM_VERSION_MAJOR >= 21
-		else if (lc != nullptr)
-			LLVMContextDispose(lc);
-#endif
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
+		std::snprintf(funcname, sizeof(funcname), "yaap_df_%016llx_s",
+					  static_cast<unsigned long long>(key_hash));
+		std::snprintf(inner_funcname, sizeof(inner_funcname), "yaap_df_%016llx_i",
+					  static_cast<unsigned long long>(key_hash));
+		std::snprintf(batch_funcname, sizeof(batch_funcname), "yaap_df_%016llx_b",
+					  static_cast<unsigned long long>(key_hash));
+		uint64_t s_addr = 0, b_addr = 0, link_ns = 0;
+		YaapOrcModuleHandle *hit_handle = nullptr;
+		int hit = try_load_from_obj_cache_locked(
+			key_hash,
+			YAAP_JIT_OBJ_DEFORM,
+			key_bytes,
+			funcname,
+			&s_addr,
+			norm_req.want_batch ? batch_funcname : nullptr,
+			norm_req.want_batch ? &b_addr : nullptr,
+			&hit_handle,
+			&link_ns,
+			&llvm_err);
+		if (hit == 1)
+		{
+			const auto t_end = std::chrono::steady_clock::now();
+			out->context = hit_handle;
+			out->scalar_fn = reinterpret_cast<void *>(static_cast<uintptr_t>(s_addr));
+			out->batch_fn = norm_req.want_batch
+				? reinterpret_cast<void *>(static_cast<uintptr_t>(b_addr))
+				: nullptr;
+			out->compile_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+			out->engine_init_ns = init_ns;
+			out->codegen_link_ns = link_ns;
+			out->obj_cache_hit = true;
+			return true;
+		}
+		if (hit < 0)
+		{
+			write_err(err_buf, err_buf_len, llvm_err.c_str());
+			return false;
+		}
+	}
+	else
+	{
+		const uint64_t serial = g_jit_symbol_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+		std::snprintf(funcname, sizeof(funcname), "pg_yaap_deform_to_chunk_%llu",
+					  static_cast<unsigned long long>(serial));
+		std::snprintf(inner_funcname, sizeof(inner_funcname), "pg_yaap_deform_inner_%llu",
+					  static_cast<unsigned long long>(serial));
+		std::snprintf(batch_funcname, sizeof(batch_funcname), "pg_yaap_deform_batch_to_chunk_%llu",
+					  static_cast<unsigned long long>(serial));
+	}
+
+	const auto t_ir_start = std::chrono::steady_clock::now();
+	LLVMOrcThreadSafeContextRef tsc = nullptr;
+	LLVMContextRef lc = nullptr;
+	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
+	{
+		abort_obj_cache_compile_if_active(key_hash,
+										  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										  key_bytes);
 		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
 		return false;
 	}
 
 	LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("pg_yaap_deform", lc);
-	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(lljit));
-	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(lljit));
+	LLVMSetTarget(mod, LLVMOrcLLJITGetTripleString(g_engine.lljit));
+	LLVMSetDataLayout(mod, LLVMOrcLLJITGetDataLayoutStr(g_engine.lljit));
 
-	LLVMTypeRef type_sizet = (req->layout->pointer_size == 8)
+	LLVMTypeRef type_sizet = (norm_req.layout->pointer_size == 8)
 		? LLVMInt64TypeInContext(lc)
 		: LLVMInt32TypeInContext(lc);
-	LLVMTypeRef type_heap_tuple_header = build_heap_tuple_header_llvm_type(lc, req->layout);
+	LLVMTypeRef type_heap_tuple_header = build_heap_tuple_header_llvm_type(lc, norm_req.layout);
 
-	const uint64_t serial = g_deform_jit_serial.fetch_add(1, std::memory_order_relaxed) + 1;
-	char funcname[128];
-	char batch_funcname[128];
-	std::snprintf(funcname, sizeof(funcname), "pg_yaap_deform_to_chunk_%llu",
-				  static_cast<unsigned long long>(serial));
-	std::snprintf(batch_funcname, sizeof(batch_funcname), "pg_yaap_deform_batch_to_chunk_%llu",
-				  static_cast<unsigned long long>(serial));
-
-	LLVMValueRef v_scalar_fn = compile_deform_to_datachunk(mod, req, type_sizet, type_heap_tuple_header, funcname);
-	if (v_scalar_fn == nullptr)
+	const char *body_name = norm_req.want_batch ? inner_funcname : funcname;
+	LLVMValueRef v_body_fn =
+		compile_deform_to_datachunk(mod, &norm_req, type_sizet, type_heap_tuple_header, body_name);
+	if (v_body_fn == nullptr)
 	{
+		abort_obj_cache_compile_if_active(key_hash,
+										  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										  key_bytes);
 		LLVMDisposeModule(mod);
 		LLVMOrcDisposeThreadSafeContext(tsc);
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
 		write_err(err_buf, err_buf_len, "failed to build LLVM deform IR");
 		return false;
 	}
 
-	if (req->want_batch)
+	if (norm_req.want_batch)
 	{
-		LLVMValueRef v_batch_fn = compile_deform_batch_wrapper(mod, type_heap_tuple_header, v_scalar_fn, batch_funcname);
+		/* Give v_body_fn internal linkage so after always-inlining into batch_fn,
+		 * LLVM drops the standalone body instead of running codegen on the multi-column
+		 * CFG twice; export scalar_fn as a tiny 1-row wrapper stub. */
+		LLVMSetLinkage(v_body_fn, LLVMInternalLinkage);
+		LLVMValueRef v_batch_fn =
+			compile_deform_batch_wrapper(mod, type_heap_tuple_header, v_body_fn, batch_funcname);
 		if (v_batch_fn == nullptr)
 		{
+			abort_obj_cache_compile_if_active(key_hash,
+											  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+											  key_bytes);
 			LLVMDisposeModule(mod);
 			LLVMOrcDisposeThreadSafeContext(tsc);
-			LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-			if (d_err != nullptr)
-				LLVMConsumeError(d_err);
 			write_err(err_buf, err_buf_len, "failed to build LLVM deform batch wrapper IR");
 			return false;
 		}
+
+		LLVMBuilderRef sb = LLVMCreateBuilderInContext(lc);
+		LLVMTypeRef i8p = l_ptr(LLVMInt8TypeInContext(lc));
+		LLVMTypeRef i32 = LLVMInt32TypeInContext(lc);
+		LLVMTypeRef hdr_p = l_ptr(type_heap_tuple_header);
+		LLVMTypeRef s_params[5] = {hdr_p, l_ptr(i8p), l_ptr(i8p), i32, i8p};
+		LLVMTypeRef s_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), s_params, 5, 0);
+		LLVMValueRef v_scalar_stub = LLVMAddFunction(mod, funcname, s_sig);
+		LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(lc, v_scalar_stub, "entry");
+		LLVMPositionBuilderAtEnd(sb, bb);
+		LLVMValueRef one_hdr = LLVMBuildAlloca(sb, hdr_p, "one_hdr");
+		LLVMBuildStore(sb, LLVMGetParam(v_scalar_stub, 0), one_hdr);
+		LLVMTypeRef b_params[6] = {l_ptr(hdr_p), i32, l_ptr(i8p), l_ptr(i8p), i32, i8p};
+		LLVMTypeRef b_sig = LLVMFunctionType(LLVMVoidTypeInContext(lc), b_params, 6, 0);
+		LLVMValueRef b_args[6] = {
+			one_hdr,
+			LLVMConstInt(i32, 1, 0),
+			LLVMGetParam(v_scalar_stub, 1),
+			LLVMGetParam(v_scalar_stub, 2),
+			LLVMGetParam(v_scalar_stub, 3),
+			LLVMGetParam(v_scalar_stub, 4)
+		};
+		l_call(sb, b_sig, v_batch_fn, b_args, 6, "");
+		LLVMBuildRetVoid(sb);
+		LLVMDisposeBuilder(sb);
 	}
 
-	const char *triple = LLVMOrcLLJITGetTripleString(lljit);
-	LLVMTargetRef target = nullptr;
-	char *target_err = nullptr;
-	if (LLVMGetTargetFromTriple(triple, &target, &target_err) == 0 && target != nullptr)
-	{
-		char *cpu = LLVMGetHostCPUName();
-		char *features = LLVMGetHostCPUFeatures();
-		LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-			target, triple,
-			cpu != nullptr ? cpu : "",
-			features != nullptr ? features : "",
-			LLVMCodeGenLevelAggressive,
-			LLVMRelocDefault,
-			LLVMCodeModelDefault);
-		if (cpu != nullptr)
-			LLVMDisposeMessage(cpu);
-		if (features != nullptr)
-			LLVMDisposeMessage(features);
-		if (tm != nullptr)
-		{
-			LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
-			LLVMErrorRef pass_err = LLVMRunPasses(mod, "default<O3>", tm, opts);
-			LLVMDisposePassBuilderOptions(opts);
-			LLVMDisposeTargetMachine(tm);
-			if (consume_llvm_error(pass_err, &llvm_err))
-			{
-				LLVMDisposeModule(mod);
-				LLVMOrcDisposeThreadSafeContext(tsc);
-				LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-				if (d_err != nullptr)
-					LLVMConsumeError(d_err);
-				write_err(err_buf, err_buf_len, llvm_err.c_str());
-				return false;
-			}
-		}
-	}
-	else if (target_err != nullptr)
-	{
-		LLVMDisposeMessage(target_err);
-	}
+	const auto t_ir_end = std::chrono::steady_clock::now();
+	const uint64_t ir_ns = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::nanoseconds>(t_ir_end - t_ir_start).count());
 
-	LLVMOrcThreadSafeModuleRef tsm = LLVMOrcCreateNewThreadSafeModule(mod, tsc);
-	LLVMOrcDisposeThreadSafeContext(tsc);
+	uint64_t scalar_addr = 0;
+	uint64_t batch_addr = 0;
+	uint64_t opt_ns = 0;
+	uint64_t codegen_ns = 0;
+	YaapOrcModuleHandle *handle = nullptr;
 
-	if (consume_llvm_error(
-			LLVMOrcLLJITAddLLVMIRModule(lljit, LLVMOrcLLJITGetMainJITDylib(lljit), tsm),
-			&llvm_err))
+	if (!optimize_and_link_module_locked(mod,
+										 tsc,
+										 norm_req.opt_tier,
+										 funcname,
+										 &scalar_addr,
+										 norm_req.want_batch ? batch_funcname : nullptr,
+										 norm_req.want_batch ? &batch_addr : nullptr,
+										 &handle,
+										 &opt_ns,
+										 &codegen_ns,
+										 &llvm_err,
+										 key_hash,
+										 use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										 std::move(key_bytes),
+										 use_obj_cache))
 	{
-		LLVMOrcDisposeThreadSafeModule(tsm);
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;
 	}
-
-	LLVMOrcExecutorAddress scalar_addr = 0;
-	if (consume_llvm_error(LLVMOrcLLJITLookup(lljit, &scalar_addr, funcname), &llvm_err) ||
-		scalar_addr == 0)
-	{
-		LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-		if (d_err != nullptr)
-			LLVMConsumeError(d_err);
-		write_err(err_buf, err_buf_len, llvm_err.empty() ? "scalar JIT symbol lookup failed" : llvm_err.c_str());
-		return false;
-	}
-
-	LLVMOrcExecutorAddress batch_addr = 0;
-	if (req->want_batch)
-	{
-		if (consume_llvm_error(LLVMOrcLLJITLookup(lljit, &batch_addr, batch_funcname), &llvm_err) ||
-			batch_addr == 0)
-		{
-			LLVMErrorRef d_err = LLVMOrcDisposeLLJIT(lljit);
-			if (d_err != nullptr)
-				LLVMConsumeError(d_err);
-			write_err(err_buf, err_buf_len, llvm_err.empty() ? "batch JIT symbol lookup failed" : llvm_err.c_str());
-			return false;
-		}
-	}
-
-	auto *handle = new YaapOrcJitHandle();
-	handle->lljit = lljit;
 
 	const auto t_end = std::chrono::steady_clock::now();
 	out->context = handle;
@@ -1283,6 +2455,11 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 	out->batch_fn = reinterpret_cast<void *>(static_cast<uintptr_t>(batch_addr));
 	out->compile_ns = static_cast<uint64_t>(
 		std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+	out->engine_init_ns = init_ns;
+	out->ir_build_ns = ir_ns;
+	out->opt_pass_ns = opt_ns;
+	out->codegen_link_ns = codegen_ns;
+	out->obj_cache_hit = false;
 	return true;
 }
 
@@ -1305,5 +2482,7 @@ YaapJitProviderInit(YaapJitProviderVTable *out_vtable, char *err_buf, size_t err
 	out_vtable->compile_deform = yaap_llvmjit_compile_deform;
 	out_vtable->release_context = yaap_llvmjit_release_context;
 	out_vtable->shutdown = yaap_llvmjit_shutdown;
+	out_vtable->get_engine_stats = yaap_llvmjit_get_engine_stats;
+	out_vtable->set_object_cache_callbacks = yaap_llvmjit_set_object_cache_callbacks;
 	return true;
 }

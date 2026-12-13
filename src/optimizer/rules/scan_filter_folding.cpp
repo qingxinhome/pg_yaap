@@ -41,7 +41,9 @@ std::unique_ptr<LogicalOperator> ScanFilterFolding::Optimize(std::unique_ptr<Log
     if (!plan) {
         return nullptr;
     }
-    return Rewrite(std::move(plan));
+    plan = Rewrite(std::move(plan));
+    OrderFilterConjunctsInPlan(plan.get());
+    return plan;
 }
 
 } // namespace yaap

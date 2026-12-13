@@ -51,6 +51,7 @@ public:
 	bool            runtime_filters_ready = false;
 	SeqScanReadStreamState read_stream_state{};
 	uint32_t        next_partition_idx = 0;
+	uint32_t        current_partition_idx = 0;
 	const int16_t  *attno_map = nullptr;
 	uint16_t        attno_map_len = 0;
 	bool            bernoulli_sample_active = false;
@@ -128,6 +129,28 @@ public:
 	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> proj_cols_validity;
 	std::vector<void *>                    filter_cols_data;
 	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> filter_cols_validity;
+
+	/* Two-stage PREWHERE deform split: when leading filter conjuncts touch only
+	 * fixed-offset scalar columns while trailing conjuncts require varlena strings,
+	 * NUMERIC decoding, or post-varlena offset walking, deform and evaluate the
+	 * cheap prefix first and defer expensive filter deformation strictly to
+	 * surviving tuple headers. */
+	bool                                   use_prewhere_split = false;
+	uint32_t                               prewhere_stage1_pass_rows = 0;
+	DeformProgram                          prewhere_deform_program{};
+	DeformProgram                          late_filter_deform_program{};
+	std::unique_ptr<DataChunkDeformer>     prewhere_deformer;
+	std::unique_ptr<DataChunkDeformer>     late_filter_deformer;
+	ExprEvalScratchState                   prewhere_eval{};
+	ExprEvalScratchState                   late_filter_eval{};
+	std::vector<FilterInputDesc>           prewhere_inputs;
+	std::vector<FilterInputDesc>           late_filter_inputs;
+	void                                  *prewhere_jit_context = nullptr;
+	JitDeformFunc                          prewhere_jit_func = nullptr;
+	JitDeformBatchFunc                     prewhere_jit_batch_func = nullptr;
+	void                                  *late_filter_jit_context = nullptr;
+	JitDeformFunc                          late_filter_jit_func = nullptr;
+	JitDeformBatchFunc                     late_filter_jit_batch_func = nullptr;
 
 	/* Adaptive single-pass deform: when filter survival rate >= 60% after
 	 * 512 evaluated rows, fuse projection + non-overlapping filter columns into
@@ -220,10 +243,17 @@ public:
 		bool                      nulls_first = false;
 		bool                      has_null = true;
 		bool                      enabled = false;
+		bool                      is_hash_agg_channel = false;
 	};
 	void AttachTopNFilter(const TopNFilterBinding &tf) {
 		topn_filter_ = tf;
 	}
+	void SetRowRefOutput(bool enabled, uint16_t chunk_slot) {
+		emit_rowref_ = enabled;
+		rowref_chunk_slot_ = chunk_slot;
+	}
+	bool emit_rowref() const { return emit_rowref_; }
+	uint16_t rowref_chunk_slot() const { return rowref_chunk_slot_; }
 	void SetTableSample(TableSampleModeDesc mode, uint64_t cutoff, bool has_seed, uint32_t seed) {
 		sample_mode_ = mode;
 		sample_cutoff_ = cutoff;
@@ -251,6 +281,8 @@ private:
 	SeqScanRuntimeFilterDesc    runtime_filters_[MAX_SEQ_SCAN_RUNTIME_FILTERS]{};
 	uint8_t                     n_runtime_filters_ = 0;
 	TopNFilterBinding           topn_filter_{};
+	bool                        emit_rowref_ = false;
+	uint16_t                    rowref_chunk_slot_ = 0;
 	TableSampleModeDesc         sample_mode_ = TableSampleModeDesc::NONE;
 	bool                        sample_has_seed_ = false;
 	uint32_t                    sample_seed_ = 0;

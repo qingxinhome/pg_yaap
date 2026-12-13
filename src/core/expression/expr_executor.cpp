@@ -426,7 +426,16 @@ CopySlotActiveRows(const EvalCtx &ctx,
 	}
 
 	if (arena->HasDictionary(src.slot))
+	{
+		if (ctx.active_rows_override == nullptr && !ctx.partial_selection && src_bank == dst_bank)
+		{
+			arena->Col(dst.slot).Reference(arena->Col(src.slot));
+			if (dst_bank == PhysicalType::STRING)
+				arena->ShareStringBuffers(dst.slot, src.slot);
+			return;
+		}
 		arena->MaterializeDictionary(src.slot, batch.physical_count);
+	}
 
 	const EvalValidityMask *src_v = arena->TryValiditySlot(src.slot);
 	const uint16_t count = batch.physical_count;

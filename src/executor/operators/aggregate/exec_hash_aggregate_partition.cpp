@@ -701,6 +701,7 @@ ReleasePartitionBacking(ExecCtx &ctx, HashAggPartition &part)
 	part.combine_done = false;
 	part.all_spilled = false;
 	part.bypass_local_aht = false;
+	part.freeze_local_aht = false;
 	part.bypass_head_dp = InvalidDsaPointer;
 	part.bypass_tail_dp = InvalidDsaPointer;
 	part.bypass_row_count = 0;
@@ -1136,6 +1137,7 @@ RetireHashAggGlobalPartition(ExecCtx &ctx, HashAggPartition &part)
 	part.combine_done = false;
 	part.all_spilled = false;
 	part.bypass_local_aht = false;
+	part.freeze_local_aht = false;
 	part.bypass_head_dp = InvalidDsaPointer;
 	part.bypass_tail_dp = InvalidDsaPointer;
 	part.bypass_row_count = 0;

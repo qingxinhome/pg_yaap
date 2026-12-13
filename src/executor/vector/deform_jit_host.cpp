@@ -13,6 +13,7 @@ extern "C" {
 
 #include "vector/llvmjit_deform_datachunk.h"
 #include "vector/yaap_jit_provider.h"
+#include "vector/yaap_jit_shm_cache.hpp"
 
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/types/pg_numeric_layout.h"
@@ -219,12 +220,24 @@ struct DeformJitCacheKey {
 			return false;
 		for (size_t i = 0; i < atts.size(); ++i)
 		{
-			if (std::memcmp(&atts[i], &other.atts[i], sizeof(YaapJitAttMeta)) != 0)
+			const YaapJitAttMeta &a = atts[i];
+			const YaapJitAttMeta &b = other.atts[i];
+			if (a.attlen != b.attlen ||
+				a.attalignby != b.attalignby ||
+				a.nullable != b.nullable ||
+				a.attisdropped != b.attisdropped)
 				return false;
 		}
 		for (size_t i = 0; i < targets.size(); ++i)
 		{
-			if (std::memcmp(&targets[i], &other.targets[i], sizeof(YaapJitTargetMeta)) != 0)
+			const YaapJitTargetMeta &a = targets[i];
+			const YaapJitTargetMeta &b = other.targets[i];
+			if (a.att_index != b.att_index ||
+				a.dst_col != b.dst_col ||
+				a.decode_kind != b.decode_kind ||
+				a.fixed_byte_len != b.fixed_byte_len ||
+				a.numeric_prec != b.numeric_prec ||
+				a.numeric_scale != b.numeric_scale)
 				return false;
 		}
 		return true;
@@ -268,8 +281,29 @@ release_provider_context(void *context)
 }
 
 static void
+trim_deform_jit_cache_at_query_boundary()
+{
+	while (g_deform_jit_cache.size() > kMaxDeformJitCacheEntries)
+	{
+		auto lru_it = std::min_element(
+			g_deform_jit_cache.begin(),
+			g_deform_jit_cache.end(),
+			[](const DeformJitCacheEntry &a, const DeformJitCacheEntry &b) {
+				return a.last_use_tick < b.last_use_tick;
+			});
+		if (lru_it == g_deform_jit_cache.end())
+			break;
+		if (lru_it->context != nullptr)
+			release_provider_context(lru_it->context);
+		*lru_it = std::move(g_deform_jit_cache.back());
+		g_deform_jit_cache.pop_back();
+	}
+}
+
+static void
 clear_all_jit_contexts()
 {
+	pg_yaap_jit_shm_cache_abort_owned_claims();
 	for (auto &entry : g_deform_jit_cache)
 	{
 		if (entry.context != nullptr)
@@ -292,6 +326,8 @@ static void
 unload_provider()
 {
 	clear_all_jit_contexts();
+	if (g_provider.available && g_provider.vtable.set_object_cache_callbacks != nullptr)
+		g_provider.vtable.set_object_cache_callbacks(nullptr);
 	if (g_provider.available && g_provider.vtable.shutdown != nullptr)
 		g_provider.vtable.shutdown();
 	if (g_provider.dl_handle != nullptr)
@@ -473,6 +509,9 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 		return false;
 	}
 
+	if (vt.set_object_cache_callbacks != nullptr)
+		vt.set_object_cache_callbacks(pg_yaap_jit_shm_cache_callbacks());
+
 	g_provider.dl_handle = handle;
 	g_provider.vtable = vt;
 	g_provider.available = true;
@@ -515,6 +554,16 @@ pg_yaap_jit_deform_supported(TupleDesc desc,
 		if (failure_reason != nullptr)
 			*failure_reason = "deform program references attribute outside tuple descriptor";
 		return false;
+	}
+	for (int att_index = 0; att_index <= program->last_att_index; ++att_index)
+	{
+		CompactAttribute *att = TupleDescCompactAttr(desc, att_index);
+		if (att->attlen == -2 || att->attlen < -1 || att->attlen == 0)
+		{
+			if (failure_reason != nullptr)
+				*failure_reason = "cstring or invalid-length attributes are not supported by deform JIT";
+			return false;
+		}
 	}
 	for (int i = 0; i < program->ntargets; i++)
 	{
@@ -648,12 +697,15 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 				if (out_cache_hit != nullptr)
 					*out_cache_hit = true;
 				if (pg_yaap_trace_hooks)
-					elog(LOG, "pg_yaap: deform JIT cache hit pid=%d targets=%d last_att=%d",
+					elog(LOG, "pg_yaap: deform JIT L1 cache hit pid=%d targets=%d last_att=%d",
 						 MyProcPid, program->ntargets, program->last_att_index);
 				return true;
 			}
 		}
 	}
+
+	if (use_cache)
+		pg_yaap_jit_shm_cache_preattach();
 
 	YaapJitCompileRequest req{};
 	req.abi_version = YAAP_JIT_PROVIDER_ABI_VERSION;
@@ -665,12 +717,17 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	req.ntargets = static_cast<int32_t>(cache_key.targets.size());
 	req.last_att_index = program->last_att_index;
 	req.want_batch = want_batch;
+	req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+	req.bypass_obj_cache = !use_cache;
 
 	YaapJitCompileResult res{};
 	char err_buf[512] = {0};
-	if (!g_provider.vtable.compile_deform(&req, &res, err_buf, sizeof(err_buf)) ||
-		res.scalar_fn == nullptr ||
-		(want_batch && res.batch_fn == nullptr))
+	const bool compiled_ok =
+		g_provider.vtable.compile_deform(&req, &res, err_buf, sizeof(err_buf)) &&
+		res.scalar_fn != nullptr &&
+		(!want_batch || res.batch_fn != nullptr);
+
+	if (!compiled_ok)
 	{
 		if (res.context != nullptr)
 			release_provider_context(res.context);
@@ -689,25 +746,13 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		*out_batch_func = batch_fn;
 	if (out_compile_ns != nullptr)
 		*out_compile_ns = res.compile_ns;
+	if (out_cache_hit != nullptr)
+		*out_cache_hit = res.obj_cache_hit;
 
 	if (use_cache)
 	{
-		if (g_deform_jit_cache.size() >= kMaxDeformJitCacheEntries)
-		{
-			auto lru_it = std::min_element(
-				g_deform_jit_cache.begin(),
-				g_deform_jit_cache.end(),
-				[](const DeformJitCacheEntry &a, const DeformJitCacheEntry &b) {
-					return a.last_use_tick < b.last_use_tick;
-				});
-			if (lru_it != g_deform_jit_cache.end())
-			{
-				if (lru_it->context != nullptr)
-					release_provider_context(lru_it->context);
-				*lru_it = std::move(g_deform_jit_cache.back());
-				g_deform_jit_cache.pop_back();
-			}
-		}
+		/* Defer LRU eviction (> kMaxDeformJitCacheEntries) to query boundaries
+		 * so active scan operators never execute unmapped ORC ResourceTrackers. */
 		g_deform_jit_cache.push_back(DeformJitCacheEntry{
 			std::move(cache_key),
 			res.context,
@@ -728,10 +773,15 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	}
 
 	if (pg_yaap_trace_hooks)
-		elog(LOG, "pg_yaap: deform JIT compile pid=%d provider=%s compile_ms=%.3f",
+		elog(LOG,
+			 "pg_yaap: deform JIT %s pid=%d provider=%s total_ms=%.3f ir_ms=%.3f opt_ms=%.3f link_ms=%.3f",
+			 res.obj_cache_hit ? "SHM .o link hit" : "cold compile",
 			 MyProcPid,
 			 g_provider.vtable.backend_name != nullptr ? g_provider.vtable.backend_name : "yaap_llvmjit",
-			 static_cast<double>(res.compile_ns) / 1e6);
+			 static_cast<double>(res.compile_ns) / 1e6,
+			 static_cast<double>(res.ir_build_ns) / 1e6,
+			 static_cast<double>(res.opt_pass_ns) / 1e6,
+			 static_cast<double>(res.codegen_link_ns) / 1e6);
 
 	return true;
 }
@@ -754,12 +804,14 @@ pg_yaap_release_llvm_jit_context(void *context)
 extern "C" void
 pg_yaap_proc_exit_release_jit_contexts(int /*code*/, Datum /*arg*/)
 {
+	pg_yaap::pg_yaap_jit_shm_cache_abort_owned_claims();
 	while (!pg_yaap::g_live_noncached_contexts.empty())
 	{
 		void *ctx = pg_yaap::g_live_noncached_contexts.back();
 		pg_yaap::g_live_noncached_contexts.pop_back();
 		pg_yaap::release_provider_context(ctx);
 	}
+	pg_yaap::trim_deform_jit_cache_at_query_boundary();
 }
 
 extern "C" bool

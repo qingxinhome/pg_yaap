@@ -90,7 +90,7 @@ if jit_opt != 'disabled'
       llvm_ldflags = llvm_ldflags_raw.split()
     endif
 
-    llvm_libs_raw = run_command(llvm_config, '--libs', '--system-libs', 'core', 'orcjit', 'native', check: true).stdout().strip()
+    llvm_libs_raw = run_command(llvm_config, '--libs', '--system-libs', 'core', 'analysis', 'orcjit', 'native', check: true).stdout().strip()
     if llvm_libs_raw != ''
       llvm_libs = llvm_libs_raw.split()
     endif

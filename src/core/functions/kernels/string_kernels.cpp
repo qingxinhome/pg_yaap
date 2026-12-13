@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <string>
 
 namespace yaap::core::kernels {
@@ -392,7 +393,6 @@ StringLengthKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 	EvalBatchArena &arena = *batch.arena;
 	const StepOperand &in_op = program.GetArg(step, 0);
 	const bool trim = in_op.type.TrimsTrailingSpaces();
-	const InputView<EvalStringRef> in = ExtractInputView<EvalStringRef>(arena, in_op, batch.physical_count);
 	const char *arena_base = arena.StringArenaData();
 
 	auto calc_len = [&](const EvalStringRef &ref) -> int64_t {
@@ -425,6 +425,23 @@ StringLengthKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &s
 			return cp;
 		}
 	};
+
+	if (step.out.BankType() == PhysicalType::INT32)
+	{
+		if (TryEvalUnaryOnDictionaryDomain<EvalStringRef, int32_t>(
+				ctx, batch, in_op, step.out,
+				[&](const EvalStringRef &ref) -> int32_t { return static_cast<int32_t>(calc_len(ref)); }))
+			return;
+	}
+	else if (step.out.BankType() == PhysicalType::INT64)
+	{
+		if (TryEvalUnaryOnDictionaryDomain<EvalStringRef, int64_t>(
+				ctx, batch, in_op, step.out,
+				[&](const EvalStringRef &ref) -> int64_t { return calc_len(ref); }))
+			return;
+	}
+
+	const InputView<EvalStringRef> in = ExtractInputView<EvalStringRef>(arena, in_op, batch.physical_count);
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
@@ -556,6 +573,28 @@ TrimKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, con
 			? writer->Store(ptr + start, new_len)
 			: arena.StoreStringBytes(ptr + start, new_len);
 	};
+
+	if (!has_chars || (arena.IsConstant(chars_op->slot) && !arena.ConstantIsNull(chars_op->slot)))
+	{
+		const EvalStringRef const_chars_ref = has_chars
+			? ReadConstantValue<EvalStringRef>(arena, *chars_op)
+			: EvalStringRef{};
+		const char *const_cptr = has_chars ? batch.GetStringPtr(const_chars_ref) : " ";
+		const uint32_t const_clen = has_chars ? const_chars_ref.len : 1u;
+		std::optional<FlatStringWriter> dict_writer;
+		if (TryEvalUnaryOnDictionaryDomain<EvalStringRef, EvalStringRef>(
+				ctx, batch, str_op, step.out,
+				[&](const EvalStringRef &sr) -> EvalStringRef {
+					if (!dict_writer)
+						dict_writer.emplace(arena, step.out.slot);
+					return eval_trim(&(*dict_writer), sr, const_cptr ? const_cptr : "", const_clen);
+				}))
+		{
+			if (dict_writer)
+				dict_writer->Flush();
+			return;
+		}
+	}
 
 	const InputView<EvalStringRef> s = ExtractInputView<EvalStringRef>(arena, str_op, count);
 	const InputView<EvalStringRef> c = has_chars
@@ -718,7 +757,6 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 {
 	EvalBatchArena &arena = *batch.arena;
 	const StepOperand &in_op = program.GetArg(step, 0);
-	const InputView<EvalStringRef> in = ExtractInputView<EvalStringRef>(arena, in_op, batch.physical_count);
 	std::string buf;
 
 	auto fold = [&](FlatStringWriter *writer, const EvalStringRef &ref) -> EvalStringRef {
@@ -738,6 +776,22 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 			? writer->Store(buf.data(), static_cast<uint32_t>(buf.size()))
 			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
 	};
+
+	std::optional<FlatStringWriter> dict_writer;
+	if (TryEvalUnaryOnDictionaryDomain<EvalStringRef, EvalStringRef>(
+			ctx, batch, in_op, step.out,
+			[&](const EvalStringRef &ref) -> EvalStringRef {
+				if (!dict_writer)
+					dict_writer.emplace(arena, step.out.slot);
+				return fold(&(*dict_writer), ref);
+			}))
+	{
+		if (dict_writer)
+			dict_writer->Flush();
+		return;
+	}
+
+	const InputView<EvalStringRef> in = ExtractInputView<EvalStringRef>(arena, in_op, batch.physical_count);
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)
 	{
@@ -797,6 +851,28 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			? writer->Store(buf.data(), static_cast<uint32_t>(buf.size()))
 			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
 	};
+
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection &&
+	    ((arena.IsConstant(lhs_op.slot) && arena.ConstantIsNull(lhs_op.slot)) ||
+	     (arena.IsConstant(rhs_op.slot) && arena.ConstantIsNull(rhs_op.slot))))
+	{
+		arena.SetStringConstant(step.out.slot, "", 0, true);
+		return;
+	}
+
+	std::optional<FlatStringWriter> dict_writer;
+	if (TryEvalBinaryOnDictionaryDomain<EvalStringRef, EvalStringRef, EvalStringRef>(
+			ctx, batch, lhs_op, rhs_op, step.out,
+			[&](const EvalStringRef &lr, const EvalStringRef &rr) -> EvalStringRef {
+				if (!dict_writer)
+					dict_writer.emplace(arena, step.out.slot);
+				return eval_concat(&(*dict_writer), lr, rr);
+			}))
+	{
+		if (dict_writer)
+			dict_writer->Flush();
+		return;
+	}
 
 	const InputView<EvalStringRef> l = ExtractInputView<EvalStringRef>(arena, lhs_op, count);
 	const InputView<EvalStringRef> r = ExtractInputView<EvalStringRef>(arena, rhs_op, count);

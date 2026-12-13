@@ -29,13 +29,14 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 					   CompiledStream &child,
 					   CompiledStream &out)
 {
-	if (projection.select_list.size() != child.cols.size() ||
-	    projection.outputs.size() != projection.select_list.size() ||
+	if (projection.outputs.size() != projection.select_list.size() ||
+	    projection.select_list.empty() ||
 	    child.cols.size() != child.schema.size())
 		return false;
 
 	std::vector<ColumnRef> output_cols;
 	std::vector<ColumnSchema> new_schema;
+	std::vector<uint8_t> seen_slot(kDataChunkMaxSlots, 0);
 	output_cols.reserve(projection.select_list.size());
 	new_schema.reserve(projection.select_list.size());
 	for (size_t idx = 0; idx < projection.select_list.size(); ++idx)
@@ -48,16 +49,11 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 		const ColumnSchema *col = nullptr;
 		if (!LookupProjectionInputColumn(col_expr, &child.outputs, child.cols, child.schema, ref, col) || col == nullptr)
 			return false;
-		if (ref != child.cols[idx] ||
-			col->chunk_slot != child.schema[idx].chunk_slot ||
-			col->storage_phys != child.schema[idx].storage_phys ||
-			pg_yaap::pipeline::ColumnSchemaIsDecimal(*col) !=
-				pg_yaap::pipeline::ColumnSchemaIsDecimal(child.schema[idx]) ||
-			pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(*col) !=
-				pg_yaap::pipeline::ColumnSchemaIsSingleByteChar(child.schema[idx]) ||
-			!col->logical_type.ExactEquals(child.schema[idx].logical_type) ||
-			col->typmod != child.schema[idx].typmod)
+		if (col->chunk_slot >= kDataChunkMaxSlots || seen_slot[col->chunk_slot] != 0)
 			return false;
+		if (!col_expr->return_type.ExactEquals(col->logical_type))
+			return false;
+		seen_slot[col->chunk_slot] = 1;
 		output_cols.push_back(projection.outputs[idx].binding);
 		new_schema.push_back(*col);
 	}
@@ -70,24 +66,14 @@ TryBuildPureProjection(const PhysicalProjection &projection,
 }
 
 bool
-CompileProjectionNode(const PhysicalProjection &projection,
-					  LoweringContext &lctx,
-					  CompiledStream &out)
+CompileProjectionFromStream(const PhysicalProjection &projection,
+							LoweringContext &lctx,
+							CompiledStream &child,
+							CompiledStream &out,
+							uint16_t min_free_slot)
 {
-	if (projection.children.size() != 1 || projection.children[0] == nullptr ||
-	    lctx.builder == nullptr || projection.select_list.size() != projection.outputs.size())
-	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer projection rejected: invalid child/output shape");
+	if (lctx.builder == nullptr || projection.select_list.size() != projection.outputs.size())
 		return false;
-	}
-	CompiledStream child;
-	if (!CompileOptimizerNode(*projection.children[0], lctx, child) || !child.valid())
-	{
-		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer projection rejected: child translation failed");
-		return false;
-	}
 
 	if (TryBuildPureProjection(projection, child, out))
 		return true;
@@ -95,7 +81,7 @@ CompileProjectionNode(const PhysicalProjection &projection,
 	yaap::core::ExprProgram program;
 	std::vector<ColumnSchema> out_schema;
 	out_schema.reserve(projection.select_list.size());
-	uint16_t next_slot = NextFreeSlot(child.schema);
+	uint16_t next_slot = std::max<uint16_t>(NextFreeSlot(child.schema), min_free_slot);
 	const auto &reg = lctx.type_registry;
 	for (Expression *expr : projection.select_list)
 	{
@@ -177,6 +163,28 @@ CompileProjectionNode(const PhysicalProjection &projection,
 		out.cols.push_back(oc.binding);
 	out.estimated_groups = child.estimated_groups;
 	return true;
+}
+
+bool
+CompileProjectionNode(const PhysicalProjection &projection,
+					  LoweringContext &lctx,
+					  CompiledStream &out)
+{
+	if (projection.children.size() != 1 || projection.children[0] == nullptr ||
+	    lctx.builder == nullptr || projection.select_list.size() != projection.outputs.size())
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer projection rejected: invalid child/output shape");
+		return false;
+	}
+	CompiledStream child;
+	if (!CompileOptimizerNode(*projection.children[0], lctx, child) || !child.valid())
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer projection rejected: child translation failed");
+		return false;
+	}
+	return CompileProjectionFromStream(projection, lctx, child, out, 0);
 }
 
 static bool

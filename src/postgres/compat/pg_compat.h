@@ -54,8 +54,12 @@ pg_yaap_compat_init_runtime_dsa_tranche(void *ptr)
 static inline int
 pg_yaap_compat_runtime_dsa_tranche_id(void)
 {
+	static int cached_tranche_id = 0;
 	bool found;
 	int *tranche_id;
+
+	if (cached_tranche_id > 0)
+		return cached_tranche_id;
 
 	tranche_id = (int *) GetNamedDSMSegment("pg_yaap_runtime_dsa_tranche_id",
 											sizeof(int),
@@ -64,7 +68,78 @@ pg_yaap_compat_runtime_dsa_tranche_id(void)
 #if PG_VERSION_NUM < 190000
 	LWLockRegisterTranche(*tranche_id, "pg_yaap_runtime_dsa");
 #endif
-	return *tranche_id;
+	cached_tranche_id = *tranche_id;
+	return cached_tranche_id;
+}
+
+#if PG_VERSION_NUM >= 190000
+static inline void
+pg_yaap_compat_init_jit_shm_cache_tranche(void *ptr, void *arg)
+{
+	int *tranche_id = (int *) ptr;
+
+	(void) arg;
+	*tranche_id = LWLockNewTrancheId("pg_yaap_jit_obj_cache");
+}
+#else
+static inline void
+pg_yaap_compat_init_jit_shm_cache_tranche(void *ptr)
+{
+	int *tranche_id = (int *) ptr;
+
+	*tranche_id = LWLockNewTrancheId();
+}
+#endif
+
+static inline int
+pg_yaap_compat_jit_shm_cache_tranche_id(void)
+{
+	static int cached_tranche_id = 0;
+	bool found;
+	int *tranche_id;
+
+	if (cached_tranche_id > 0)
+		return cached_tranche_id;
+
+	tranche_id = (int *) GetNamedDSMSegment("pg_yaap_jit_obj_cache_tranche_id",
+											sizeof(int),
+											pg_yaap_compat_init_jit_shm_cache_tranche,
+											&found);
+#if PG_VERSION_NUM < 190000
+	LWLockRegisterTranche(*tranche_id, "pg_yaap_jit_obj_cache");
+#endif
+	cached_tranche_id = *tranche_id;
+	return cached_tranche_id;
+}
+
+typedef void (*PgYaapNamedDsmInitFn)(void *ptr);
+
+#if PG_VERSION_NUM >= 190000
+static inline void
+pg_yaap_compat_named_dsm_trampoline(void *ptr, void *arg)
+{
+	PgYaapNamedDsmInitFn fn = (PgYaapNamedDsmInitFn) arg;
+
+	if (fn != NULL)
+		fn(ptr);
+}
+#endif
+
+static inline void *
+pg_yaap_compat_get_named_dsm_segment(const char *name,
+									 size_t size,
+									 PgYaapNamedDsmInitFn init_callback,
+									 bool *found)
+{
+#if PG_VERSION_NUM >= 190000
+	return GetNamedDSMSegment(name,
+							  size,
+							  pg_yaap_compat_named_dsm_trampoline,
+							  found,
+							  (void *) init_callback);
+#else
+	return GetNamedDSMSegment(name, size, init_callback, found);
+#endif
 }
 
 static inline void

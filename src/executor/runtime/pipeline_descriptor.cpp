@@ -35,6 +35,7 @@ extern "C" {
 #include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
 #include "operators/filter_proj/exec_projection.hpp"
 #include "operators/scan/exec_bitmap_heap_scan.hpp"
+#include "operators/scan/exec_heap_fetch.hpp"
 #include "operators/scan/exec_index_scan.hpp"
 #include "operators/scan/exec_seq_scan.hpp"
 #include "operators/sort_window/exec_top_n.hpp"
@@ -115,14 +116,29 @@ ReconstructOp(const OpDescriptor &op,
 				tf_bind.nulls_first = (tf_spec.nulls_first != 0);
 				tf_bind.has_null = (tf_spec.has_null != 0);
 				tf_bind.enabled = true;
+				tf_bind.is_hash_agg_channel = (tf_spec.is_hash_agg_channel != 0);
 				scan->AttachTopNFilter(tf_bind);
 			}
+			if (op.body.seq_scan.emit_rowref != 0)
+				scan->SetRowRefOutput(true, op.body.seq_scan.rowref_chunk_slot);
 			scan->SetTableSample(
 				static_cast<TableSampleModeDesc>(op.body.seq_scan.sample_mode),
 				op.body.seq_scan.sample_cutoff,
 				op.body.seq_scan.sample_has_seed != 0,
 				op.body.seq_scan.sample_seed);
 			return scan;
+		}
+
+		case OpKind::HEAP_FETCH:
+		{
+			const HeapFetchOpBody &hf = op.body.heap_fetch;
+			return std::make_unique<ExecHeapFetch>(
+				hf.relid,
+				ResolveArenaSchema(plan_image_base, plan_image_bytes, hf.fetch_schema),
+				hf.rowref_chunk_slot,
+				hf.is_partitioned != 0,
+				hf.partitions.Resolve(plan_image_base, plan_image_bytes),
+				hf.n_partitions);
 		}
 
 		case OpKind::BITMAP_HEAP_SCAN:
@@ -265,11 +281,14 @@ ReconstructOp(const OpDescriptor &op,
 					body.max_groups,
 					body.perfect_hash_capacity);
 
-			return std::make_unique<ExecHashAggregate>(
+			auto agg_op = std::make_unique<ExecHashAggregate>(
 				layout,
 				layout_dp,
 				primary_payload_dp,
 				body.max_groups);
+			if (body.topn_filter.enabled != 0)
+				agg_op->AttachTopNFilter(body.topn_filter);
+			return agg_op;
 		}
 
 		case OpKind::ORDER:
@@ -494,6 +513,24 @@ AcquireCompiledPlanPartitionLocks(const yaap::core::FrozenCompiledPlan &plan)
 				if (parts != nullptr)
 				{
 					for (uint32_t i = 0; i < scan.n_partitions; ++i)
+					{
+						if (OidIsValid(parts[i].relid))
+							LockRelationOid(parts[i].relid, AccessShareLock);
+					}
+				}
+			}
+		}
+		else if (stages[s].kind == OpKind::HEAP_FETCH)
+		{
+			const HeapFetchOpBody &hf = stages[s].body.heap_fetch;
+			if (OidIsValid(hf.relid))
+				LockRelationOid(hf.relid, AccessShareLock);
+			if (hf.is_partitioned != 0 && hf.n_partitions > 0 && !hf.partitions.empty())
+			{
+				const SeqScanPartitionDesc *parts = hf.partitions.Resolve(plan.data(), plan.size());
+				if (parts != nullptr)
+				{
+					for (uint32_t i = 0; i < hf.n_partitions; ++i)
 					{
 						if (OidIsValid(parts[i].relid))
 							LockRelationOid(parts[i].relid, AccessShareLock);
@@ -1034,6 +1071,7 @@ OpKindName(OpKind kind) noexcept
 		case OpKind::STREAMING_WINDOW: return "STREAMING_WINDOW";
 		case OpKind::DUMMY_SCAN: return "DUMMY_SCAN";
 		case OpKind::VALUES_SCAN: return "VALUES_SCAN";
+		case OpKind::HEAP_FETCH: return "HEAP_FETCH";
 	}
 	return "UNKNOWN";
 }
