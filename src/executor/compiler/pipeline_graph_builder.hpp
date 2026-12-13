@@ -171,6 +171,11 @@ public:
 		return meta_pipelines_[meta_id].pipelines;
 	}
 
+	uint32_t NumPipelines() const noexcept
+	{
+		return static_cast<uint32_t>(pipelines_.size());
+	}
+
 	DraftPipeline &Pipeline(uint32_t pid)
 	{
 		Assert(pid < pipelines_.size());

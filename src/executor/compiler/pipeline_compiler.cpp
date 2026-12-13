@@ -1324,6 +1324,208 @@ CompileOptimizerNodeImpl(const PhysicalOperator &op,
 								break;
 							}
 						}
+
+						/* Push bounded group-key Top-N prefix pruning (`GROUP BY k ORDER BY k LIMIT N`)
+						 * into `HASH_AGGREGATE` (and upstream `SEQ_SCAN`) whenever no `FILTER` (`HAVING`)
+						 * sits between `HASH_AGGREGATE` and `TOP_N` and the leading sort key is one of
+						 * `HASH_AGGREGATE`'s fixed-width non-decimal group columns. */
+						bool agg_pipe_safe = lead_supported &&
+							!limit.with_ties &&
+							keep_rows <= 4096u &&
+							src_pipe.has_source &&
+							src_pipe.source.kind == pipeline::OpKind::HASH_AGGREGATE &&
+							src_pipe.source.shared_channel_id != pipeline::kInvalidRuntimeId;
+						if (agg_pipe_safe)
+						{
+							for (const pipeline::OpDescriptor &mid : src_pipe.ops)
+							{
+								if (mid.kind != pipeline::OpKind::PROJECTION)
+								{
+									agg_pipe_safe = false;
+									break;
+								}
+							}
+						}
+						if (agg_pipe_safe)
+						{
+							const PhysicalOperator *opt_cur = order.children[0].get();
+							ColumnRef key_ref = child.cols[sort_keys[0].col_idx];
+							while (opt_cur != nullptr &&
+							       opt_cur->type == PhysicalOperatorType::PROJECTION &&
+							       opt_cur->children.size() == 1)
+							{
+								const auto *opt_proj = static_cast<const PhysicalProjection *>(opt_cur);
+								bool remapped = false;
+								for (size_t pi = 0; pi < opt_proj->outputs.size() && pi < opt_proj->select_list.size(); ++pi)
+								{
+									if (opt_proj->outputs[pi].binding == key_ref)
+									{
+										const auto *cr = dynamic_cast<const BoundColumnRefExpression *>(opt_proj->select_list[pi]);
+										if (cr == nullptr)
+											break;
+										key_ref = cr->binding;
+										remapped = true;
+										break;
+									}
+								}
+								if (key_ref.table_index == opt_proj->table_index && !remapped)
+								{
+									opt_cur = nullptr;
+									break;
+								}
+								opt_cur = opt_cur->children[0].get();
+							}
+
+							if (opt_cur != nullptr &&
+							    opt_cur->type == PhysicalOperatorType::HASH_GROUP_BY)
+							{
+								const auto *opt_agg = static_cast<const PhysicalHashAggregate *>(opt_cur);
+								if (key_ref.table_index == opt_agg->group_index &&
+								    key_ref.column_index.index < opt_agg->groups.size())
+								{
+									const uint16_t group_col_idx =
+										static_cast<uint16_t>(key_ref.column_index.index);
+									const void *arena_base = arena.MutableHeader<pipeline::CompiledPlanHeader>();
+									const uint32_t arena_bytes = static_cast<uint32_t>(arena.CurrentBytes());
+									const auto *agg_layout = pipeline::ResolveArenaLayout(
+										arena_base, arena_bytes, src_pipe.source.body.hash_agg.layout);
+									bool layout_ok = agg_layout != nullptr &&
+										group_col_idx < agg_layout->column_count;
+									if (layout_ok)
+									{
+										const auto *aggs = agg_layout->aggregates();
+										for (uint16_t a = 0; a < agg_layout->aggregate_count; ++a)
+										{
+											if (aggs[a].kind == pg_yaap::pipeline::TdcAggKind::COUNT_DISTINCT_NONNULL ||
+											    (aggs[a].agg_flags & pg_yaap::pipeline::kTdcAggFlagDistinct) != 0)
+											{
+												layout_ok = false;
+												break;
+											}
+										}
+									}
+									if (layout_ok)
+									{
+										pipeline::HashAggTopNFilterSpec agg_tf{};
+										agg_tf.keep_rows = keep_rows;
+										agg_tf.group_col_idx = group_col_idx;
+										agg_tf.storage_phys = lead_bank;
+										agg_tf.asc = sort_keys[0].asc ? 1 : 0;
+										agg_tf.nulls_first = sort_keys[0].nulls_first ? 1 : 0;
+										agg_tf.has_null = (agg_layout->validity_width > 0) ? 1 : 0;
+										agg_tf.enabled = 1;
+
+										src_pipe.source.body.hash_agg.topn_filter = agg_tf;
+										const auto agg_ch_id = src_pipe.source.shared_channel_id;
+										const auto *grp_col_expr = dynamic_cast<const BoundColumnRefExpression *>(
+											opt_agg->groups[group_col_idx]);
+
+										for (uint32_t pid = 0; pid < lctx.builder->NumPipelines(); ++pid)
+										{
+											DraftPipeline &prod_pipe = lctx.builder->Pipeline(pid);
+											if (!prod_pipe.has_sink ||
+											    prod_pipe.sink.kind != pipeline::OpKind::HASH_AGGREGATE ||
+											    prod_pipe.sink.shared_channel_id != agg_ch_id)
+												continue;
+											prod_pipe.sink.body.hash_agg.topn_filter = agg_tf;
+
+											/* Also push the HashAgg's monotonic distinct group bound down into
+											 * upstream SEQ_SCAN when the group column is a direct scan column. */
+											if (grp_col_expr == nullptr ||
+											    !opt_agg->pre_projections.empty() ||
+											    opt_agg->children.size() != 1 ||
+											    !prod_pipe.has_source ||
+											    prod_pipe.source.kind != pipeline::OpKind::SEQ_SCAN ||
+											    prod_pipe.source.body.seq_scan.topn_filter.enabled != 0)
+												continue;
+
+											bool scan_ops_safe = true;
+											for (const pipeline::OpDescriptor &pmid : prod_pipe.ops)
+											{
+												if (pmid.kind == pipeline::OpKind::FILTER ||
+												    pmid.kind == pipeline::OpKind::PROJECTION)
+													continue;
+												if ((pmid.kind == pipeline::OpKind::HASH_JOIN ||
+												     pmid.kind == pipeline::OpKind::HASH_JOIN_PROBE) &&
+												    (pmid.body.hash_join.join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
+												     pmid.body.hash_join.join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI))
+													continue;
+												scan_ops_safe = false;
+												break;
+											}
+											if (!scan_ops_safe)
+												continue;
+
+											const PhysicalOperator *scan_cur = opt_agg->children[0].get();
+											ColumnRef scan_ref = grp_col_expr->binding;
+											while (scan_cur != nullptr)
+											{
+												if (scan_cur->type == PhysicalOperatorType::TABLE_SCAN)
+												{
+													const auto *opt_scan = static_cast<const PhysicalTableScan *>(scan_cur);
+													if (prod_pipe.source.body.seq_scan.relid == opt_scan->relid &&
+													    scan_ref.table_index == opt_scan->table_index &&
+													    scan_ref.IsValid())
+													{
+														auto &stf = prod_pipe.source.body.seq_scan.topn_filter;
+														stf.topn_channel_id = agg_ch_id;
+														stf.attno = static_cast<uint16_t>(scan_ref.column_index.index + 1);
+														stf.storage_phys = lead_bank;
+														stf.asc = agg_tf.asc;
+														stf.nulls_first = agg_tf.nulls_first;
+														stf.has_null = agg_tf.has_null;
+														stf.enabled = 1;
+														stf.is_hash_agg_channel = 1;
+													}
+													break;
+												}
+												if (scan_cur->type == PhysicalOperatorType::FILTER &&
+												    scan_cur->children.size() == 1)
+												{
+													scan_cur = scan_cur->children[0].get();
+													continue;
+												}
+												if (scan_cur->type == PhysicalOperatorType::PROJECTION &&
+												    scan_cur->children.size() == 1)
+												{
+													const auto *sproj = static_cast<const PhysicalProjection *>(scan_cur);
+													bool sremapped = false;
+													for (size_t pi = 0; pi < sproj->outputs.size() && pi < sproj->select_list.size(); ++pi)
+													{
+														if (sproj->outputs[pi].binding == scan_ref)
+														{
+															const auto *scr = dynamic_cast<const BoundColumnRefExpression *>(sproj->select_list[pi]);
+															if (scr == nullptr)
+																break;
+															scan_ref = scr->binding;
+															sremapped = true;
+															break;
+														}
+													}
+													if (scan_ref.table_index == sproj->table_index && !sremapped)
+														break;
+													scan_cur = sproj->children[0].get();
+													continue;
+												}
+												if (scan_cur->type == PhysicalOperatorType::HASH_JOIN &&
+												    scan_cur->children.size() == 2)
+												{
+													const auto *sjoin = static_cast<const PhysicalHashJoin *>(scan_cur);
+													if (sjoin->join_type != yaap::JOIN_INNER &&
+													    sjoin->join_type != yaap::JOIN_SEMI)
+														break;
+													scan_cur = sjoin->build_left
+														? sjoin->children[1].get()
+														: sjoin->children[0].get();
+													continue;
+												}
+												break;
+											}
+										}
+									}
+								}
+							}
+						}
 					}
 
 					out = std::move(child);

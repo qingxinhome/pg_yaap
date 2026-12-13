@@ -115,6 +115,7 @@ ReconstructOp(const OpDescriptor &op,
 				tf_bind.nulls_first = (tf_spec.nulls_first != 0);
 				tf_bind.has_null = (tf_spec.has_null != 0);
 				tf_bind.enabled = true;
+				tf_bind.is_hash_agg_channel = (tf_spec.is_hash_agg_channel != 0);
 				scan->AttachTopNFilter(tf_bind);
 			}
 			scan->SetTableSample(
@@ -265,11 +266,14 @@ ReconstructOp(const OpDescriptor &op,
 					body.max_groups,
 					body.perfect_hash_capacity);
 
-			return std::make_unique<ExecHashAggregate>(
+			auto agg_op = std::make_unique<ExecHashAggregate>(
 				layout,
 				layout_dp,
 				primary_payload_dp,
 				body.max_groups);
+			if (body.topn_filter.enabled != 0)
+				agg_op->AttachTopNFilter(body.topn_filter);
+			return agg_op;
 		}
 
 		case OpKind::ORDER:

@@ -242,6 +242,7 @@ public:
 		bool                      nulls_first = false;
 		bool                      has_null = true;
 		bool                      enabled = false;
+		bool                      is_hash_agg_channel = false;
 	};
 	void AttachTopNFilter(const TopNFilterBinding &tf) {
 		topn_filter_ = tf;

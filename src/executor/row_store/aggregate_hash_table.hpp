@@ -128,6 +128,7 @@ struct HashAggSharedPayload
 	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
 	dsa_pointer local_bypass_slabs_dp;        /* dsa_pointer[local_state_slot_count] */
 	dsa_pointer publication_dp; /* YaapSegmentPublicationDirectory, optional */
+	pg_atomic_uint64 topn_bound_w0;
 	pg_atomic_uint32 combine_partitions_done;
 	pg_atomic_uint32 distinct_saw_input;
 };

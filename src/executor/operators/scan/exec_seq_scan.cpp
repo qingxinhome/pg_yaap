@@ -29,6 +29,7 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "operators/scan/exec_seq_scan_page_prepare.hpp"
+#include "row_store/aggregate_hash_table.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "operators/scan/exec_seq_scan_read_stream.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
@@ -1390,10 +1391,20 @@ FilterPageHeadersByTopNFilter(HeapTupleHeader *hdrs,
 				const_cast<pg_atomic_uint64 *>(&binding.channel->payload_dp)));
 		if (!DsaPointerIsValid(dp))
 			return n;
-		const auto *sp = static_cast<const TopNSharedPayload *>(dsa_get_address(dsa, dp));
-		if (sp == nullptr)
-			return n;
-		tf.global_worst_w0 = &sp->global_worst_w0;
+		if (binding.is_hash_agg_channel)
+		{
+			const auto *sp = static_cast<const HashAggSharedPayload *>(dsa_get_address(dsa, dp));
+			if (sp == nullptr)
+				return n;
+			tf.global_worst_w0 = &sp->topn_bound_w0;
+		}
+		else
+		{
+			const auto *sp = static_cast<const TopNSharedPayload *>(dsa_get_address(dsa, dp));
+			if (sp == nullptr)
+				return n;
+			tf.global_worst_w0 = &sp->global_worst_w0;
+		}
 	}
 
 	constexpr uint32_t kTopNFilterSampleWindow = 4096u;

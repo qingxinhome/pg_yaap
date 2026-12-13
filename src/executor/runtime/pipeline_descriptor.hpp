@@ -390,16 +390,17 @@ struct SeqScanRuntimeFilterSpec {
 	uint8_t                  _pad0[3];
 };
 
-/* Dynamic Top-N cutoff filter pushed from same-pipeline ExecTopN into ExecSeqScan. */
+/* Dynamic Top-N cutoff filter pushed from same-pipeline ExecTopN (or grouped
+ * Top-N ExecHashAggregate) into ExecSeqScan. */
 struct SeqScanTopNFilterSpec {
-	uint32_t                 topn_channel_id; /* SharedChannelId holding TopNSharedPayload */
-	uint16_t                 attno;           /* 1-based PG attribute number */
-	yaap::core::PhysicalType storage_phys;    /* canonical PhysicalType storage bank */
-	uint8_t                  asc;             /* 1 = ASC, 0 = DESC */
-	uint8_t                  nulls_first;     /* 1 = NULLS FIRST, 0 = NULLS LAST */
-	uint8_t                  has_null;        /* 1 iff TopN PrefixSortPlan encodes a 1B null tag */
-	uint8_t                  enabled;         /* 1 iff TopN dynamic filter is attached */
-	uint8_t                  _pad0;
+	uint32_t                 topn_channel_id;     /* SharedChannelId holding TopNSharedPayload / HashAggSharedPayload */
+	uint16_t                 attno;               /* 1-based PG attribute number */
+	yaap::core::PhysicalType storage_phys;        /* canonical PhysicalType storage bank */
+	uint8_t                  asc;                 /* 1 = ASC, 0 = DESC */
+	uint8_t                  nulls_first;         /* 1 = NULLS FIRST, 0 = NULLS LAST */
+	uint8_t                  has_null;            /* 1 iff TopN PrefixSortPlan encodes a 1B null tag */
+	uint8_t                  enabled;             /* 1 iff TopN dynamic filter is attached */
+	uint8_t                  is_hash_agg_channel; /* 1 iff topn_channel_id points to HashAggSharedPayload */
 };
 
 struct HashJoinOpBody {
@@ -931,10 +932,25 @@ struct IndexScanOpBody {
 	SeqScanRuntimeFilterSpec                     runtime_filters[MAX_SEQ_SCAN_RUNTIME_FILTERS];
 };
 
+/* Bounded group-key prefix pruning pushed from post-aggregate ExecTopN into
+ * ExecHashAggregate when ORDER BY leading key is a GROUP BY scalar column
+ * with zero HAVING/post-agg filters. */
+struct HashAggTopNFilterSpec {
+	uint32_t                 keep_rows;     /* TopN max_rows (limit + offset) */
+	uint16_t                 group_col_idx; /* index into TupleDataLayout::columns[] */
+	yaap::core::PhysicalType storage_phys;  /* canonical PhysicalType storage bank */
+	uint8_t                  asc;           /* 1 = ASC, 0 = DESC */
+	uint8_t                  nulls_first;   /* 1 = NULLS FIRST, 0 = NULLS LAST */
+	uint8_t                  has_null;      /* 1 iff TopN PrefixSortPlan encodes a 1B null tag */
+	uint8_t                  enabled;       /* 1 iff TopN group-key pruning is active */
+	uint8_t                  _pad0;
+};
+
 struct HashAggOpBody {
 	yaap::core::RelOffset layout;
 	uint32_t              max_groups;
 	uint32_t              perfect_hash_capacity;
+	HashAggTopNFilterSpec topn_filter;
 };
 
 struct MaterializeOpBody {

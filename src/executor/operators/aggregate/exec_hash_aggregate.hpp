@@ -88,6 +88,9 @@ public:
 	uint32_t             bypass_slab_offset = 0;
 	uint32_t             bypass_slab_capacity = 0;
 	uint64_t             bypass_slab_bytes = 0;
+	PgVector<uint64_t>   topn_distinct_heap;
+	uint64_t             topn_cached_bound = UINT64_MAX;
+	bool                 topn_can_record = true;
 
 };
 
@@ -156,6 +159,8 @@ public:
 	dsa_pointer                        layout_dp() const { return layout_dp_; }
 	dsa_pointer                        shared_payload_dp() const { return shared_payload_dp_; }
 	uint32_t                           max_groups() const { return max_groups_; }
+	void AttachTopNFilter(const HashAggTopNFilterSpec &tf) { topn_filter_ = tf; }
+	const HashAggTopNFilterSpec       &topn_filter() const { return topn_filter_; }
 
 private:
 	dsa_pointer ResolveSharedPayloadDp() const;
@@ -165,6 +170,7 @@ private:
 	dsa_pointer            layout_dp_;
 	dsa_pointer            shared_payload_dp_;
 	uint32_t               max_groups_;
+	HashAggTopNFilterSpec  topn_filter_{};
 };
 
 }  /* namespace pipeline */
