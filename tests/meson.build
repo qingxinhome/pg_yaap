@@ -96,6 +96,20 @@ yaap_segment_selftest = shared_module(
   install: false,
 )
 
+if yaap_jit_enabled
+  deform_pic_jit_unit_test = executable('deform_pic_jit_unit_test',
+    files('deform_pic_jit_unit.cpp'),
+    include_directories: [yaap_core_inc, include_directories('../src/executor')],
+    link_with: yaap_core,
+    cpp_args: yaap_core_cpp_args + ['-UNDEBUG'],
+    install: false)
+  test('pg_yaap_deform_pic_jit_unit',
+    deform_pic_jit_unit_test,
+    args: [yaap_llvmjit.full_path()],
+    depends: [yaap_llvmjit],
+    timeout: 30)
+endif
+
 test('pg_yaap_layer_deps',
   find_program('../scripts/check_layer_deps.sh'),
   workdir: meson.project_source_root(),
