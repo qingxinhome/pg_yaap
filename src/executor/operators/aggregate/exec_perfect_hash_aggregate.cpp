@@ -494,6 +494,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 			{
 				const uint16_t k0 = i0[r];
 				const uint16_t k1 = i1[r];
+				Assert(k0 < d0_size && k1 < d1_size);
 				uint32_t canon = pair_cache[static_cast<uint32_t>(k0) * stride + k1];
 				if (unlikely(canon == TDC_INVALID_ROW_INDEX))
 				{
@@ -514,6 +515,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 			{
 				const uint16_t k0 = i0[r];
 				const uint16_t k1 = i1[r];
+				Assert(k0 < d0_size && k1 < d1_size);
 				if (unlikely(!d0_ok[k0] || !d1_ok[k1]))
 					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
 				const uint32_t key = d0_scaled[k0] + d1_vals[k1];
@@ -562,6 +564,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 		for (uint16_t r = 0; r < logical_n; ++r)
 		{
 			const uint16_t k0 = i0[r];
+			Assert(k0 < d0_size);
 			uint32_t canon = single_cache[k0];
 			if (unlikely(canon == TDC_INVALID_ROW_INDEX))
 			{

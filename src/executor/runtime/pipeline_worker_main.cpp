@@ -45,6 +45,7 @@ extern "C" {
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
 #include "runtime/runtime_dsm.hpp"
+#include "buffer_manager/yaap_buffer_shared.hpp"
 #include "runtime/execution_trace.hpp"
 #include "runtime/task.hpp"
 #include "runtime/task_scheduler.hpp"
@@ -92,6 +93,13 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   volatile bool *dsm_detached_out)
 {
 	dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
+	if (DsaPointerIsValid(ctl->buffer_state_root))
+	{
+		auto *bstate = static_cast<buffer::YaapBufferSharedState *>(
+			dsa_get_address(dsa, ctl->buffer_state_root));
+		if (bstate != nullptr && bstate->global_hard_limit > 0)
+			buffer::YaapBufferPreattachGlobalBudget();
+	}
 	PGPROC *leader_proc = (ctl->leader_proc != nullptr && ctl->leader_proc->pid == ctl->leader_pid)
 		? ctl->leader_proc
 		: BackendPidGetProc(ctl->leader_pid);
@@ -268,7 +276,6 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		YaapTraceDetachProcess(false);
 	}
 
-	pg_yaap_proc_exit_release_jit_contexts(0, (Datum) 0);
 	MemoryContextSwitchTo(prev_mcxt);
 	MemoryContextDelete(worker_mcxt);
 
@@ -299,19 +306,30 @@ pg_yaap_parallel_worker_main(dsm_segment *parallel_seg, shm_toc *parallel_toc)
     void *dsa_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_DSA, false);
     void *queue_buf = shm_toc_lookup(toc, PIPELINE_DSM_KEY_TASK_QUEUE, false);
     volatile bool detached = false;
+    volatile bool jit_exec_active = true;
+    pg_yaap_jit_enter_execution();
     PG_TRY();
     {
         yaap::postgres::InvokeWithCppToPgBridge([&]() {
             ExecuteWorkerQueryAttached(seg, toc, ctl, dsa_buf, queue_buf,
                                        ParallelWorkerNumber, &detached);
         });
+        if (jit_exec_active)
+        {
+            jit_exec_active = false;
+            pg_yaap_jit_leave_execution();
+        }
     }
     PG_CATCH();
     {
         YaapTraceDetachProcess(true);
         if (!detached)
             ReportWorkerFailure(ctl);
-        pg_yaap_proc_exit_release_jit_contexts(1, (Datum) 0);
+        if (jit_exec_active)
+        {
+            jit_exec_active = false;
+            pg_yaap_jit_leave_execution();
+        }
         PG_RE_THROW();
     }
     PG_END_TRY();

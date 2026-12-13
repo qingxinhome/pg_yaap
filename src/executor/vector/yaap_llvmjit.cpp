@@ -2172,11 +2172,11 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 	LLVMOrcDisposeThreadSafeContext(tsc);
 
 	/* Publish relocatable PIC .o bytes to cross-process shared cache before LLJIT takes ownership */
-	if (cache_kind_tag != 0 && g_obj_cache_cbs.store != nullptr)
+	if (cache_kind_tag != 0)
 	{
 		const char *obj_bytes = LLVMGetBufferStart(obj_buf);
 		const size_t obj_len = LLVMGetBufferSize(obj_buf);
-		if (obj_bytes != nullptr && obj_len > 0)
+		if (g_obj_cache_cbs.store != nullptr && obj_bytes != nullptr && obj_len > 0)
 		{
 			g_obj_cache_cbs.store(g_obj_cache_cbs.user_ctx,
 								  cache_key_hash,
@@ -2186,6 +2186,10 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 								  obj_bytes,
 								  obj_len);
 			++g_engine.object_cache_stores;
+		}
+		else
+		{
+			abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
 		}
 	}
 

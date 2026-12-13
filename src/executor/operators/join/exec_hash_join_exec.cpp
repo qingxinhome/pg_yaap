@@ -591,6 +591,7 @@ EvaluateJoinFilter(ExecCtx &ctx,
 class HashJoinOperatorState final : public OperatorState {
 public:
 	bool initialized = false;
+	uint64_t skew_chunk_base_ord = 0;
 	dsa_pointer batch_dp = InvalidDsaPointer;
 	dsa_pointer cached_batch_dp = InvalidDsaPointer;
 	const HashJoinBatch *cached_batch = nullptr;
@@ -761,6 +762,13 @@ ExecHashJoin::SetProbeBatch(OperatorState &state, dsa_pointer batch_dp)
 	if (probe.cursor.active_probe)
 		elog(ERROR, "pg_yaap: cannot replace a hash join batch with active probe output");
 	probe.batch_dp = batch_dp;
+}
+
+void
+ExecHashJoin::SetProbeBatchChunkOrdinalBase(OperatorState &state, uint64_t base_ord)
+{
+	auto &probe = static_cast<HashJoinOperatorState &>(state);
+	probe.skew_chunk_base_ord = base_ord;
 }
 
 void
@@ -1679,7 +1687,8 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			}
 		}
 	}
-	if (batch != nullptr && !null_keys_match && (!has_join_filter || simple_batch_filter.active) &&
+	if (batch != nullptr && batch->is_skew_chunk == 0 &&
+		!null_keys_match && (!has_join_filter || simple_batch_filter.active) &&
 		op_state.fast_probe.fast_batch_enabled &&
 	    TryFastBatchHashJoinProbe(ctx,
 			op_state.fast_probe,
@@ -1768,6 +1777,42 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 	else if (partitioned_build && op_state.cursor.have_build_cursor)
 		select_partition(op_state.cursor.partition_id);
 
+	const bool is_skew_chunk = (batch != nullptr && batch->is_skew_chunk != 0);
+	const bool is_final_skew_chunk = (!is_skew_chunk || batch->is_final_skew_chunk != 0);
+	pg_atomic_uint32 *const skew_state_words =
+		(is_skew_chunk && DsaPointerIsValid(batch->skew_probe_state_dp))
+			? static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, batch->skew_probe_state_dp))
+			: nullptr;
+	auto get_skew_probe_state = [&](uint16_t prow) -> uint32_t {
+		if (skew_state_words == nullptr)
+			return 0;
+		const uint64_t ord = op_state.skew_chunk_base_ord + static_cast<uint64_t>(prow);
+		if ((ord >> 4) >= batch->skew_probe_state_words)
+			elog(ERROR, "pg_yaap: skew probe state ordinal out of bounds");
+		const uint32_t w = pg_atomic_read_u32(&skew_state_words[ord >> 4]);
+		return (w >> ((ord & 15u) * 2u)) & 3u;
+	};
+	auto merge_skew_probe_state = [&](uint16_t prow, uint32_t state_val) -> uint32_t {
+		if (skew_state_words == nullptr)
+			return state_val;
+		const uint64_t ord = op_state.skew_chunk_base_ord + static_cast<uint64_t>(prow);
+		if ((ord >> 4) >= batch->skew_probe_state_words)
+			elog(ERROR, "pg_yaap: skew probe state ordinal out of bounds");
+		auto *cell = &skew_state_words[ord >> 4];
+		const uint32_t shift = static_cast<uint32_t>((ord & 15u) * 2u);
+		uint32_t old_w = pg_atomic_read_u32(cell);
+		for (;;)
+		{
+			const uint32_t cur = (old_w >> shift) & 3u;
+			if (cur >= state_val)
+				return cur;
+			const uint32_t next_w =
+				(old_w & ~(UINT32_C(3) << shift)) | ((state_val & 3u) << shift);
+			if (pg_atomic_compare_exchange_u32(cell, &old_w, next_w))
+				return state_val;
+		}
+	};
+
 	auto run_probe_loop = [&](HashJoinReadWindow *window_ptr) {
 		while (op_state.cursor.probe_row_idx < in_logical)
 		{
@@ -1779,6 +1824,22 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				break;
 			if (!op_state.cursor.have_build_cursor)
 			{
+				if (skew_state_words != nullptr)
+				{
+					const uint32_t prior_skew = get_skew_probe_state(probe_row_idx);
+					if ((join_mode == HashJoinMatchMode::SEMI ||
+						 join_mode == HashJoinMatchMode::ANTI) &&
+						prior_skew == 2u)
+					{
+						++op_state.cursor.probe_row_idx;
+						continue;
+					}
+					if (mark_mode && prior_skew == 2u && !is_final_skew_chunk)
+					{
+						++op_state.cursor.probe_row_idx;
+						continue;
+					}
+				}
 				if (mark_mode && null_aware_mark)
 				{
 					if (probe_layout->column_count != 1)
@@ -1989,24 +2050,24 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 							continue;
 						}
 					}
-					if (join_mode == HashJoinMatchMode::ANTI)
-					{
-						if (join_mode == HashJoinMatchMode::SINGLE && op_state.cursor.probe_matched)
+					if (join_mode == HashJoinMatchMode::SINGLE &&
+						(op_state.cursor.probe_matched ||
+						 (skew_state_words != nullptr && get_skew_probe_state(probe_row_idx) == 2u)))
 						ereport(ERROR,
 								(errcode(ERRCODE_CARDINALITY_VIOLATION),
 								 errmsg("more than one row returned by a subquery used as an expression")));
-					op_state.cursor.probe_matched = true;
+					if (skew_state_words != nullptr)
+						(void) merge_skew_probe_state(probe_row_idx, 2u);
+					if (join_mode == HashJoinMatchMode::ANTI)
+					{
+						op_state.cursor.probe_matched = true;
 						batch_count = 0;
 						op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
 						break;
 					}
 					if (mark_mode)
 					{
-						if (join_mode == HashJoinMatchMode::SINGLE && op_state.cursor.probe_matched)
-						ereport(ERROR,
-								(errcode(ERRCODE_CARDINALITY_VIOLATION),
-								 errmsg("more than one row returned by a subquery used as an expression")));
-					op_state.cursor.probe_matched = true;
+						op_state.cursor.probe_matched = true;
 						op_state.cursor.build_row_idx = HASH_JOIN_INVALID_ROW;
 						break;
 					}
@@ -2023,10 +2084,6 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 								pg_atomic_fetch_add_u32(&batch->matched_build_rows, 1);
 						}
 					}
-					if (join_mode == HashJoinMatchMode::SINGLE && op_state.cursor.probe_matched)
-						ereport(ERROR,
-								(errcode(ERRCODE_CARDINALITY_VIOLATION),
-								 errmsg("more than one row returned by a subquery used as an expression")));
 					op_state.cursor.probe_matched = true;
 					++matched_rows;
 					if (join_mode == HashJoinMatchMode::BUILD_SEMI ||
@@ -2067,25 +2124,37 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 				matched_build_row_tdcs[0] = nullptr;
 				const uint32_t build_rows_total = payload->segmented_build
 					? payload->segmented_row_count : payload->combined_row_count;
+				uint32_t local_mark_state = 0u; /* 0=false, 1=null, 2=true */
 				if (op_state.cursor.probe_matched)
-					marker_states[0] = 1;
+					local_mark_state = 2u;
 				else if (build_rows_total == 0)
-					marker_states[0] = 0;
+					local_mark_state = 0u;
 				else if (null_aware_mark &&
 					(op_state.cursor.probe_key_null ||
 					 pg_atomic_read_u32(&payload->build_has_null_key) != 0))
-					marker_states[0] = 2;
+					local_mark_state = 1u;
 				else
-					marker_states[0] = 0;
-				batch_count = 1;
-				if (mark_filter_not && marker_states[0] != 0)
+					local_mark_state = 0u;
+				if (skew_state_words != nullptr)
+					local_mark_state = merge_skew_probe_state(probe_row_idx, local_mark_state);
+				if (!is_final_skew_chunk)
+				{
 					batch_count = 0;
+				}
+				else
+				{
+					marker_states[0] = (local_mark_state == 2u) ? 1 : (local_mark_state == 1u ? 2 : 0);
+					batch_count = 1;
+					if (mark_filter_not && marker_states[0] != 0)
+						batch_count = 0;
+				}
 			}
 			if ((join_mode == HashJoinMatchMode::ANTI ||
 				 join_mode == HashJoinMatchMode::LEFT ||
 				 join_mode == HashJoinMatchMode::SINGLE ||
 				 join_mode == HashJoinMatchMode::FULL) &&
-				probe_complete && batch_count == 0 && !op_state.cursor.probe_matched)
+				probe_complete && batch_count == 0 && !op_state.cursor.probe_matched &&
+				(!is_skew_chunk || (is_final_skew_chunk && get_skew_probe_state(probe_row_idx) == 0u)))
 			{
 				matched_probe_rows[0] = probe_row_idx;
 				matched_build_rows[0] = nullptr;

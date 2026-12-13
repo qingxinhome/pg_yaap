@@ -1871,8 +1871,9 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 				if (cv != nullptr && cv->is_dictionary())
 				{
 					const uint16_t *__restrict d_sel = cv->dict_indices();
+					const uint16_t dsize = cv->dict_size();
 					const auto *d_vm = cv->try_validity();
-					const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(cv->dict_size()));
+					const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(dsize));
 					int64_t acc[64]{};
 					if (!has_nulls)
 					{
@@ -1884,7 +1885,9 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
 						for (uint16_t i = 0; i < count; ++i)
 						{
 							const uint16_t r = row_indices == nullptr ? i : row_indices[i];
-							acc[canonical_row_indices[i]] += (d_vm->row_is_valid(d_sel[r]) ? 1 : 0);
+							const uint16_t d = d_sel[r];
+							Assert(d < dsize);
+							acc[canonical_row_indices[i]] += (d_vm->row_is_valid(d) ? 1 : 0);
 						}
 					}
 					for (uint32_t g = 0; g < distinct_count; ++g)

@@ -4,10 +4,12 @@
 
 `src/executor/` (`compiler/`, `runtime/`, `operators/`, `buffer_manager/`, `row_store/`, `vector/`) compiles optimizer physical plans into a relocatable `FrozenCompiledPlan` (`CompiledPhysicalPlan`, see [compile_time_lowering.md](compile_time_lowering.md)) and executes them across PostgreSQL processes.
 
-Known limitation: for queries registered with YAAP, its `ExecutorRun` hook does
-not call previously installed `ExecutorRun` hooks. Extensions that rely on those
-hooks, including nested execution accounting in `pg_stat_statements`, may miss
-those calls. Queries not registered with YAAP retain the normal hook chain.
+Hook chaining: for queries admitted to YAAP, `pg_yaap_ExecutorRun` preserves
+the direct zero-copy `DestReceiver` streaming fast path when no prior
+`ExecutorRun_hook` is installed, and automatically chains through
+`prev_ExecutorRun` -> `standard_ExecutorRun` -> `yaap_plan_exec_custom_scan`
+whenever an earlier extension (such as `pg_stat_statements`, `auto_explain`, or
+`pgaudit`) installed an `ExecutorRun_hook` ahead of `pg_yaap`.
 
 ## Pipelines & Event DAG
 

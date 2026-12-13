@@ -1,5 +1,7 @@
 extern "C" {
 #include "postgres.h"
+#include "miscadmin.h"
+#include "storage/dsm_registry.h"
 #include "utils/elog.h"
 }
 
@@ -10,27 +12,148 @@ namespace buffer {
 
 namespace {
 
+static constexpr uint32_t kYaapGlobalBudgetMagic = 0x59474D42u;
+static constexpr const char *kYaapGlobalBudgetSegName = "pg_yaap_global_memory_budget_v1";
+
+struct YaapGlobalMemoryBudgetSeg
+{
+	uint32_t magic;
+	uint32_t reserved;
+	pg_atomic_uint64 active_resident_bytes;
+	pg_atomic_uint64 peak_resident_bytes;
+};
+
+static YaapGlobalMemoryBudgetSeg *g_global_budget_seg = nullptr;
+
+static void
+InitGlobalBudgetSeg(void *ptr)
+{
+	auto *seg = static_cast<YaapGlobalMemoryBudgetSeg *>(ptr);
+	seg->magic = kYaapGlobalBudgetMagic;
+	seg->reserved = 0;
+	pg_atomic_init_u64(&seg->active_resident_bytes, 0);
+	pg_atomic_init_u64(&seg->peak_resident_bytes, 0);
+}
+
+static void
+UpdateAtomicPeak(pg_atomic_uint64 *peak_cell, uint64_t val)
+{
+	uint64_t peak = pg_atomic_read_u64(peak_cell);
+	while (val > peak &&
+		   !pg_atomic_compare_exchange_u64(peak_cell, &peak, val))
+		;
+}
+
 static void
 UpdatePeak(YaapBufferSharedState *state, uint64_t resident)
 {
-	uint64_t peak = pg_atomic_read_u64(&state->peak_resident_bytes);
-	while (resident > peak &&
-		   !pg_atomic_compare_exchange_u64(&state->peak_resident_bytes, &peak, resident))
-		;
+	UpdateAtomicPeak(&state->peak_resident_bytes, resident);
+}
+
+static bool
+TryChargeGlobalBytes(uint64_t global_limit, uint64_t bytes)
+{
+	if (global_limit == 0 || bytes == 0 || g_global_budget_seg == nullptr)
+		return true;
+	if (bytes > global_limit)
+		return false;
+
+	uint64_t cur = pg_atomic_read_u64(&g_global_budget_seg->active_resident_bytes);
+	for (;;)
+	{
+		if (cur > global_limit - bytes)
+			return false;
+		uint64_t expected = cur;
+		if (pg_atomic_compare_exchange_u64(&g_global_budget_seg->active_resident_bytes,
+										   &expected,
+										   cur + bytes))
+		{
+			UpdateAtomicPeak(&g_global_budget_seg->peak_resident_bytes, cur + bytes);
+			return true;
+		}
+		cur = expected;
+	}
+}
+
+static void
+SubtractGlobalBytesSaturating(uint64_t bytes)
+{
+	if (bytes == 0 || g_global_budget_seg == nullptr)
+		return;
+	uint64_t cur = pg_atomic_read_u64(&g_global_budget_seg->active_resident_bytes);
+	for (;;)
+	{
+		const uint64_t next = (cur >= bytes) ? (cur - bytes) : 0;
+		uint64_t expected = cur;
+		if (pg_atomic_compare_exchange_u64(&g_global_budget_seg->active_resident_bytes,
+										   &expected,
+										   next))
+			return;
+		cur = expected;
+	}
 }
 
 }  /* namespace */
 
 void
+YaapBufferPreattachGlobalBudget(void)
+{
+	if (g_global_budget_seg != nullptr || !IsUnderPostmaster)
+		return;
+	HOLD_INTERRUPTS();
+	PG_TRY();
+	{
+		bool found = false;
+		void *ptr = GetNamedDSMSegment(kYaapGlobalBudgetSegName,
+									   sizeof(YaapGlobalMemoryBudgetSeg),
+									   InitGlobalBudgetSeg,
+									   &found);
+		if (ptr != nullptr)
+		{
+			auto *seg = static_cast<YaapGlobalMemoryBudgetSeg *>(ptr);
+			if (seg->magic == kYaapGlobalBudgetMagic)
+				g_global_budget_seg = seg;
+		}
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+	}
+	PG_END_TRY();
+	RESUME_INTERRUPTS();
+}
+
+uint64_t
+YaapBufferGlobalResidentBytes(void)
+{
+	if (g_global_budget_seg == nullptr)
+		return 0;
+	return pg_atomic_read_u64(&g_global_budget_seg->active_resident_bytes);
+}
+
+void
+YaapBufferReleaseAllGlobalBytes(YaapBufferSharedState *state)
+{
+	if (state == nullptr || state->global_hard_limit == 0)
+		return;
+	const uint64_t remaining = pg_atomic_exchange_u64(&state->global_charged_bytes, 0);
+	if (remaining > 0)
+		SubtractGlobalBytesSaturating(remaining);
+}
+
+void
 YaapBufferSharedStateInit(YaapBufferSharedState *state,
                           uint64_t hard_limit,
-                          uint64_t soft_limit)
+                          uint64_t soft_limit,
+                          uint64_t global_hard_limit)
 {
 	if (state == nullptr || hard_limit == 0 || soft_limit > hard_limit)
 		ereport(ERROR, (errmsg("pg_yaap: invalid shared buffer limits")));
 	state->hard_limit = hard_limit;
 	state->soft_limit = soft_limit;
+	state->global_hard_limit = global_hard_limit;
 	pg_atomic_init_u64(&state->resident_bytes, 0);
+	pg_atomic_init_u64(&state->global_charged_bytes, 0);
 	pg_atomic_init_u64(&state->committed_bytes, 0);
 	pg_atomic_init_u64(&state->spill_bytes, 0);
 	pg_atomic_init_u64(&state->peak_resident_bytes, 0);
@@ -45,17 +168,26 @@ YaapBufferTryChargeExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 		return false;
 	if (bytes > state->hard_limit)
 		return false;
+	const bool track_global = (state->global_hard_limit > 0 && bytes > 0 && g_global_budget_seg != nullptr);
+	if (track_global && !TryChargeGlobalBytes(state->global_hard_limit, bytes))
+		return false;
 
 	uint64_t resident = pg_atomic_read_u64(&state->resident_bytes);
 	for (;;)
 	{
 		if (resident > state->hard_limit - bytes)
+		{
+			if (track_global)
+				SubtractGlobalBytesSaturating(bytes);
 			return false;
+		}
 		uint64_t expected = resident;
 		if (pg_atomic_compare_exchange_u64(&state->resident_bytes,
 											   &expected,
 											   resident + bytes))
 		{
+			if (track_global)
+				pg_atomic_fetch_add_u64(&state->global_charged_bytes, bytes);
 			UpdatePeak(state, resident + bytes);
 			if (resident < state->soft_limit && resident + bytes >= state->soft_limit)
 				pg_atomic_fetch_add_u64(&state->pressure_epoch, 1);
@@ -96,8 +228,27 @@ YaapBufferReleaseExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 		if (pg_atomic_compare_exchange_u64(&state->resident_bytes,
 											   &expected,
 											   resident - bytes))
-			return;
+			break;
 		resident = expected;
+	}
+	if (state->global_hard_limit > 0 && g_global_budget_seg != nullptr)
+	{
+		uint64_t charged = pg_atomic_read_u64(&state->global_charged_bytes);
+		for (;;)
+		{
+			if (charged == 0)
+				break;
+			const uint64_t dec = (charged >= bytes) ? bytes : charged;
+			uint64_t expected = charged;
+			if (pg_atomic_compare_exchange_u64(&state->global_charged_bytes,
+											   &expected,
+											   charged - dec))
+			{
+				SubtractGlobalBytesSaturating(dec);
+				break;
+			}
+			charged = expected;
+		}
 	}
 }
 
@@ -118,7 +269,17 @@ YaapBufferResidentBytes(const YaapBufferSharedState *state)
 bool
 YaapBufferOverSoftLimit(const YaapBufferSharedState *state)
 {
-	return state != nullptr && YaapBufferResidentBytes(state) >= state->soft_limit;
+	if (state == nullptr)
+		return false;
+	if (YaapBufferResidentBytes(state) >= state->soft_limit)
+		return true;
+	if (state->global_hard_limit > 0 && g_global_budget_seg != nullptr)
+	{
+		const uint64_t global_soft = (state->global_hard_limit / 4u) * 3u;
+		if (YaapBufferGlobalResidentBytes() >= global_soft)
+			return true;
+	}
+	return false;
 }
 
 uint64_t

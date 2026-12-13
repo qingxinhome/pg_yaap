@@ -316,13 +316,21 @@ def main():
             test_jit_modes=True,
         )
 
-        # S5: Analyzed bare numeric with dscale > 18 falls back cleanly to PG for exact precision;
-        # unanalyzed bare numeric defaults to DECIMAL(18, 3) rounding with JIT/interpreter parity.
+        # S5: Default pg_yaap.numeric_mode = 'strict' falls back to PostgreSQL at plan time
+        # for unconstrained NUMERIC columns/casts/params/host functions (preserving exact
+        # arbitrary precision without silent scale=3 rounding or 1e50 overflow), while
+        # constrained NUMERIC(p, s), exact literals, and int::numeric stay on YAAP;
+        # explicit pg_yaap.numeric_mode = 'bounded' opts into DECIMAL(18, 3) acceleration.
+        strict_mode_show = checked_sql(setup_prefix(workers=1, enabled=True) + "SHOW pg_yaap.numeric_mode;").strip()
+        assert strict_mode_show == 'strict', f"Expected default pg_yaap.numeric_mode = 'strict', got {strict_mode_show!r}"
         assert_parity(
-            'S5_analyzed_unconstrained_numeric_exact_fallback',
-            "SELECT id, nunc FROM num_tbl WHERE id IN (1, 2) ORDER BY id;",
-            check_yaap_explain=False,
+            'S5_strict_constrained_numeric_and_literals_stay_on_yaap',
+            "SELECT COUNT(*), SUM(n2 + 0.05::numeric + (id::bigint)::numeric) FROM num_tbl WHERE id <= 100;",
             test_jit_modes=True,
+        )
+        assert_pg_rejected(
+            'S5_strict_analyzed_unconstrained_numeric_exact_fallback',
+            "SELECT id, nunc FROM num_tbl WHERE id IN (1, 2) ORDER BY id;",
         )
         checked_sql(
             f"SET search_path TO {SCHEMA}, public;\n"
@@ -332,20 +340,57 @@ def main():
             f"       CASE WHEN g = 1 THEN 1.2345::numeric WHEN g = 2 THEN 123.456789::numeric ELSE (g / 1000.0)::numeric END\n"
             f"FROM generate_series(1, 6000) g;\n"
         )
-        got_s5 = checked_sql(
+        # Under default 'strict', unanalyzed bare numeric also falls back to PG with exact digits!
+        assert_pg_rejected(
+            'S5_strict_unanalyzed_unconstrained_numeric_exact_fallback',
+            "SELECT id, nunc FROM num_tbl_noanalyze WHERE id IN (1, 2) ORDER BY id;",
+        )
+        got_s5_strict = checked_sql(
             setup_prefix(workers=4, enabled=True, jit_deform=True)
             + "SELECT id, nunc FROM num_tbl_noanalyze WHERE id IN (1, 2) ORDER BY id;"
         ).strip().splitlines()
-        assert got_s5 == ['1\t1.235', '2\t123.457'], f'S5 expected scale=3 rounding, got {got_s5}'
+        assert got_s5_strict == ['1\t1.2345', '2\t123.456789'], (
+            f'S5 strict expected exact PG digits, got {got_s5_strict}'
+        )
+        # Unconstrained float/text::numeric casts and 1e50 column also fall back cleanly under 'strict'
+        assert_pg_rejected(
+            'S5_strict_unconstrained_text_cast_exact_fallback',
+            "SELECT ('123.456789' || '')::numeric FROM num_tbl WHERE id = 1;",
+        )
+        assert_pg_rejected(
+            'S6_strict_numeric_1e50_exact_pg_fallback',
+            'SELECT SUM(val) FROM num_ovf;',
+        )
+        # Under explicit 'bounded', unanalyzed bare numeric accelerates as DECIMAL(18, 3) with JIT/interpreter parity
+        bounded_extra = "SET pg_yaap.numeric_mode = 'bounded';\n"
+        got_s5 = checked_sql(
+            setup_prefix(workers=4, enabled=True, jit_deform=True, extra=bounded_extra)
+            + "SELECT id, nunc FROM num_tbl_noanalyze WHERE id IN (1, 2) ORDER BY id;"
+        ).strip().splitlines()
+        assert got_s5 == ['1\t1.235', '2\t123.457'], f'S5 bounded expected scale=3 rounding, got {got_s5}'
         got_s5_nojit = checked_sql(
-            setup_prefix(workers=4, enabled=True, jit_deform=False)
+            setup_prefix(workers=4, enabled=True, jit_deform=False, extra=bounded_extra)
             + "SELECT id, nunc FROM num_tbl_noanalyze WHERE id IN (1, 2) ORDER BY id;"
         ).strip().splitlines()
         assert got_s5_nojit == got_s5, f'S5 JIT/interpreter mismatch: {got_s5} vs {got_s5_nojit}'
-        print('[PASS] S5_unconstrained_numeric_decimal_18_3_jit_parity', flush=True)
+        print('[PASS] S5_unconstrained_numeric_strict_vs_bounded_jit_parity', flush=True)
 
-        # S6: Huge 1e50 numeric errors cleanly without silent UB wrap
-        assert_error('S6_numeric_1e50_overflow_error', 'SELECT SUM(val) FROM num_ovf;', 'out of')
+        # S6: Under explicit 'bounded', huge 1e50 numeric errors cleanly without silent UB wrap
+        assert_error(
+            'S6_bounded_numeric_1e50_overflow_error',
+            'SELECT SUM(val) FROM num_ovf;',
+            'out of',
+            extra_setup=bounded_extra,
+        )
+
+        # Global instance memory budget GUC validation & clean reservation release across queries
+        gmem_bad = run_sql(setup_prefix(workers=1, enabled=True) + "SET pg_yaap.global_memory_limit = '32MB';\n")
+        assert gmem_bad.returncode != 0 and 'global_memory_limit' in gmem_bad.stderr, gmem_bad.stderr
+        assert_parity(
+            'global_memory_limit_64mb_execution_and_release',
+            "SELECT COUNT(*), SUM(n2) FROM num_tbl;",
+            extra_setup="SET pg_yaap.global_memory_limit = '128MB';\nSET pg_yaap.memory_limit = '64MB';\n",
+        )
 
         # Standard CustomScan initialization must preserve tuple descriptors when
         # the parser adds a hidden sort column, and check privileges every run.

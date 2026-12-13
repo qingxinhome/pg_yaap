@@ -55,7 +55,9 @@ static constexpr int kJitFastNumericScale = 2;
 static void
 pg_yaap_jit_store_numeric_int64_fast(const char *ptr, int64_t *dst)
 {
-	DecodeNumeric64ToSlot(ptr, 18, kJitFastNumericScale, dst);
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		DecodeNumeric64ToSlot(ptr, 18, kJitFastNumericScale, dst);
+	});
 }
 
 static void
@@ -64,7 +66,9 @@ pg_yaap_jit_store_numeric64_scaled(const char *ptr,
 								   int32_t target_prec,
 								   int32_t target_scale)
 {
-	DecodeNumeric64ToSlot(ptr, target_prec, target_scale, dst);
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		DecodeNumeric64ToSlot(ptr, target_prec, target_scale, dst);
+	});
 }
 
 static void
@@ -72,22 +76,27 @@ pg_yaap_jit_store_numeric128_scaled(const char *ptr,
 									void *dst,
 									int32_t target_scale)
 {
-	DecodeNumeric128ToSlot(ptr, target_scale, reinterpret_cast<NumericWideInt *>(dst));
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		DecodeNumeric128ToSlot(ptr, target_scale, reinterpret_cast<NumericWideInt *>(dst));
+	});
 }
 
 static void
 pg_yaap_jit_store_stringref_fallback(const char *ptr, void *dst)
 {
-	struct varlena *v = (struct varlena *) ptr;
-	struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
-	const char *vptr = VARDATA_ANY(detoasted);
-	const uint32_t len = static_cast<uint32_t>(VARSIZE_ANY_EXHDR(detoasted));
-	VecStringRef ref = (len <= VecStringRef::kInlineLength)
-		? VecStringRef::MakeInline(vptr, len)
-		: VecStringRef::MakeExternal(detoasted == v ? vptr : ptr, len);
-	std::memcpy(dst, &ref, sizeof(ref));
-	if (detoasted != v)
-		pfree(detoasted);
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		struct varlena *v = (struct varlena *) ptr;
+		struct varlena *detoasted = VARATT_IS_EXTENDED(v)
+			? yaap::postgres::InvokePgKernelCall([&]() { return pg_detoast_datum_packed(v); })
+			: v;
+		yaap::postgres::ScopedPallocPtr<struct varlena> guard(detoasted, v);
+		const char *vptr = VARDATA_ANY(detoasted);
+		const uint32_t len = static_cast<uint32_t>(VARSIZE_ANY_EXHDR(detoasted));
+		VecStringRef ref = (len <= VecStringRef::kInlineLength)
+			? VecStringRef::MakeInline(vptr, len)
+			: VecStringRef::MakeExternal(detoasted == v ? vptr : ptr, len);
+		std::memcpy(dst, &ref, sizeof(ref));
+	});
 }
 
 static void
@@ -104,12 +113,10 @@ pg_yaap_jit_store_stringref_owned(const char *ptr, void *dst, void *chunk_ptr)
 	/* Never allow a C++ exception to unwind across a raw LLVM JIT frame. */
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		struct varlena *v = (struct varlena *) ptr;
-		struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
-		struct DetoastGuard {
-			const struct varlena *raw;
-			struct varlena *packed;
-			~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-		} guard{v, detoasted};
+		struct varlena *detoasted = VARATT_IS_EXTENDED(v)
+			? yaap::postgres::InvokePgKernelCall([&]() { return pg_detoast_datum_packed(v); })
+			: v;
+		yaap::postgres::ScopedPallocPtr<struct varlena> guard(detoasted, v);
 		char *vptr = VARDATA_ANY(detoasted);
 		int len = VARSIZE_ANY_EXHDR(detoasted);
 		VecStringRef ref = chunk->store_string_bytes(vptr, static_cast<uint32_t>(len));
@@ -268,6 +275,8 @@ static ProviderState g_provider;
 static std::vector<DeformJitCacheEntry> g_deform_jit_cache;
 static uint64_t g_deform_jit_cache_tick = 0;
 static std::vector<void *> g_live_noncached_contexts;
+static uint32_t g_active_jit_exec_depth = 0;
+static bool g_pending_provider_invalidate = false;
 static bool g_exit_hook_registered = false;
 static std::string g_last_compile_error;
 
@@ -406,7 +415,8 @@ static bool
 ensure_jit_provider_loaded(const char **failure_reason, const char **backend_name)
 {
 	const std::string wanted = current_provider_name();
-	if (g_provider.probed && g_provider.configured_provider == wanted)
+	if (g_provider.probed && g_provider.configured_provider == wanted &&
+		(!g_pending_provider_invalidate || g_active_jit_exec_depth > 0))
 	{
 		if (backend_name != nullptr)
 		{
@@ -420,7 +430,21 @@ ensure_jit_provider_loaded(const char **failure_reason, const char **backend_nam
 	}
 
 	if (g_provider.probed)
+	{
+		if (g_active_jit_exec_depth > 0)
+		{
+			/* An outer query on this backend still holds raw JIT function pointers
+			 * into the currently loaded provider; defer unloading until depth == 0. */
+			g_pending_provider_invalidate = true;
+			if (backend_name != nullptr)
+				*backend_name = "unavailable";
+			if (failure_reason != nullptr)
+				*failure_reason = "JIT provider switch deferred while an outer query is active";
+			return false;
+		}
+		g_pending_provider_invalidate = false;
 		unload_provider();
+	}
 
 	ensure_exit_hook_registered();
 	g_provider.probed = true;
@@ -802,9 +826,46 @@ pg_yaap_release_llvm_jit_context(void *context)
 }  // namespace pg_yaap
 
 extern "C" void
+pg_yaap_jit_enter_execution(void)
+{
+	++pg_yaap::g_active_jit_exec_depth;
+}
+
+extern "C" void
+pg_yaap_jit_leave_execution(void)
+{
+	pg_yaap::pg_yaap_jit_shm_cache_abort_owned_claims();
+	if (pg_yaap::g_active_jit_exec_depth > 0)
+		--pg_yaap::g_active_jit_exec_depth;
+	if (pg_yaap::g_active_jit_exec_depth > 0)
+		return;
+	if (pg_yaap::g_pending_provider_invalidate)
+	{
+		pg_yaap::g_pending_provider_invalidate = false;
+		pg_yaap::unload_provider();
+		return;
+	}
+	while (!pg_yaap::g_live_noncached_contexts.empty())
+	{
+		void *ctx = pg_yaap::g_live_noncached_contexts.back();
+		pg_yaap::g_live_noncached_contexts.pop_back();
+		pg_yaap::release_provider_context(ctx);
+	}
+	pg_yaap::trim_deform_jit_cache_at_query_boundary();
+}
+
+extern "C" void
 pg_yaap_proc_exit_release_jit_contexts(int /*code*/, Datum /*arg*/)
 {
 	pg_yaap::pg_yaap_jit_shm_cache_abort_owned_claims();
+	if (pg_yaap::g_active_jit_exec_depth > 0)
+		return;
+	if (pg_yaap::g_pending_provider_invalidate)
+	{
+		pg_yaap::g_pending_provider_invalidate = false;
+		pg_yaap::unload_provider();
+		return;
+	}
 	while (!pg_yaap::g_live_noncached_contexts.empty())
 	{
 		void *ctx = pg_yaap::g_live_noncached_contexts.back();
@@ -823,5 +884,11 @@ pg_yaap_jit_deform_is_available(const char **failure_reason, const char **backen
 extern "C" void
 pg_yaap_jit_invalidate_cache(void)
 {
+	if (pg_yaap::g_active_jit_exec_depth > 0)
+	{
+		pg_yaap::g_pending_provider_invalidate = true;
+		return;
+	}
+	pg_yaap::g_pending_provider_invalidate = false;
 	pg_yaap::unload_provider();
 }

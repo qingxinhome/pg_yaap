@@ -277,6 +277,46 @@ def test_cross_session_shm_obj_cache():
         raise AssertionError(f'Session 2 SHM .o cache hit mismatch: {s2.stdout!r} vs {pg_ref!r}')
     assert_contains(s2.stderr, 'deform JIT SHM .o link hit', 'Cross-session DSM .o cache link hit')
 
+    # Session 3: PL/pgSQL nested SPI + SET LOCAL pg_yaap.jit_provider subtransaction rollback
+    #            + Top-N late materialization ExecHeapFetch with deform JIT active
+    topn_q = """
+        SELECT k1, amt, s_short, s_long
+        FROM shm_cache_probe_t
+        WHERE k1 >= 10
+        ORDER BY k1 DESC, amt DESC
+        LIMIT 80;
+    """
+    topn_ref = checked_sql(f"""
+        SET search_path TO {SCHEMA}, public;
+        SET pg_yaap.enabled = off;
+        {topn_q}
+    """).stdout.strip()
+    s3 = checked_sql(f"""
+        LOAD {quote(LIBRARY)};
+        SET search_path TO {SCHEMA}, public;
+        SET pg_yaap.enabled = on;
+        SET pg_yaap.jit = 'auto';
+        DO $$
+        DECLARE
+            cnt bigint;
+        BEGIN
+            SELECT count(*) INTO cnt FROM shm_cache_probe_t WHERE k1 >= 10;
+            BEGIN
+                SET LOCAL pg_yaap.jit_provider = 'nonexistent_yaap_provider_xyz';
+                RAISE EXCEPTION 'force subxact rollback';
+            EXCEPTION WHEN OTHERS THEN
+                NULL;
+            END;
+            PERFORM sum(amt) FROM shm_cache_probe_t WHERE k1 >= 10;
+        END;
+        $$;
+        {topn_q}
+    """)
+    # strip DO output prefix
+    s3_lines = [ln for ln in s3.stdout.strip().splitlines() if ln and ln != 'DO']
+    if '\n'.join(s3_lines) != topn_ref:
+        raise AssertionError(f'Session 3 nested GUC rollback + ExecHeapFetch JIT mismatch: {s3.stdout!r} vs {topn_ref!r}')
+
 
 def main():
     parser = argparse.ArgumentParser()

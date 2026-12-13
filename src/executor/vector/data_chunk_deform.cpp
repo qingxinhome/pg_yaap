@@ -14,7 +14,9 @@ extern "C" {
 #include "varatt.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
+#include "expression/eval_batch.hpp"
 
 namespace pg_yaap
 {
@@ -94,17 +96,21 @@ TryDecodeNumericWideWithRoundFallback(const Datum unpacked_datum,
 {
 	if (yaap::postgres::TryFastNumericToScaledWideInt(unpacked_datum, target_scale, &out_wide))
 		return true;
+	if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT)
+		return false;
 
-	Datum rounded = DirectFunctionCall2(numeric_round, unpacked_datum, Int32GetDatum(target_scale));
-	struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
-	struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
-	const bool ok = yaap::postgres::TryFastNumericToScaledWideInt(
-		PointerGetDatum(r_packed), target_scale, &out_wide);
-	if (r_packed != nullptr && r_packed != r_raw)
-		pfree(r_packed);
-	if (r_raw != nullptr && r_raw != detoasted && r_raw != raw_vl)
-		pfree(r_raw);
-	return ok;
+	return yaap::postgres::InvokePgKernelCall([&]() -> bool {
+		Datum rounded = DirectFunctionCall2(numeric_round, unpacked_datum, Int32GetDatum(target_scale));
+		struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+		struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
+		const bool ok = yaap::postgres::TryFastNumericToScaledWideInt(
+			PointerGetDatum(r_packed), target_scale, &out_wide);
+		if (r_packed != nullptr && r_packed != r_raw)
+			pfree(r_packed);
+		if (r_raw != nullptr && r_raw != detoasted && r_raw != raw_vl)
+			pfree(r_raw);
+		return ok;
+	});
 }
 
 /* The special value of a NUMERIC datum as the code of its DECIMAL bank. */
@@ -173,14 +179,13 @@ DecodeNumeric64ToSlot(const char *attptr,
                       int64_t *dst_i64)
 {
 	const struct varlena *raw_vl = reinterpret_cast<const struct varlena *>(attptr);
-	struct varlena *detoasted = VARATT_IS_EXTENDED(raw_vl)
-		? pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl))
+	struct varlena *detoasted = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
+		? yaap::postgres::InvokePgKernelCall([&]() {
+			  return pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl));
+		  })
 		: const_cast<struct varlena *>(raw_vl);
-	struct DetoastGuard {
-		const struct varlena *raw;
-		struct varlena *packed;
-		~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-	} guard{raw_vl, detoasted};
+	yaap::postgres::ScopedPallocPtr<struct varlena> guard(
+		detoasted, const_cast<struct varlena *>(raw_vl));
 
 	const Datum unpacked_datum = PointerGetDatum(detoasted);
 	/* The fast decoders reject NaN / Infinity: only then is it looked at. */
@@ -195,16 +200,23 @@ DecodeNumeric64ToSlot(const char *attptr,
 
 	NumericWideInt wide_val = 0;
 	if (!TryDecodeNumericWideWithRoundFallback(unpacked_datum, detoasted, raw_vl, target_scale, wide_val))
-		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						errmsg("pg_yaap: numeric value out of 128-bit decimal range (scale=%d)", target_scale)));
+	{
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+			"pg_yaap: numeric value out of 128-bit decimal range or loses precision (scale=" +
+				std::to_string(target_scale) + ")",
+			ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE);
+	}
 
 	if (!WideIntFitsInt64(wide_val) ||
 		!yaap::core::Decimal64IsFinite(static_cast<int64_t>(WideIntLow64(wide_val))))
 	{
-		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						errmsg("pg_yaap: numeric value out of range for DECIMAL(%d,%d)",
-							   target_prec > 0 ? target_prec : yaap::core::kDefaultNumericPrecision,
-							   target_scale)));
+		const int eff_prec = target_prec > 0 ? target_prec : yaap::core::kDefaultNumericPrecision;
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+			"pg_yaap: numeric value out of range for DECIMAL(" +
+				std::to_string(eff_prec) + "," + std::to_string(target_scale) + ")",
+			ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE);
 	}
 	*dst_i64 = static_cast<int64_t>(WideIntLow64(wide_val));
 }
@@ -215,14 +227,13 @@ DecodeNumeric128ToSlot(const char *attptr,
                        NumericWideInt *dst_i128)
 {
 	const struct varlena *raw_vl = reinterpret_cast<const struct varlena *>(attptr);
-	struct varlena *detoasted = VARATT_IS_EXTENDED(raw_vl)
-		? pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl))
+	struct varlena *detoasted = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
+		? yaap::postgres::InvokePgKernelCall([&]() {
+			  return pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl));
+		  })
 		: const_cast<struct varlena *>(raw_vl);
-	struct DetoastGuard {
-		const struct varlena *raw;
-		struct varlena *packed;
-		~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-	} guard{raw_vl, detoasted};
+	yaap::postgres::ScopedPallocPtr<struct varlena> guard(
+		detoasted, const_cast<struct varlena *>(raw_vl));
 
 	const Datum unpacked_datum = PointerGetDatum(detoasted);
 	/* The fast decoders reject NaN / Infinity: only then is it looked at. */
@@ -241,8 +252,13 @@ DecodeNumeric128ToSlot(const char *attptr,
 
 	NumericWideInt wide_val = 0;
 	if (!TryDecodeNumericWideWithRoundFallback(unpacked_datum, detoasted, raw_vl, target_scale, wide_val))
-		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						errmsg("pg_yaap: numeric value out of 128-bit decimal range (scale=%d)", target_scale)));
+	{
+		throw yaap::core::CoreEvalError(
+			yaap::core::CoreErrorCode::NUMERIC_OUT_OF_RANGE,
+			"pg_yaap: numeric value out of 128-bit decimal range or loses precision (scale=" +
+				std::to_string(target_scale) + ")",
+			ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE);
+	}
 	*dst_i128 = wide_val;
 }
 
@@ -333,13 +349,12 @@ DecodeDeformTarget(TupleDesc desc,
 		{
 			const struct varlena *vl = (const struct varlena *) attptr;
 			struct varlena *detoasted = VARATT_IS_EXTENDED(vl)
-				? pg_detoast_datum_packed(const_cast<struct varlena *>(vl))
+				? yaap::postgres::InvokePgKernelCall([&]() {
+					  return pg_detoast_datum_packed(const_cast<struct varlena *>(vl));
+				  })
 				: const_cast<struct varlena *>(vl);
-			struct DetoastGuard {
-				const struct varlena *raw;
-				struct varlena *packed;
-				~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-			} guard{vl, detoasted};
+			yaap::postgres::ScopedPallocPtr<struct varlena> guard(
+				detoasted, const_cast<struct varlena *>(vl));
 			const char *bytes = VARDATA_ANY(detoasted);
 			uint32_t len = (uint32_t) VARSIZE_ANY_EXHDR(detoasted);
 			VecStringRef ref = (t.chunk_slot < kDataChunkMaxSlots)

@@ -25,6 +25,9 @@ public:
 		TupleDesc                           tupdesc = nullptr;
 		DeformProgram                       deform_program{};
 		std::unique_ptr<DataChunkDeformer>  deformer;
+		void                               *jit_context = nullptr;
+		uint64_t                            fetched_rows = 0;
+		bool                                jit_checked = false;
 		bool                                initialized = false;
 	};
 

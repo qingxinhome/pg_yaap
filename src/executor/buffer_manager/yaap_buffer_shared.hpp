@@ -21,7 +21,9 @@ struct YaapBufferSharedState
 {
 	uint64_t hard_limit;
 	uint64_t soft_limit;
+	uint64_t global_hard_limit;
 	pg_atomic_uint64 resident_bytes;
+	pg_atomic_uint64 global_charged_bytes;
 	pg_atomic_uint64 committed_bytes;
 	pg_atomic_uint64 spill_bytes;
 	pg_atomic_uint64 peak_resident_bytes;
@@ -31,7 +33,12 @@ struct YaapBufferSharedState
 
 void YaapBufferSharedStateInit(YaapBufferSharedState *state,
 							   uint64_t hard_limit,
-							   uint64_t soft_limit);
+							   uint64_t soft_limit,
+							   uint64_t global_hard_limit = 0);
+
+void YaapBufferPreattachGlobalBudget(void);
+void YaapBufferReleaseAllGlobalBytes(YaapBufferSharedState *state);
+uint64_t YaapBufferGlobalResidentBytes(void);
 
 bool YaapBufferTryChargeExternalBytes(YaapBufferSharedState *state,
 								  uint64_t bytes);

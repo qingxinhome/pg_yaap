@@ -20,6 +20,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
@@ -706,7 +707,9 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 	out_isnull = false;
 
 	int32 canonical_typmod = target_typmod;
-	Oid canonical_oid = getBaseTypeAndTypmod(target_oid, &canonical_typmod);
+	Oid canonical_oid = InvokePgKernelCall([&]() {
+		return getBaseTypeAndTypmod(target_oid, &canonical_typmod);
+	});
 	if (!OidIsValid(canonical_oid))
 		canonical_oid = target_oid;
 
@@ -908,16 +911,21 @@ PgEdgeCodec::ValueToDatum(const yaap::core::Value &val,
 			{
 				if (len > 0 && std::memchr(ptr, '\0', len) != nullptr)
 					return false;
-				char *cstr = pnstrdup(ptr != nullptr ? ptr : "", len);
-				out_datum = DirectFunctionCall3(bpcharin,
-												CStringGetDatum(cstr),
-												ObjectIdGetDatum(InvalidOid),
-												Int32GetDatum(canonical_typmod));
-				pfree(cstr);
+				out_datum = InvokePgKernelCall([&]() {
+					char *cstr = pnstrdup(ptr != nullptr ? ptr : "", len);
+					Datum res = DirectFunctionCall3(bpcharin,
+													CStringGetDatum(cstr),
+													ObjectIdGetDatum(InvalidOid),
+													Int32GetDatum(canonical_typmod));
+					pfree(cstr);
+					return res;
+				});
 				return true;
 			}
-			text *t = cstring_to_text_with_len(ptr != nullptr ? ptr : "", static_cast<int>(len));
-			out_datum = PointerGetDatum(t);
+			out_datum = InvokePgKernelCall([&]() {
+				text *t = cstring_to_text_with_len(ptr != nullptr ? ptr : "", static_cast<int>(len));
+				return PointerGetDatum(t);
+			});
 			return true;
 		}
 		default:
@@ -1217,12 +1225,28 @@ EncodeNumericAs(const PgColumnCodecSpec &spec, Numeric num_val)
 {
 	switch (spec.kind)
 	{
-		case PgCodecKind::kFloat8: return DirectFunctionCall1(numeric_float8, NumericGetDatum(num_val));
-		case PgCodecKind::kFloat4: return DirectFunctionCall1(numeric_float4, NumericGetDatum(num_val));
-		case PgCodecKind::kInt8:   return DirectFunctionCall1(numeric_int8, NumericGetDatum(num_val));
-		case PgCodecKind::kInt4:   return DirectFunctionCall1(numeric_int4, NumericGetDatum(num_val));
-		case PgCodecKind::kInt2:   return DirectFunctionCall1(numeric_int2, NumericGetDatum(num_val));
-		default:                   return NumericGetDatum(num_val);
+		case PgCodecKind::kFloat8:
+			return InvokePgKernelCall([&]() {
+				return DirectFunctionCall1(numeric_float8, NumericGetDatum(num_val));
+			});
+		case PgCodecKind::kFloat4:
+			return InvokePgKernelCall([&]() {
+				return DirectFunctionCall1(numeric_float4, NumericGetDatum(num_val));
+			});
+		case PgCodecKind::kInt8:
+			return InvokePgKernelCall([&]() {
+				return DirectFunctionCall1(numeric_int8, NumericGetDatum(num_val));
+			});
+		case PgCodecKind::kInt4:
+			return InvokePgKernelCall([&]() {
+				return DirectFunctionCall1(numeric_int4, NumericGetDatum(num_val));
+			});
+		case PgCodecKind::kInt2:
+			return InvokePgKernelCall([&]() {
+				return DirectFunctionCall1(numeric_int2, NumericGetDatum(num_val));
+			});
+		default:
+			return NumericGetDatum(num_val);
 	}
 }
 
@@ -1299,12 +1323,12 @@ PgEdgeCodec::EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval
 	return PointerGetDatum(buf);
 }
 
-Oid
-PgEdgeCodec::PgElementOidForArrayOid(Oid array_oid) noexcept
+	Oid
+PgEdgeCodec::PgElementOidForArrayOid(Oid array_oid)
 {
 	if (!OidIsValid(array_oid))
 		return InvalidOid;
-	return get_element_type(array_oid);
+	return InvokePgKernelCall([&]() { return get_element_type(array_oid); });
 }
 
 void
@@ -1510,7 +1534,9 @@ PgEdgeCodec::EncodeDoubleSlotDatum(const PgColumnCodecSpec &spec, double val)
 		case PgCodecKind::kFloat4:
 			return Float4GetDatum(static_cast<float>(val));
 		case PgCodecKind::kNumericScaled:
-			return DirectFunctionCall1(float8_numeric, Float8GetDatum(val));
+			return InvokePgKernelCall([&]() {
+				return DirectFunctionCall1(float8_numeric, Float8GetDatum(val));
+			});
 		default:
 			return Float8GetDatum(val);
 	}
@@ -1701,7 +1727,9 @@ DecodeStringPayload(const PgColumnCodecSpec &spec,
 		default:
 		{
 			struct varlena *raw = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
-			struct varlena *packed = PG_DETOAST_DATUM_PACKED(datum);
+			struct varlena *packed = VARATT_IS_EXTENDED(raw)
+				? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(datum); })
+				: raw;
 			if (packed != raw)
 				detoast_to_free = packed;
 			out_ptr = VARDATA_ANY(packed);
@@ -1770,12 +1798,10 @@ static inline NumericWideInt
 DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
 {
 	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
-	struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(datum) : raw_vl;
-	struct PackedGuard {
-		struct varlena *raw;
-		struct varlena *packed;
-		~PackedGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-	} guard{raw_vl, packed_vl};
+	struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl)
+		? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(datum); })
+		: raw_vl;
+	ScopedPallocPtr<struct varlena> guard(packed_vl, raw_vl);
 	Datum unpacked = PointerGetDatum(packed_vl);
 
 	/* NaN / Infinity have no digits to decode: they are carried as the special
@@ -1791,20 +1817,23 @@ DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
 
 	NumericWideInt w{};
 	bool ok = TryFastNumericToScaledWideInt(unpacked, target_scale, &w);
-	if (!ok)
+	if (!ok && pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT)
 	{
-		Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
-		struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
-		struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
-		ok = TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
-		if (r_packed != nullptr && r_packed != r_raw)
-			pfree(r_packed);
-		if (r_raw != nullptr)
-			pfree(r_raw);
+		ok = InvokePgKernelCall([&]() -> bool {
+			Datum rounded = DirectFunctionCall2(numeric_round, unpacked, Int32GetDatum(target_scale));
+			struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+			struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw) ? PG_DETOAST_DATUM_PACKED(rounded) : r_raw;
+			const bool fits = TryFastNumericToScaledWideInt(PointerGetDatum(r_packed), target_scale, &w);
+			if (r_packed != nullptr && r_packed != r_raw)
+				pfree(r_packed);
+			if (r_raw != nullptr && r_raw != packed_vl && r_raw != raw_vl)
+				pfree(r_raw);
+			return fits;
+		});
 	}
 	if (!ok)
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE,
-							"numeric return value exceeds 128-bit precision");
+							"numeric return value exceeds 128-bit precision or loses scale precision");
 	return w;
 }
 
@@ -1812,12 +1841,10 @@ static inline int64_t
 DecodeNumericScaled64Payload(Datum datum, int8_t target_scale)
 {
 	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
-	struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(datum) : raw_vl;
-	struct PackedGuard {
-		struct varlena *raw;
-		struct varlena *packed;
-		~PackedGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-	} guard{raw_vl, packed_vl};
+	struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl)
+		? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(datum); })
+		: raw_vl;
+	ScopedPallocPtr<struct varlena> guard(packed_vl, raw_vl);
 	Datum unpacked = PointerGetDatum(packed_vl);
 
 	int64_t s64 = 0;
@@ -2062,7 +2089,9 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 		if (!fixed_target_type->IsValid())
 			return fail("Unsupported query shape: invalid fixed target type for Datum");
 		lt = *fixed_target_type;
-		canonical_oid = getBaseTypeAndTypmod(type_oid, &canonical_typmod);
+		canonical_oid = InvokePgKernelCall([&]() {
+			return getBaseTypeAndTypmod(type_oid, &canonical_typmod);
+		});
 		if (!OidIsValid(canonical_oid))
 			canonical_oid = type_oid;
 		codec = BuildColumnCodecSpec(lt, const_reg);

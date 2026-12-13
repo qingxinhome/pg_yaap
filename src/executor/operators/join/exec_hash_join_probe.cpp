@@ -40,11 +40,18 @@ struct SubPartitionItem {
 	uint32_t    root_part;
 	uint32_t    depth;
 	uint32_t    build_rows;
-	uint32_t    _pad0;
+	uint32_t    unbreakable_skew;
 	uint64_t    probe_rows;
 	dsa_pointer build_key_first_dp;
 	dsa_pointer build_row_first_dp;
 	dsa_pointer probe_first_dp;
+};
+
+struct SkewBuildChunkDesc {
+	dsa_pointer build_key_first_dp;
+	dsa_pointer build_row_first_dp;
+	uint32_t    build_rows;
+	uint32_t    _pad0;
 };
 
 enum class HybridStagePhase : uint8_t {
@@ -85,6 +92,17 @@ struct ProbePayload {
 	bool hybrid;
 	bool finalized;
 	bool consumed;
+	bool skew_active;
+	uint32_t skew_root_part;
+	uint32_t skew_chunk_idx;
+	uint32_t skew_chunk_count;
+	uint64_t skew_probe_rows;
+	uint64_t skew_probe_state_words;
+	uint64_t skew_state_charged_bytes;
+	dsa_pointer skew_chunks_dp;
+	dsa_pointer skew_saved_chains_dp;
+	dsa_pointer skew_saved_base_ords_dp;
+	dsa_pointer skew_probe_state_dp;
 	uint32_t sub_stack_size;
 	SubPartitionItem sub_stack[kMaxSubPartitionStack];
 };
@@ -131,6 +149,8 @@ struct ProbeSourceLocal final : LocalSourceState {
 	uint32_t partition = UINT32_MAX;
 	uint32_t slot = 0;
 	uint32_t slot_end = 0;
+	uint64_t skew_slot_base_ord = 0;
+	uint64_t skew_slot_rows_read = 0;
 	dsa_pointer batch_dp = InvalidDsaPointer;
 	static constexpr uint32_t kPrefetchSegments = 4;
 	static constexpr uint64_t kPrefetchBytes = 4u * 1024u * 1024u;
@@ -870,13 +890,363 @@ dsa_pointer CreateSubPartitionBatch(ExecCtx &ctx, ExecHashJoin &join,
 	return dp;
 }
 
+void ReleaseActiveSkewWindow(ExecCtx &ctx,
+                             HashJoinSharedPayload *build,
+                             ProbePayload *p,
+                             bool retire_remaining) {
+	if (p == nullptr || !p->skew_active)
+		return;
+	if (retire_remaining && build != nullptr && DsaPointerIsValid(p->skew_chunks_dp)) {
+		auto *chunks = static_cast<SkewBuildChunkDesc *>(dsa_get_address(ctx.dsa, p->skew_chunks_dp));
+		for (uint32_t i = p->skew_chunk_idx; i < p->skew_chunk_count; ++i)
+			RetireSubPartitionBuild(ctx, build, chunks[i].build_key_first_dp, chunks[i].build_row_first_dp);
+	}
+	if (retire_remaining && DsaPointerIsValid(p->skew_saved_chains_dp) && DsaPointerIsValid(p->arena_dp)) {
+		auto *saved = static_cast<ProbeChain *>(dsa_get_address(ctx.dsa, p->skew_saved_chains_dp));
+		auto *chains = DsaPointerIsValid(p->chains_dp) ? Chains(ctx, p) : nullptr;
+		for (uint32_t s = 0; s < p->slots; ++s) {
+			if (DsaPointerIsValid(saved[s].first)) {
+				if (chains != nullptr && p->skew_root_part < p->partitions) {
+					chains[s * p->partitions + p->skew_root_part] = ProbeChain{InvalidDsaPointer, 0};
+				}
+				RetireSegmentChain(ctx, p->arena_dp, saved[s].first);
+				saved[s] = ProbeChain{InvalidDsaPointer, 0};
+			}
+		}
+	}
+	if (DsaPointerIsValid(p->skew_chunks_dp)) {
+		dsa_free(ctx.dsa, p->skew_chunks_dp);
+		p->skew_chunks_dp = InvalidDsaPointer;
+	}
+	if (DsaPointerIsValid(p->skew_saved_chains_dp)) {
+		dsa_free(ctx.dsa, p->skew_saved_chains_dp);
+		p->skew_saved_chains_dp = InvalidDsaPointer;
+	}
+	if (DsaPointerIsValid(p->skew_saved_base_ords_dp)) {
+		dsa_free(ctx.dsa, p->skew_saved_base_ords_dp);
+		p->skew_saved_base_ords_dp = InvalidDsaPointer;
+	}
+	if (DsaPointerIsValid(p->skew_probe_state_dp)) {
+		dsa_free(ctx.dsa, p->skew_probe_state_dp);
+		p->skew_probe_state_dp = InvalidDsaPointer;
+	}
+	if (p->skew_state_charged_bytes != 0) {
+		buffer::YaapBufferReleaseExternalBytes(Budget(ctx), p->skew_state_charged_bytes);
+		p->skew_state_charged_bytes = 0;
+	}
+	p->skew_probe_state_words = 0;
+	p->skew_chunk_idx = 0;
+	p->skew_chunk_count = 0;
+	p->skew_probe_rows = 0;
+	p->skew_active = false;
+}
+
+void StartSkewedSubPartitionChunks(ExecCtx &ctx,
+                                   ExecHashJoin &join,
+                                   HashJoinSharedPayload *build,
+                                   ProbePayload *p,
+                                   const SubPartitionItem &item,
+                                   uint64_t hard_avail) {
+	const TupleDataLayout *build_key_layout = join.right_key_layout();
+	const TupleDataLayout *build_row_layout = join.right_payload_layout();
+	const auto *probe_layout = static_cast<const TupleDataLayout *>(
+		dsa_get_address(ctx.dsa, p->layout_dp));
+	const auto *build_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, build->segment_arena_dp);
+	const auto *probe_arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, p->arena_dp);
+
+	buffer::YaapSpillStore spill(ctx.mcxt);
+	spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+
+	auto compute_segment_rows = [](const TupleDataLayout *layout, uint32_t seg_size) -> uint32_t {
+		uint32_t rows = 8192;
+		while (rows > 1 && offsetof(TupleDataCollection, rows) +
+			static_cast<uint64_t>(rows) * layout->row_width +
+			TupleDataCollectionDefaultHeapCapacity(layout, rows) > seg_size)
+			rows /= 2;
+		return std::max<uint32_t>(1, rows);
+	};
+
+	const uint32_t build_key_seg_rows = compute_segment_rows(build_key_layout, build_arena->segment_size);
+	const uint32_t build_row_seg_rows = build->build_rows_use_keys ? build_key_seg_rows
+		: compute_segment_rows(build_row_layout, build_arena->segment_size);
+	const uint32_t probe_seg_rows = compute_segment_rows(probe_layout, probe_arena->segment_size);
+
+	/* Distribute probe segments across p->slots once and compute upper-bound
+	 * disjoint ordinal bases per slot without reloading spilled segments. */
+	p->skew_saved_chains_dp = YaapDsaAllocate(ctx.dsa, sizeof(ProbeChain) * p->slots);
+	p->skew_saved_base_ords_dp = YaapDsaAllocate(ctx.dsa, sizeof(uint64_t) * p->slots);
+	auto *saved_chains = static_cast<ProbeChain *>(dsa_get_address(ctx.dsa, p->skew_saved_chains_dp));
+	auto *saved_ords = static_cast<uint64_t *>(dsa_get_address(ctx.dsa, p->skew_saved_base_ords_dp));
+	for (uint32_t s = 0; s < p->slots; ++s) {
+		saved_chains[s] = ProbeChain{InvalidDsaPointer, 0};
+		saved_ords[s] = 0;
+	}
+	uint32_t rr = 0;
+	for (dsa_pointer pdp = item.probe_first_dp; DsaPointerIsValid(pdp);) {
+		auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, pdp));
+		const dsa_pointer next = seg->chain_next_dp;
+		auto &dst_chain = saved_chains[rr];
+		seg->chain_next_dp = dst_chain.first;
+		dst_chain.first = pdp;
+		dst_chain.rows += 1; /* segment count */
+		rr = (rr + 1u) % p->slots;
+		pdp = next;
+	}
+	uint64_t total_ord_cap = 0;
+	for (uint32_t s = 0; s < p->slots; ++s) {
+		saved_ords[s] = total_ord_cap;
+		total_ord_cap += saved_chains[s].rows * static_cast<uint64_t>(probe_seg_rows);
+	}
+
+	const HashJoinMatchMode mode = join.join_mode();
+	const bool needs_probe_state =
+		mode == HashJoinMatchMode::LEFT ||
+		mode == HashJoinMatchMode::FULL ||
+		mode == HashJoinMatchMode::SEMI ||
+		mode == HashJoinMatchMode::ANTI ||
+		mode == HashJoinMatchMode::SINGLE ||
+		mode == HashJoinMatchMode::MARK ||
+		mode == HashJoinMatchMode::MARK_FILTER_NOT;
+
+	const uint64_t probe_state_words = (needs_probe_state && total_ord_cap > 0)
+		? ((total_ord_cap + 15u) / 16u)
+		: 0;
+	const uint64_t probe_state_bytes = probe_state_words * sizeof(pg_atomic_uint32);
+	const uint64_t active_probe_window =
+		static_cast<uint64_t>(p->slots) * probe_arena->segment_size + probe_state_bytes;
+	const uint64_t min_chunk_budget =
+		static_cast<uint64_t>(build->build_rows_use_keys ? 1u : 2u) * build_arena->segment_size +
+		256u * 1024u;
+	const uint64_t usable_avail = (hard_avail > active_probe_window)
+		? ((hard_avail - active_probe_window) * 3u / 4u)
+		: (hard_avail / 2u);
+	const uint64_t chunk_budget = std::max<uint64_t>(min_chunk_budget, usable_avail);
+
+	auto seal_and_spill_writer = [&](buffer::YaapSegmentedTdc &writer) {
+		if (!writer.active.IsValid()) return;
+		auto *seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active);
+		if (seg != nullptr &&
+			pg_atomic_read_u32(&seg->state) == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL)) {
+			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
+			Spill(ctx, writer.arena_dp, seg, spill);
+		}
+	};
+
+	auto append_one = [&](buffer::YaapSegmentedTdc &w, dsa_pointer layout_dp,
+	                      const TupleDataLayout *layout, uint32_t seg_rows,
+	                      uint32_t heap, const char *label,
+	                      TupleDataCollection **out_tdc, uint8_t **out_row) {
+		if (!DsaPointerIsValid(w.arena_dp)) {
+			buffer::YaapSegmentedTdcInit(&w, build->segment_arena_dp, layout_dp, ExecutionTaskSlot(ctx),
+				layout->row_width, seg_rows,
+				TupleDataCollectionDefaultHeapCapacity(layout, seg_rows),
+				build->owner_tag, label);
+		}
+		if (w.active.IsValid()) {
+			auto *seg = buffer::YaapSharedSegmentResolve(ctx.dsa, w.arena_dp, w.active);
+			if (seg != nullptr &&
+				pg_atomic_read_u32(&seg->state) == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL)) {
+				auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, seg->payload_dp));
+				if (tdc != nullptr && !TupleDataCollectionHasSpaceForAppend(tdc, heap))
+					seal_and_spill_writer(w);
+			}
+		}
+		buffer::YaapSegmentedRowHandle handle;
+		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, Budget(ctx), &w, heap, &handle, out_tdc, out_row)) {
+			seal_and_spill_writer(w);
+			while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+			if (ctx.control != nullptr && DsaPointerIsValid(p->arena_dp)) {
+				while (buffer::YaapSharedSegmentArenaEvictPublished(
+					ctx.dsa, Budget(ctx), p->arena_dp,
+					&ctx.control->spill_fileset, ctx.mcxt, 1u) > 0) {}
+			}
+			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, Budget(ctx), &w, heap, &handle, out_tdc, out_row))
+				elog(ERROR, "pg_yaap: hash join skew chunk writer ran out of memory");
+		}
+	};
+
+	struct StreamingChainReader {
+		dsa_pointer next_dp = InvalidDsaPointer;
+		buffer::YaapSharedSegmentReadLease lease;
+		const TupleDataCollection *tdc = nullptr;
+		uint32_t row = 0;
+		uint32_t count = 0;
+	};
+	auto advance_reader = [&](StreamingChainReader &r) -> bool {
+		while (r.row == r.count) {
+			if (r.lease.IsValid()) {
+				const auto handle = r.lease.handle;
+				buffer::YaapSharedSegmentReleaseRead(ctx.dsa, build->segment_arena_dp, &r.lease);
+				Retire(ctx, build->segment_arena_dp, handle);
+				r.tdc = nullptr;
+			}
+			if (!DsaPointerIsValid(r.next_dp)) return false;
+			auto *seg = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, r.next_dp));
+			r.next_dp = seg->chain_next_dp;
+			Acquire(ctx, join, build->segment_arena_dp, seg, spill, &r.lease, p->arena_dp);
+			r.tdc = static_cast<const TupleDataCollection *>(r.lease.data);
+			r.count = pg_atomic_read_u32(const_cast<pg_atomic_uint32 *>(&r.tdc->row_count));
+			r.row = 0;
+		}
+		return true;
+	};
+	auto close_reader = [&](StreamingChainReader &r) {
+		if (r.lease.IsValid()) {
+			const auto handle = r.lease.handle;
+			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, build->segment_arena_dp, &r.lease);
+			Retire(ctx, build->segment_arena_dp, handle);
+			r.tdc = nullptr;
+		}
+	};
+
+	const uint64_t per_row_dir_bytes =
+		sizeof(uint32_t) + sizeof(uint16_t) +
+		(build->build_rows_use_keys ? 1u : 2u) * sizeof(HashJoinBatchRowRef) + 1u;
+
+	PgVector<SkewBuildChunkDesc> chunks{
+		PgMemoryContextAllocator<SkewBuildChunkDesc>(ctx.mcxt)};
+	buffer::YaapSegmentedTdc cur_kw{}, cur_rw{};
+	uint32_t cur_rows = 0;
+
+	auto flush_chunk = [&]() {
+		if (cur_rows == 0) return;
+		seal_and_spill_writer(cur_kw);
+		const dsa_pointer kfirst = cur_kw.first.IsValid()
+			? buffer::YaapSharedSegmentResolve(ctx.dsa, cur_kw.arena_dp, cur_kw.first)->self_dp
+			: InvalidDsaPointer;
+		dsa_pointer rfirst = kfirst;
+		if (!build->build_rows_use_keys) {
+			seal_and_spill_writer(cur_rw);
+			rfirst = cur_rw.first.IsValid()
+				? buffer::YaapSharedSegmentResolve(ctx.dsa, cur_rw.arena_dp, cur_rw.first)->self_dp
+				: InvalidDsaPointer;
+		}
+		chunks.push_back(SkewBuildChunkDesc{kfirst, rfirst, cur_rows, 0});
+		cur_kw = buffer::YaapSegmentedTdc{};
+		cur_rw = buffer::YaapSegmentedTdc{};
+		cur_rows = 0;
+	};
+
+	StreamingChainReader kr, rr_reader;
+	kr.next_dp = item.build_key_first_dp;
+	if (!build->build_rows_use_keys)
+		rr_reader.next_dp = item.build_row_first_dp;
+
+	uint32_t checks = 0;
+	while (advance_reader(kr)) {
+		if ((checks++ & 1023u) == 0) CHECK_FOR_INTERRUPTS();
+		const uint8_t *krow = TupleDataCollectionGetRowConst(kr.tdc, kr.row++);
+		const uint8_t *prow = nullptr;
+		if (!build->build_rows_use_keys) {
+			if (!advance_reader(rr_reader))
+				elog(ERROR, "pg_yaap: skew chunking build payload chain ended early");
+			prow = TupleDataCollectionGetRowConst(rr_reader.tdc, rr_reader.row++);
+		}
+		if (cur_rows > 0) {
+			uint64_t buckets = 16;
+			while (buckets < static_cast<uint64_t>(cur_rows + 1u) * 2u)
+				buckets <<= 1;
+			const uint64_t segs = static_cast<uint64_t>(std::max<uint32_t>(1u, cur_kw.segment_count)) +
+				(build->build_rows_use_keys ? 0u : static_cast<uint64_t>(std::max<uint32_t>(1u, cur_rw.segment_count)));
+			const uint64_t est_bytes = segs * build_arena->segment_size +
+				buckets * sizeof(pg_atomic_uint32) +
+				static_cast<uint64_t>(cur_rows + 1u) * per_row_dir_bytes;
+			if (est_bytes > chunk_budget || cur_rows >= 262144u)
+				flush_chunk();
+		}
+		TupleDataCollection *dst_ktdc = nullptr;
+		uint8_t *dst_krow = nullptr;
+		const uint32_t kheap = RequiredHeapBytesForTdcRow(build_key_layout, krow);
+		append_one(cur_kw, join.right_key_layout_dp(), build_key_layout, build_key_seg_rows,
+			kheap, "hash join skew chunk build keys", &dst_ktdc, &dst_krow);
+		CopyTdcRow(build_key_layout, kr.tdc, krow, dst_ktdc, dst_krow);
+		if (!build->build_rows_use_keys) {
+			TupleDataCollection *dst_rtdc = nullptr;
+			uint8_t *dst_rrow = nullptr;
+			const uint32_t rheap = RequiredHeapBytesForTdcRow(build_row_layout, prow);
+			append_one(cur_rw, join.right_payload_layout_dp(), build_row_layout, build_row_seg_rows,
+				rheap, "hash join skew chunk build rows", &dst_rtdc, &dst_rrow);
+			CopyTdcRow(build_row_layout, rr_reader.tdc, prow, dst_rtdc, dst_rrow);
+		}
+		++cur_rows;
+	}
+	close_reader(kr);
+	if (!build->build_rows_use_keys)
+		close_reader(rr_reader);
+	flush_chunk();
+
+	if (chunks.empty())
+		chunks.push_back(SkewBuildChunkDesc{InvalidDsaPointer, InvalidDsaPointer, 0, 0});
+
+	p->skew_chunk_count = static_cast<uint32_t>(chunks.size());
+	p->skew_chunk_idx = 0;
+	p->skew_root_part = item.root_part;
+	p->skew_probe_rows = item.probe_rows;
+	p->skew_chunks_dp = YaapDsaAllocate(ctx.dsa, chunks.size() * sizeof(SkewBuildChunkDesc));
+	std::memcpy(dsa_get_address(ctx.dsa, p->skew_chunks_dp),
+		chunks.data(), chunks.size() * sizeof(SkewBuildChunkDesc));
+
+	if (probe_state_words > 0 && p->skew_chunk_count > 1) {
+		if (buffer::YaapBufferTryChargeExternalBytes(Budget(ctx), probe_state_bytes))
+			p->skew_state_charged_bytes = probe_state_bytes;
+		p->skew_probe_state_dp = YaapDsaAllocate(ctx.dsa, probe_state_bytes);
+		p->skew_probe_state_words = probe_state_words;
+		auto *words = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, p->skew_probe_state_dp));
+		for (uint64_t i = 0; i < probe_state_words; ++i)
+			pg_atomic_init_u32(&words[i], 0);
+	} else {
+		p->skew_probe_state_dp = InvalidDsaPointer;
+		p->skew_probe_state_words = 0;
+		p->skew_state_charged_bytes = 0;
+	}
+	p->skew_active = true;
+	elog(DEBUG1,
+		 "pg_yaap: hash join chunked skewed build part=%u total_build_rows=%u -> %u bounded windows",
+		 item.root_part, item.build_rows, p->skew_chunk_count);
+}
+
+dsa_pointer CreateSkewChunkBatch(ExecCtx &ctx,
+                                 ExecHashJoin &join,
+                                 HashJoinSharedPayload *build,
+                                 ProbePayload *p) {
+	Assert(p->skew_active && p->skew_chunk_idx < p->skew_chunk_count);
+	const uint32_t idx = p->skew_chunk_idx++;
+	const bool is_final = (p->skew_chunk_idx >= p->skew_chunk_count);
+	const auto *chunks = static_cast<const SkewBuildChunkDesc *>(
+		dsa_get_address(ctx.dsa, p->skew_chunks_dp));
+	const SkewBuildChunkDesc desc = chunks[idx];
+
+	SubPartitionItem chunk_item{
+		p->skew_root_part,
+		0,
+		desc.build_rows,
+		1,
+		p->skew_probe_rows,
+		desc.build_key_first_dp,
+		desc.build_row_first_dp,
+		InvalidDsaPointer
+	};
+	const dsa_pointer dp = CreateSubPartitionBatch(ctx, join, build, p, chunk_item);
+	auto *batch = static_cast<HashJoinBatch *>(dsa_get_address(ctx.dsa, dp));
+	batch->is_skew_chunk = (p->skew_chunk_count > 1) ? 1 : 0;
+	batch->is_final_skew_chunk = is_final ? 1 : 0;
+	batch->skew_probe_state_dp = (p->skew_chunk_count > 1) ? p->skew_probe_state_dp : InvalidDsaPointer;
+	batch->skew_probe_state_words = (p->skew_chunk_count > 1) ? p->skew_probe_state_words : 0;
+
+	auto *chains = Chains(ctx, p);
+	auto *saved_chains = static_cast<ProbeChain *>(dsa_get_address(ctx.dsa, p->skew_saved_chains_dp));
+	for (uint32_t s = 0; s < p->slots; ++s) {
+		chains[s * p->partitions + p->skew_root_part] = saved_chains[s];
+		if (is_final)
+			saved_chains[s] = ProbeChain{InvalidDsaPointer, 0};
+	}
+	return dp;
+}
+
 void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
                                 HashJoinSharedPayload *build, ProbePayload *p,
                                 uint32_t root_part, uint32_t new_depth,
                                 bool from_top_level, const SubPartitionItem *parent_item) {
-	if (new_depth > kMaxRepartitionDepth)
-		elog(ERROR, "pg_yaap: hash join build partition exceeds memory_limit even after max recursive repartitioning depth (%u)",
-			kMaxRepartitionDepth);
 	if (p->sub_stack_size + kRepartitionFanout > kMaxSubPartitionStack)
 		elog(ERROR, "pg_yaap: hash join recursive repartition stack overflow");
 
@@ -1101,13 +1471,9 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 	}
 
 	/* Detect unbreakable skew: if all rows landed in a single sub-bucket,
-	 * further hashing cannot shrink the partition. */
-	if (total_build_rows > 0 && max_sub_build_rows == total_build_rows) {
-		for (uint32_t k = 0; k < kRepartitionFanout; ++k)
-			RetireSubPartitionBuild(ctx, build, sub_build_key_first[k], sub_build_row_first[k]);
-		elog(ERROR, "pg_yaap: hash join build partition exceeds memory_limit due to extreme key skew (%llu identical-hash rows)",
-			(unsigned long long) total_build_rows);
-	}
+	 * further hashing cannot shrink it; mark for bounded chunked build windows. */
+	const bool saw_unbreakable_skew =
+		(total_build_rows > 0 && max_sub_build_rows == total_build_rows);
 
 	/* 2. Repartition probe segments into matching kRepartitionFanout sub-chains. */
 	buffer::YaapSegmentedTdc probe_writers[kRepartitionFanout]{};
@@ -1190,7 +1556,7 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 			root_part,
 			new_depth,
 			sub_build_rows[k],
-			0,
+			(saw_unbreakable_skew && sub_build_rows[k] == max_sub_build_rows) ? 1u : 0u,
 			sub_probe_rows[k],
 			sub_build_key_first[k],
 			sub_build_row_first[k],
@@ -1218,6 +1584,11 @@ dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *
 		}
 	};
 	for (;;) {
+		if (p->skew_active) {
+			if (p->skew_chunk_idx < p->skew_chunk_count)
+				return CreateSkewChunkBatch(ctx, join, build, p);
+			ReleaseActiveSkewWindow(ctx, build, p, false);
+		}
 		/* First drain any recursively repartitioned sub-partitions (DFS order). */
 		if (p->sub_stack_size > 0) {
 			SubPartitionItem item = p->sub_stack[--p->sub_stack_size];
@@ -1225,8 +1596,15 @@ dsa_pointer CreateDeferredBatch(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *
 				DescribeSubPartitionBatch(ctx, join, build, item));
 			if (footprint > hard_admission_budget())
 				evict_all_unused();
-			if (footprint <= hard_admission_budget())
+			const uint64_t hard_avail = hard_admission_budget();
+			if (footprint <= hard_avail)
 				return CreateSubPartitionBatch(ctx, join, build, p, item);
+			if (item.unbreakable_skew != 0 ||
+				item.depth >= kMaxRepartitionDepth ||
+				p->sub_stack_size + kRepartitionFanout > kMaxSubPartitionStack) {
+				StartSkewedSubPartitionChunks(ctx, join, build, p, item, hard_avail);
+				continue;
+			}
 			RepartitionAndPushSubItems(ctx, join, build, p,
 				item.root_part, item.depth + 1u, false, &item);
 			continue;
@@ -1297,6 +1675,15 @@ PairClaimResult ClaimPair(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &g
 	 * read the same batch table while each owns exactly one probe chain. */
 	local.slot = chosen_slot;
 	local.slot_end = chosen_slot + 1;
+	local.skew_slot_rows_read = 0;
+	if (batch->is_skew_chunk != 0 && DsaPointerIsValid(p->skew_saved_base_ords_dp) &&
+		chosen_slot < p->slots) {
+		const auto *ords = static_cast<const uint64_t *>(
+			dsa_get_address(ctx.dsa, p->skew_saved_base_ords_dp));
+		local.skew_slot_base_ord = ords[chosen_slot];
+	} else {
+		local.skew_slot_base_ord = 0;
+	}
 	local.prefetch_cursor = chains[chosen_slot * p->partitions + chosen].first;
 	local.prefetch_head = local.prefetch_count = 0;
 	local.prefetch_bytes = 0;
@@ -1337,6 +1724,12 @@ void PrefetchProbeWindow(ExecCtx &ctx, ProbeSourceLocal &local) {
 bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global, ProbeSourceLocal &local) {
 	auto *p = global.payload;
 	auto *chains = Chains(ctx, p);
+	const auto *batch = DsaPointerIsValid(local.batch_dp)
+		? static_cast<const HashJoinBatch *>(dsa_get_address(ctx.dsa, local.batch_dp))
+		: nullptr;
+	const bool keep_probe_segments =
+		(batch != nullptr && batch->is_skew_chunk != 0 && batch->is_final_skew_chunk == 0);
+	const uint64_t chunk_start_ord = local.skew_slot_base_ord + local.skew_slot_rows_read;
 	local.chunk->reset();
 	while (local.chunk->count < PIPELINE_DEFAULT_CHUNK_SIZE && local.slot < local.slot_end) {
 		auto &chain = chains[local.slot * p->partitions + local.partition];
@@ -1355,7 +1748,11 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 			const dsa_pointer next = segment->chain_next_dp;
 			const auto handle = local.probe_lease.handle;
 			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, global.payload->arena_dp, &local.probe_lease);
-			Retire(ctx, global.payload->arena_dp, handle);
+			if (!keep_probe_segments) {
+				Retire(ctx, global.payload->arena_dp, handle);
+			} else if (buffer::YaapBufferOverSoftLimit(Budget(ctx))) {
+				Spill(ctx, global.payload->arena_dp, segment, local.spill);
+			}
 			if (local.prefetch_count != 0) {
 				local.prefetch_bytes -= local.prefetch_charges[local.prefetch_head];
 				local.prefetch_head = (local.prefetch_head + 1) % ProbeSourceLocal::kPrefetchSegments;
@@ -1377,6 +1774,11 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 			}
 		}
 		++local.chunk->count;
+	}
+	if (local.chunk->count != 0) {
+		local.skew_slot_rows_read += local.chunk->count;
+		if (batch != nullptr && batch->is_skew_chunk != 0 && local.join_state != nullptr)
+			join.SetProbeBatchChunkOrdinalBase(*local.join_state, chunk_start_ord);
 	}
 	return local.chunk->count != 0;
 }
@@ -1655,6 +2057,8 @@ void ConsumeProbePayloadImpl(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p) 
 		}
 		p->current_batch_dp = InvalidDsaPointer;
 	}
+	if (p->skew_active)
+		ReleaseActiveSkewWindow(ctx, b, p, true);
 	if (b != nullptr) {
 		while (p->sub_stack_size > 0) {
 			const auto &item = p->sub_stack[--p->sub_stack_size];
@@ -1791,6 +2195,8 @@ void PrepareNextDeferredBatchInWorker(ExecCtx &ctx, ExecHashJoin &join, ProbePay
 		p->current_batch_dp = InvalidDsaPointer;
 		if (is_sub) {
 			RetireSubPartitionBuild(ctx, build, sub_key_first, sub_row_first);
+			if (p->skew_active && p->skew_chunk_idx >= p->skew_chunk_count)
+				ReleaseActiveSkewWindow(ctx, build, p, false);
 		} else {
 			for (uint32_t part = 0; part < p->partitions; ++part) {
 				if ((mask >> part) & 1u)
@@ -2185,7 +2591,8 @@ ExecHashJoinSource::PlanNextSourceWave(ExecCtx &ctx,
 		const uint64_t done_if_top = batch->is_subpartition != 0
 			? p->completed_mask
 			: (p->completed_mask | batch->partition_mask);
-		if (p->sub_stack_size == 0 && (all & ~done_if_top) == 0) {
+		const bool more_skew_chunks = (p->skew_active && p->skew_chunk_idx < p->skew_chunk_count);
+		if (!more_skew_chunks && p->sub_stack_size == 0 && (all & ~done_if_top) == 0) {
 			p->completed_mask = all;
 			p->stage_phase = HybridStagePhase::COMPLETE;
 			return {};
