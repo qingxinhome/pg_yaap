@@ -450,6 +450,53 @@ TestPicObjCacheRelocationAndInlineFastPaths(const YaapJitProviderVTable &vt)
 	reinterpret_cast<BatchFn>(dup.batch_fn)(hdrs, 1, col_data, col_val, /*base_row_idx=*/1, nullptr);
 	Check(col0[1] == 42, "Second refcounted handle remains executable after first handle release");
 
+	/* Exhaustively verify every 0..15B varlena length across 8-4-2-1 inline & >12B fallback */
+	{
+		static const char kPattern[] = "0123456789ABCDEF";
+		std::vector<std::vector<uint8_t>> len_tups(16);
+		const void *len_hdrs[16]{};
+		for (uint8_t slen = 0; slen < 16; ++slen)
+		{
+			std::vector<uint8_t> d;
+			int32_t i0 = static_cast<int32_t>(100 + slen);
+			d.insert(d.end(), reinterpret_cast<uint8_t *>(&i0), reinterpret_cast<uint8_t *>(&i0) + 4);
+			AppendShortVarlena(d, "X", 1);
+			AppendShortVarlena(d, kPattern, slen);
+			AppendShortVarlena(d, "s", 1);
+			AppendShortNumericScale2(d, false, 1, 0);
+			while ((d.size() & 7u) != 0) d.push_back(0);
+			double f5 = 1.0;
+			d.insert(d.end(), reinterpret_cast<uint8_t *>(&f5), reinterpret_cast<uint8_t *>(&f5) + 8);
+			AppendShortVarlena(d, kPattern, static_cast<uint8_t>(15 - slen));
+			len_tups[slen] = MakeTuple(7, false, 0x7Fu, d);
+			len_hdrs[slen] = len_tups[slen].data();
+		}
+		int32_t lc0[16]{};
+		uint8_t lc1[16]{};
+		YaapStringView lc2[16]{};
+		int64_t lc3[16]{};
+		double lc4[16]{};
+		YaapStringView lc5[16]{};
+		EvalValidityMask lvm[6];
+		void *lcd[6] = {lc0, lc1, lc2, lc3, lc4, lc5};
+		void *lcv[6] = {&lvm[0], &lvm[1], &lvm[2], &lvm[3], &lvm[4], &lvm[5]};
+		const uint64_t str_calls_before = g_table_b_str_calls;
+		reinterpret_cast<BatchFn>(dup.batch_fn)(len_hdrs, 16, lcd, lcv, 0, nullptr);
+		for (uint8_t slen = 0; slen < 16; ++slen)
+		{
+			const uint8_t rlen = static_cast<uint8_t>(15 - slen);
+			Check(lc2[slen].size() == slen &&
+				  (slen == 0 || std::memcmp(lc2[slen].data(), kPattern, slen) == 0),
+				  "All 0..15B col2 varlena payloads match");
+			Check(lc5[slen].size() == rlen &&
+				  (rlen == 0 || std::memcmp(lc5[slen].data(), kPattern, rlen) == 0),
+				  "All 15..0B col5 varlena payloads match");
+		}
+		/* Out of 32 strings (0..15 + 15..0), lengths 13, 14, 15 occur twice = 6 C helper calls! */
+		Check((g_table_b_str_calls - str_calls_before) == 6,
+			  "Lengths 0..12B handled 100% inline; lengths 13..15B routed to external helper");
+	}
+
 	/* 4. bypass_obj_cache = true compiles isolated serial symbols without touching cache */
 	const uint64_t stores_before_bypass = cache.stores;
 	const uint64_t hits_before_bypass = cache.hits;

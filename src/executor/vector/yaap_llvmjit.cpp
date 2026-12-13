@@ -1,5 +1,6 @@
 #include "vector/yaap_jit_provider.h"
 
+#include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/LLJIT.h>
@@ -35,53 +36,57 @@ static std::atomic<uint64_t> g_jit_symbol_serial{0};
  */
 static YaapJitRuntimeHelpers g_bound_deform_helpers{};
 
-extern "C" void
+extern "C" {
+
+static void
 yaap_df_hlp_num64_fast(const char *ptr, int64_t *dst)
 {
 	g_bound_deform_helpers.store_numeric64_fast(ptr, dst);
 }
 
-extern "C" void
+static void
 yaap_df_hlp_num64_scaled(const char *ptr, int64_t *dst, int32_t prec, int32_t scale)
 {
 	g_bound_deform_helpers.store_numeric64_scaled(ptr, dst, prec, scale);
 }
 
-extern "C" void
+static void
 yaap_df_hlp_num128_scaled(const char *ptr, void *dst, int32_t scale)
 {
 	g_bound_deform_helpers.store_numeric128_scaled(ptr, dst, scale);
 }
 
-extern "C" void
+static void
 yaap_df_hlp_str_owned(const char *ptr, void *dst, void *chunk_ptr)
 {
 	g_bound_deform_helpers.store_stringref_owned(ptr, dst, chunk_ptr);
 }
 
-extern "C" void
+static void
 yaap_df_hlp_name_owned(const char *ptr, void *dst, void *chunk_ptr)
 {
 	g_bound_deform_helpers.store_nameref_owned(ptr, dst, chunk_ptr);
 }
 
-extern "C" void
+static void
 yaap_df_hlp_fixed_bytes(const char *ptr, void *dst, void *chunk_ptr, uint32_t len)
 {
 	g_bound_deform_helpers.store_fixed_bytes(ptr, dst, chunk_ptr, len);
 }
 
-extern "C" void
+static void
 yaap_df_hlp_bpchar1_u8(const char *ptr, uint8_t *dst)
 {
 	g_bound_deform_helpers.store_bpchar1_uint8(ptr, dst);
 }
 
-extern "C" size_t
+static size_t
 yaap_df_hlp_varsize_any(const void *ptr)
 {
 	return g_bound_deform_helpers.varsize_any(ptr);
 }
+
+}  // extern "C"
 
 struct SharedOrcModuleEntry {
 	LLVMOrcResourceTrackerRef rt = nullptr;
@@ -171,13 +176,21 @@ register_deform_helper_symbols_locked(LLVMOrcLLJITRef lljit, std::string *out_er
 	{
 		pairs[i].Name = LLVMOrcLLJITMangleAndIntern(lljit, binds[i].name);
 		pairs[i].Sym.Address = static_cast<LLVMOrcExecutorAddress>(binds[i].addr);
-		pairs[i].Sym.Flags.GenericFlags = LLVMJITSymbolGenericFlagsExported;
+		pairs[i].Sym.Flags.GenericFlags =
+			LLVMJITSymbolGenericFlagsExported | LLVMJITSymbolGenericFlagsCallable;
 		pairs[i].Sym.Flags.TargetFlags = 0;
 	}
 
 	LLVMOrcMaterializationUnitRef mu = LLVMOrcAbsoluteSymbols(pairs, 8);
 	LLVMOrcJITDylibRef main_jd = LLVMOrcLLJITGetMainJITDylib(lljit);
-	return !consume_llvm_error(LLVMOrcJITDylibDefine(main_jd, mu), out_err);
+	LLVMErrorRef def_err = LLVMOrcJITDylibDefine(main_jd, mu);
+	if (def_err != nullptr)
+	{
+		LLVMOrcDisposeMaterializationUnit(mu);
+		(void) consume_llvm_error(def_err, out_err);
+		return false;
+	}
+	return true;
 }
 
 static bool
@@ -620,13 +633,13 @@ build_inline_stringref_store_helper(LLVMModuleRef mod,
 		LLVMValueRef st4 = LLVMBuildStore(
 			b, ld4, LLVMBuildBitCast(b, gep_i8_dyn(v_out, off1), l_ptr(type_i32), ""));
 		LLVMSetAlignment(st4, 4);
-		LLVMBuildBr(b, b_m4);
 	}
+	LLVMValueRef off1_p4 = LLVMBuildAdd(b, off1, LLVMConstInt(type_i32, 4, 0), "off1_p4");
+	LLVMBuildBr(b, b_m4);
 
 	LLVMPositionBuilderAtEnd(b, b_m4);
 	LLVMValueRef off2 = LLVMBuildPhi(b, type_i32, "off2");
 	{
-		LLVMValueRef off1_p4 = LLVMBuildAdd(b, off1, LLVMConstInt(type_i32, 4, 0), "");
 		LLVMValueRef vals[2] = {off1, off1_p4};
 		LLVMBasicBlockRef bbs[2] = {b_m8, b_c4};
 		LLVMAddIncoming(off2, vals, bbs, 2);
@@ -644,13 +657,13 @@ build_inline_stringref_store_helper(LLVMModuleRef mod,
 		LLVMValueRef st2 = LLVMBuildStore(
 			b, ld2, LLVMBuildBitCast(b, gep_i8_dyn(v_out, off2), l_ptr(type_i16), ""));
 		LLVMSetAlignment(st2, 2);
-		LLVMBuildBr(b, b_m2);
 	}
+	LLVMValueRef off2_p2 = LLVMBuildAdd(b, off2, LLVMConstInt(type_i32, 2, 0), "off2_p2");
+	LLVMBuildBr(b, b_m2);
 
 	LLVMPositionBuilderAtEnd(b, b_m2);
 	LLVMValueRef off3 = LLVMBuildPhi(b, type_i32, "off3");
 	{
-		LLVMValueRef off2_p2 = LLVMBuildAdd(b, off2, LLVMConstInt(type_i32, 2, 0), "");
 		LLVMValueRef vals[2] = {off2, off2_p2};
 		LLVMBasicBlockRef bbs[2] = {b_m4, b_c2};
 		LLVMAddIncoming(off3, vals, bbs, 2);
@@ -2095,6 +2108,23 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 		if (out_err != nullptr)
 			*out_err = "persistent PIC TargetMachine unavailable";
 		return false;
+	}
+
+	{
+		char *verify_err = nullptr;
+		if (LLVMVerifyModule(mod, LLVMReturnStatusAction, &verify_err) != 0)
+		{
+			if (out_err != nullptr)
+				*out_err = (verify_err != nullptr) ? verify_err : "LLVMVerifyModule failed on deform IR";
+			if (verify_err != nullptr)
+				LLVMDisposeMessage(verify_err);
+			abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
+			LLVMDisposeModule(mod);
+			LLVMOrcDisposeThreadSafeContext(tsc);
+			return false;
+		}
+		if (verify_err != nullptr)
+			LLVMDisposeMessage(verify_err);
 	}
 
 	{
