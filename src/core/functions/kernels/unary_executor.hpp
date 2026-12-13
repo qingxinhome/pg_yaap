@@ -177,6 +177,12 @@ UnaryExecute(EvalCtx &ctx,
 			 Args &&...args)
 {
 	EvalBatchArena &arena = *batch.arena;
+	if (TryEvalUnaryOnDictionaryDomain<In, Out>(
+			ctx, batch, in_op, out_op,
+			[&](const In &v) -> Out { return static_cast<Out>(Op::Apply(v, args...)); }))
+	{
+		return;
+	}
 	const InputView<In> in = ExtractInputView<In>(arena, in_op, batch.physical_count);
 	UnaryExecuteViews<Op, In, Out>(ctx, batch, in, out_op, args...);
 }
@@ -190,6 +196,16 @@ UnaryExecuteChecked(EvalCtx &ctx,
 					Args &&...args)
 {
 	EvalBatchArena &arena = *batch.arena;
+	if (TryEvalUnaryOnDictionaryDomain<In, Out>(
+			ctx, batch, in_op, out_op,
+			[&](const In &v) -> Out {
+				if (YAAP_UNLIKELY(Op::WillOverflow(v, args...)))
+					Op::ThrowOverflow();
+				return static_cast<Out>(Op::ApplyUnchecked(v, args...));
+			}))
+	{
+		return;
+	}
 	const InputView<In> in = ExtractInputView<In>(arena, in_op, batch.physical_count);
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && in.is_const)

@@ -614,6 +614,111 @@ PrepareOutputView(EvalBatchArena &arena, const StepOperand &out)
 	return view;
 }
 
+/*
+ * Evaluates a deterministic unary transformation `eval_entry(const In &v) -> Out`
+ * directly over the distinct referenced entries of a DICTIONARY input vector,
+ * reattaching the input's selection buffer to the output vector in O(1).
+ *
+ * Safety & exception semantics:
+ *   Builds a stack bitmap of dictionary indices actually referenced by
+ *   `sel[0 .. count)` so unreferenced dictionary domain entries are never
+ *   evaluated (preventing spurious division/overflow/UTF-8 errors) and skips
+ *   dictionary-domain evaluation whenever distinct referenced entries exceed
+ *   `count / 2` (< 2x replication).
+ */
+template <typename In, typename Out, typename EvalFn>
+inline bool
+TryEvalUnaryOnDictionaryDomain(EvalCtx &ctx,
+                               EvalBatch &batch,
+                               const StepOperand &in_op,
+                               const StepOperand &out_op,
+                               EvalFn &&eval_entry)
+{
+	if (ctx.active_rows_override != nullptr || batch.has_selection ||
+	    ctx.partial_selection || in_op.slot == out_op.slot)
+		return false;
+
+	const uint16_t count = batch.physical_count;
+	if (count < 64)
+		return false;
+
+	EvalBatchArena &arena = *batch.arena;
+	if (!arena.HasDictionary(in_op.slot))
+		return false;
+
+	const ColumnVector *in_cv = arena.TryCol(in_op.slot);
+	if (in_cv == nullptr || !in_cv->is_dictionary())
+		return false;
+
+	const uint16_t dsize = in_cv->dict_size();
+	const uint16_t *__restrict sel = in_cv->dict_indices();
+	const In *__restrict dict_vals = in_cv->template TryPayloadData<In>();
+	if (dsize == 0 || dsize > kDefaultChunkCapacity || sel == nullptr || dict_vals == nullptr)
+		return false;
+
+	static constexpr uint16_t kMaxWords = static_cast<uint16_t>((kDefaultChunkCapacity + 63u) >> 6);
+	const uint16_t n_words = static_cast<uint16_t>((dsize + 63u) >> 6);
+	uint64_t ref_words[kMaxWords];
+	std::memset(ref_words, 0, static_cast<size_t>(n_words) * sizeof(uint64_t));
+
+	for (uint16_t r = 0; r < count; ++r)
+	{
+		const uint16_t idx = sel[r];
+		if (YAAP_UNLIKELY(idx >= dsize))
+			return false;
+		ref_words[idx >> 6] |= (uint64_t{1} << (idx & 63u));
+	}
+
+	uint32_t unique_refs = 0;
+	for (uint16_t w = 0; w < n_words; ++w)
+		unique_refs += static_cast<uint32_t>(__builtin_popcountll(ref_words[w]));
+	if (unique_refs == 0 || unique_refs * 2u > static_cast<uint32_t>(count))
+		return false;
+
+	BufferPtr saved_sel = in_cv->sel_buf();
+	const EvalValidityMask *in_v = in_cv->try_validity();
+	const bool in_has_nulls = (in_v != nullptr && !in_v->all_valid);
+
+	arena.ClearConstant(out_op.slot);
+	Out *__restrict out_data = EnsureTypedSlot<Out>(arena, out_op.slot);
+	ColumnVector &out_cv = arena.Col(out_op.slot);
+	out_cv.ResetValidityAllValid();
+	EvalValidityMask *out_v = nullptr;
+
+	if constexpr (std::is_same_v<Out, EvalStringRef>)
+	{
+		/* Zero-init [0..dsize) so any unreferenced dictionary domain slot holds
+		 * an empty inline YaapStringView (safe for ColumnVector::DeepCopyFrom). */
+		std::memset(out_data, 0, static_cast<size_t>(dsize) * sizeof(EvalStringRef));
+	}
+
+	for (uint16_t w = 0; w < n_words; ++w)
+	{
+		uint64_t bits = ref_words[w];
+		while (bits != 0)
+		{
+			const uint16_t bit = static_cast<uint16_t>(__builtin_ctzll(bits));
+			const uint16_t d = static_cast<uint16_t>((w << 6) + bit);
+			bits &= (bits - 1u);
+			if (in_has_nulls && in_v->row_is_null(d))
+			{
+				if (out_v == nullptr)
+					out_v = &out_cv.EnsureWritableValidity(0);
+				out_v->set_null(d);
+				if constexpr (!std::is_same_v<Out, EvalStringRef>)
+					out_data[d] = Out{};
+			}
+			else
+			{
+				out_data[d] = eval_entry(dict_vals[d]);
+			}
+		}
+	}
+
+	out_cv.AttachDictionarySelection(saved_sel, dsize);
+	return true;
+}
+
 inline EvalStringRef
 MakeInlineStringRef(const char *data, uint32_t len) noexcept
 {

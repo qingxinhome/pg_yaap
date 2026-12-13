@@ -1049,7 +1049,192 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 		       last_fn->children[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
 	}
 
-	(void) freg;
+	/* 2. Dictionary-domain Lazy Column Replication across COPY_SLOT, lower(), btrim(), length(),
+	 *    and checked arithmetic — verifying:
+	 *    (a) Output stays VecEncodingKind::DICTIONARY sharing the exact selection buffer,
+	 *    (b) NULLs propagate cleanly on dictionary domain slots,
+	 *    (c) Unreferenced dictionary domain entries with invalid UTF-8 or INT32_MIN overflow
+	 *        are NEVER evaluated (zero spurious exceptions) and safe under DeepCopyFrom! */
+	{
+		static constexpr uint16_t kRows = 128;
+		DataChunk<kDefaultChunkCapacity> chunk;
+		chunk.count = kRows;
+
+		/* Populate dictionary domain of 8 strings in slot 0:
+		 *   0: "  REFUND_ORDER_LONG_PAYLOAD_001  " (33 bytes > 12B external)
+		 *   1: "  vip_item  " (12B inline)
+		 *   2: NULL
+		 *   3: "  MIXED_Case_External_String_Payload_999  " (42 bytes)
+		 *   4..6: unused valid strings
+		 *   7: INVALID UTF-8 bytes "\xFF\xFE\xFD_bad_utf8_longer_than_12_bytes" (UNREFERENCED!) */
+		const char *s0 = "  REFUND_ORDER_LONG_PAYLOAD_001  ";
+		const char *s1 = "  vip_item  ";
+		const char *s3 = "  MIXED_Case_External_String_Payload_999  ";
+		const char bad_utf8[] = "\xFF\xFE\xFD_bad_utf8_longer_than_12_bytes";
+
+		ColumnVector src_str(&chunk.buffer_pool(), PhysicalType::STRING, kDefaultChunkCapacity);
+		auto *sdata = src_str.EnsureWritableFlat<YaapStringView>(0, true);
+		sdata[0] = src_str.StoreString(s0, static_cast<uint32_t>(std::strlen(s0)));
+		sdata[1] = src_str.StoreString(s1, static_cast<uint32_t>(std::strlen(s1)));
+		src_str.SetNull(2);
+		sdata[3] = src_str.StoreString(s3, static_cast<uint32_t>(std::strlen(s3)));
+		sdata[7] = src_str.StoreString(bad_utf8, static_cast<uint32_t>(sizeof(bad_utf8) - 1u));
+
+		uint16_t sel[kRows];
+		for (uint16_t r = 0; r < kRows; ++r)
+		{
+			static constexpr uint16_t kMap[4] = {0, 1, 2, 3};
+			sel[r] = kMap[r & 3u];
+		}
+		chunk.col(0).Slice(src_str, sel, kRows, 8);
+		assert(chunk.col(0).is_dictionary());
+
+		/* Populate dictionary domain of 6 int32s in slot 1 where unreferenced index 5 is INT32_MIN */
+		ColumnVector src_i32(&chunk.buffer_pool(), PhysicalType::INT32, kDefaultChunkCapacity);
+		auto *idata = src_i32.EnsureWritableFlat<int32_t>(0, true);
+		idata[0] = 42;
+		idata[1] = -100;
+		src_i32.SetNull(2);
+		idata[3] = 7;
+		idata[5] = std::numeric_limits<int32_t>::min(); /* UNREFERENCED overflow trap for -x! */
+		chunk.col(1).Slice(src_i32, chunk.col(0).sel_buf(), kRows, 6);
+
+		/* Program:
+		 *   slot 2 = COPY_SLOT(slot 0)
+		 *   slot 3 = btrim(lower(slot 0))
+		 *   slot 4 = length(slot 3)
+		 *   slot 5 = -slot 1 (checked int32 negate) */
+		ExprProgram prog;
+		const uint16_t f_lower = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrLower, "lower", {LogicalType::Varchar()}, LogicalType::Varchar()));
+		const uint16_t f_btrim = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrBtrim, "btrim", {LogicalType::Varchar()}, LogicalType::Varchar()));
+		const uint16_t f_len = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrLength, "length", {LogicalType::Varchar()}, LogicalType::Integer()));
+		const uint16_t f_neg = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kNegI32Checked, "neg", {LogicalType::Integer()}, LogicalType::Integer()));
+
+		const uint16_t sc0 = MakeExprScratchSlot(0);
+		{
+			SerializedExprStep cp{};
+			cp.kind = StepKind::COPY_SLOT;
+			cp.out = MakeStepOperand(2, LogicalType::Varchar());
+			std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
+			prog.AppendStep(cp, &args);
+		}
+		{
+			SerializedExprStep st_low{};
+			st_low.kind = StepKind::CALL_SCALAR;
+			st_low.func_binding_idx = f_lower;
+			st_low.out = MakeStepOperand(sc0, LogicalType::Varchar());
+			std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
+			prog.AppendStep(st_low, &args);
+		}
+		{
+			SerializedExprStep st_trim{};
+			st_trim.kind = StepKind::CALL_SCALAR;
+			st_trim.func_binding_idx = f_btrim;
+			st_trim.out = MakeStepOperand(3, LogicalType::Varchar());
+			std::vector<StepOperand> args{MakeStepOperand(sc0, LogicalType::Varchar())};
+			prog.AppendStep(st_trim, &args);
+		}
+		{
+			SerializedExprStep st_len{};
+			st_len.kind = StepKind::CALL_SCALAR;
+			st_len.func_binding_idx = f_len;
+			st_len.out = MakeStepOperand(4, LogicalType::Integer());
+			std::vector<StepOperand> args{MakeStepOperand(3, LogicalType::Varchar())};
+			prog.AppendStep(st_len, &args);
+		}
+		{
+			SerializedExprStep st_neg{};
+			st_neg.kind = StepKind::CALL_SCALAR;
+			st_neg.func_binding_idx = f_neg;
+			st_neg.out = MakeStepOperand(5, LogicalType::Integer());
+			std::vector<StepOperand> args{MakeStepOperand(1, LogicalType::Integer())};
+			prog.AppendStep(st_neg, &args);
+		}
+		prog.exprs.push_back(BoundExprDesc{0, 5, 5, 0, 0});
+		prog.ResolveBindings();
+
+		ExprScratchBank scratch;
+		scratch.ReserveSlots(2);
+		EvalBatchArena arena(chunk, &scratch);
+		EvalBatch batch{kRows, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		/* All four outputs must remain DICTIONARY sharing the exact selection buffer header! */
+		const auto *orig_sel_hdr = chunk.col(0).sel_buf().header();
+		assert(chunk.col(2).is_dictionary() && chunk.col(2).sel_buf().header() == orig_sel_hdr);
+		assert(chunk.col(3).is_dictionary() && chunk.col(3).sel_buf().header() == orig_sel_hdr);
+		assert(chunk.col(4).is_dictionary() && chunk.col(4).sel_buf().header() == orig_sel_hdr);
+		assert(chunk.col(5).is_dictionary() && chunk.col(5).sel_buf().header() == orig_sel_hdr);
+
+		/* DeepCopyFrom on sparse dictionary string output must succeed cleanly */
+		ColumnVector deep_copy(&chunk.buffer_pool());
+		deep_copy.DeepCopyFrom(chunk.col(3), kRows);
+		assert(deep_copy.is_dictionary());
+
+		for (uint16_t r = 0; r < kRows; ++r)
+		{
+			const uint16_t k = r & 3u;
+			if (k == 2)
+			{
+				assert(chunk.is_null(2, r) && chunk.is_null(3, r) && chunk.is_null(4, r) && chunk.is_null(5, r));
+				assert(deep_copy.IsNull(r));
+			}
+			else if (k == 0)
+			{
+				assert(!chunk.is_null(3, r));
+				const auto sv = chunk.get_string_ref(3, r);
+				assert(sv.len == 29 && std::memcmp(sv.data(), "refund_order_long_payload_001", 29) == 0);
+				assert(chunk.get_int32(4, r) == 29);
+				assert(chunk.get_int32(5, r) == -42);
+			}
+			else if (k == 1)
+			{
+				const auto sv = chunk.get_string_ref(3, r);
+				assert(sv.len == 8 && std::memcmp(sv.data(), "vip_item", 8) == 0);
+				assert(chunk.get_int32(4, r) == 8);
+				assert(chunk.get_int32(5, r) == 100);
+			}
+			else
+			{
+				const auto sv = chunk.get_string_ref(3, r);
+				assert(sv.len == 38 &&
+				       std::memcmp(sv.data(), "mixed_case_external_string_payload_999", 38) == 0);
+				assert(chunk.get_int32(4, r) == 38);
+				assert(chunk.get_int32(5, r) == -7);
+			}
+		}
+
+		/* And if index 5 (INT32_MIN) IS referenced, checked negation MUST throw overflow! */
+		sel[17] = 5;
+		chunk.col(1).Slice(src_i32, sel, kRows, 6);
+		ExprProgram neg_only;
+		const uint16_t fn2 = neg_only.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kNegI32Checked, "neg", {LogicalType::Integer()}, LogicalType::Integer()));
+		SerializedExprStep sneg2{};
+		sneg2.kind = StepKind::CALL_SCALAR;
+		sneg2.func_binding_idx = fn2;
+		sneg2.out = MakeStepOperand(5, LogicalType::Integer());
+		std::vector<StepOperand> aneg2{MakeStepOperand(1, LogicalType::Integer())};
+		neg_only.AppendStep(sneg2, &aneg2);
+		neg_only.exprs.push_back(BoundExprDesc{0, 1, 5, 0, 0});
+		neg_only.ResolveBindings();
+
+		bool threw_overflow = false;
+		try {
+			ExprExecutor::Execute(ctx, batch, neg_only);
+		} catch (const CoreEvalError &e) {
+			assert(e.code() == CoreErrorCode::NUMERIC_OUT_OF_RANGE);
+			threw_overflow = true;
+		}
+		assert(threw_overflow);
+	}
+
 
 }
 

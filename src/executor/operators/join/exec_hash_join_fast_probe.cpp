@@ -574,6 +574,53 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 		return;
 	const bool left_no_dict = (left_chunk == nullptr) || !left_chunk->has_any_dictionary();
 	const bool check_out_encoded = (out_row_base > 0) && (out.has_any_dictionary() || out.has_any_constant());
+
+	uint16_t max_left_idx = 0;
+	uint16_t unique_left_rows = 0;
+	bool can_slice_left_scalars = false;
+	bool can_slice_left_ext_strings = false;
+	yaap::core::BufferPtr shared_left_sel;
+	if (left_chunk != nullptr && out_row_base == 0 && batch_count >= 64 && left_chunk->count > 0)
+	{
+		uint64_t seen_words[(PIPELINE_DEFAULT_CHUNK_SIZE + 63u) / 64u]{};
+		bool indices_valid = true;
+		for (uint16_t b = 0; b < batch_count; ++b)
+		{
+			const uint16_t r = left_row_indices[b];
+			if (unlikely(r >= left_chunk->count))
+			{
+				indices_valid = false;
+				break;
+			}
+			if (r > max_left_idx)
+				max_left_idx = r;
+			const uint64_t bit = uint64_t{1} << (r & 63u);
+			if ((seen_words[r >> 6] & bit) == 0)
+			{
+				seen_words[r >> 6] |= bit;
+				++unique_left_rows;
+			}
+		}
+		if (indices_valid && unique_left_rows > 0)
+		{
+			can_slice_left_scalars =
+				(static_cast<uint32_t>(unique_left_rows) * 2u <= static_cast<uint32_t>(batch_count));
+			can_slice_left_ext_strings =
+				(unique_left_rows < batch_count);
+		}
+	}
+	auto get_shared_left_sel = [&]() -> const yaap::core::BufferPtr & {
+		if (!shared_left_sel)
+		{
+			shared_left_sel = out.buffer_pool().AllocateSelection(PIPELINE_DEFAULT_CHUNK_SIZE);
+			std::memcpy(shared_left_sel.as<uint16_t>(),
+			            left_row_indices,
+			            static_cast<size_t>(batch_count) * sizeof(uint16_t));
+		}
+		return shared_left_sel;
+	};
+	const uint16_t left_dict_domain = static_cast<uint16_t>(max_left_idx + 1u);
+
 	using yaap::core::PhysicalType;
 	for (uint16_t col = 0; col < output_column_count; ++col)
 	{
@@ -597,6 +644,19 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 			continue;
 		}
 		const PhysicalType bank_phys = yaap::core::CanonicalBankType(desc.storage_phys);
+		if (desc.side == HashJoinOutputSide::LEFT && left_chunk != nullptr && bank_phys != PhysicalType::STRING &&
+		    can_slice_left_scalars)
+		{
+			const uint16_t in_slot = desc.input_chunk_slot;
+			const auto *src_cv = left_chunk->try_col(in_slot);
+			if (src_cv != nullptr && src_cv->is_active() && src_cv->ptype() == bank_phys &&
+			    !src_cv->is_constant())
+			{
+				out.col(desc.output_chunk_slot).Slice(
+					*src_cv, get_shared_left_sel(), batch_count, left_dict_domain);
+				continue;
+			}
+		}
 		switch (bank_phys)
 		{
 			case PhysicalType::INT8:
@@ -654,6 +714,21 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 							out.set_string_constant(out_slot, left_chunk->get_string_ptr(in_slot, 0), ref.len, false);
 						}
 						break;
+					}
+					if (const auto *src_cv = left_chunk->try_col(in_slot);
+					    src_cv != nullptr && src_cv->is_active() &&
+					    src_cv->ptype() == PhysicalType::STRING && !src_cv->is_constant())
+					{
+						const bool has_ext_str = !src_cv->string_bufs().Empty() ||
+							!left_chunk->shared_string_bufs().Empty();
+						if (can_slice_left_scalars || (has_ext_str && can_slice_left_ext_strings))
+						{
+							auto &out_cv = out.col(out_slot);
+							out_cv.Slice(*src_cv, get_shared_left_sel(), batch_count, left_dict_domain);
+							if (!left_chunk->shared_string_bufs().Empty())
+								out_cv.ShareStringBuffers(left_chunk->shared_string_bufs());
+							break;
+						}
 					}
 					if (out_row_base == 0 && batch_count >= 64 && left_chunk->has_string_dictionary(in_slot))
 					{
