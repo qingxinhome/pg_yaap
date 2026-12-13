@@ -600,6 +600,213 @@ BuildFilterDeformProgram(const FilterInputDesc *inputs,
 	return true;
 }
 
+static bool
+TryBuildPrewhereSplit(const FilterInputDesc *inputs,
+                      uint16_t n_inputs,
+                      TupleDesc tupdesc,
+                      MemoryContext parent_mcxt,
+                      SeqScanLocalState &local)
+{
+	if (inputs == nullptr || n_inputs < 2 || n_inputs > kDataChunkMaxSlots ||
+	    tupdesc == nullptr || !local.filter_eval.initialized)
+		return false;
+
+	const auto &prog = local.filter_eval.local_program;
+	const auto exprs = prog.ExprsView();
+	const auto steps = prog.StepsView();
+	const auto extra_args = prog.ExtraArgsView();
+	if (exprs.size() < 2)
+		return false;
+
+	int16_t fixed_prefix_natts = 0;
+	for (int a = 0; a < tupdesc->natts; ++a)
+	{
+		CompactAttribute *cattr = TupleDescCompactAttr(tupdesc, a);
+		if (cattr->attlen <= 0)
+			break;
+		fixed_prefix_natts = static_cast<int16_t>(a + 1);
+	}
+	if (fixed_prefix_natts <= 0)
+		return false;
+
+	std::vector<int32_t> slot_to_input(kDataChunkMaxSlots, -1);
+	std::vector<uint8_t> input_is_cheap(n_inputs, 0);
+	for (uint16_t i = 0; i < n_inputs; ++i)
+	{
+		const FilterInputDesc &fi = inputs[i];
+		if (fi.dst_col >= kDataChunkMaxSlots || slot_to_input[fi.dst_col] >= 0)
+			return false;
+		slot_to_input[fi.dst_col] = static_cast<int32_t>(i);
+
+		const int16_t leaf_attno = ResolveLeafAttno(fi.attno, local.attno_map, local.attno_map_len);
+		if (leaf_attno <= 0 || leaf_attno > tupdesc->natts)
+			return false;
+		yaap::postgres::PgDeformKind kind;
+		uint16_t fixed_len = 0;
+		if (!MapFilterInputToDeformKind(fi, leaf_attno, tupdesc, kind, fixed_len))
+			return false;
+
+		using yaap::postgres::PgDeformKind;
+		const bool is_fixed_scalar =
+			kind == PgDeformKind::kBool1 ||
+			kind == PgDeformKind::kChar1 ||
+			kind == PgDeformKind::kInt16 ||
+			kind == PgDeformKind::kInt32 ||
+			kind == PgDeformKind::kDate32 ||
+			kind == PgDeformKind::kUInt32 ||
+			kind == PgDeformKind::kInt64 ||
+			kind == PgDeformKind::kFloat4 ||
+			kind == PgDeformKind::kFloat8;
+		if (is_fixed_scalar && leaf_attno <= fixed_prefix_natts)
+			input_is_cheap[i] = 1;
+	}
+
+	auto collect_expr_inputs = [&](const yaap::core::BoundExprDesc &ed,
+	                               std::vector<uint8_t> &ref_mask) -> bool {
+		auto mark_slot = [&](uint16_t slot) -> bool {
+			if (yaap::core::IsExprScratchSlot(slot))
+				return true;
+			if (slot >= kDataChunkMaxSlots || slot_to_input[slot] < 0)
+				return false;
+			ref_mask[static_cast<size_t>(slot_to_input[slot])] = 1;
+			return true;
+		};
+		if (ed.n_steps == 0)
+			return mark_slot(ed.output_slot);
+		if (static_cast<size_t>(ed.first_step_idx) + ed.n_steps > steps.size())
+			return false;
+		for (uint16_t s = 0; s < ed.n_steps; ++s)
+		{
+			const auto &st = steps[static_cast<size_t>(ed.first_step_idx) + s];
+			const uint8_t n_in = std::min<uint8_t>(st.n_args, yaap::core::kExprStepInlineArgs);
+			for (uint8_t k = 0; k < n_in; ++k)
+			{
+				if (!mark_slot(st.inline_args[k].slot))
+					return false;
+			}
+			for (uint8_t k = yaap::core::kExprStepInlineArgs; k < st.n_args; ++k)
+			{
+				const size_t ea_idx = static_cast<size_t>(st.extra_args_offset) +
+					(k - yaap::core::kExprStepInlineArgs);
+				if (ea_idx >= extra_args.size() || !mark_slot(extra_args[ea_idx].slot))
+					return false;
+			}
+		}
+		return true;
+	};
+
+	std::vector<uint8_t> stage1_ref(n_inputs, 0);
+	size_t pre_expr_count = 0;
+	for (size_t e = 0; e + 1 < exprs.size(); ++e)
+	{
+		std::vector<uint8_t> cur_ref(n_inputs, 0);
+		if (!collect_expr_inputs(exprs[e], cur_ref))
+			return false;
+		bool all_cheap = true;
+		for (uint16_t i = 0; i < n_inputs; ++i)
+		{
+			if (cur_ref[i] != 0 && input_is_cheap[i] == 0)
+			{
+				all_cheap = false;
+				break;
+			}
+		}
+		if (!all_cheap)
+			break;
+		for (uint16_t i = 0; i < n_inputs; ++i)
+			stage1_ref[i] |= cur_ref[i];
+		pre_expr_count = e + 1;
+	}
+	if (pre_expr_count == 0)
+		return false;
+
+	bool has_stage1_input = false;
+	for (uint16_t i = 0; i < n_inputs; ++i)
+	{
+		if (stage1_ref[i] != 0)
+		{
+			has_stage1_input = true;
+			break;
+		}
+	}
+	if (!has_stage1_input)
+		return false;
+
+	std::vector<uint8_t> stage2_ref(n_inputs, 0);
+	for (size_t e = pre_expr_count; e < exprs.size(); ++e)
+	{
+		if (!collect_expr_inputs(exprs[e], stage2_ref))
+			return false;
+	}
+
+	bool defers_expensive_input = false;
+	for (uint16_t i = 0; i < n_inputs; ++i)
+	{
+		if (stage2_ref[i] != 0 && stage1_ref[i] == 0 && input_is_cheap[i] == 0)
+		{
+			defers_expensive_input = true;
+			break;
+		}
+	}
+	if (!defers_expensive_input)
+		return false;
+
+	local.prewhere_inputs.clear();
+	local.late_filter_inputs.clear();
+	for (uint16_t i = 0; i < n_inputs; ++i)
+	{
+		if (stage1_ref[i] != 0)
+			local.prewhere_inputs.push_back(inputs[i]);
+		if (stage2_ref[i] != 0)
+			local.late_filter_inputs.push_back(inputs[i]);
+	}
+	if (local.prewhere_inputs.empty() || local.late_filter_inputs.empty())
+		return false;
+
+	if (!BuildFilterDeformProgram(local.prewhere_inputs.data(),
+	                              static_cast<uint16_t>(local.prewhere_inputs.size()),
+	                              tupdesc,
+	                              local.attno_map,
+	                              local.attno_map_len,
+	                              local.prewhere_deform_program) ||
+	    !BuildFilterDeformProgram(local.late_filter_inputs.data(),
+	                              static_cast<uint16_t>(local.late_filter_inputs.size()),
+	                              tupdesc,
+	                              local.attno_map,
+	                              local.attno_map_len,
+	                              local.late_filter_deform_program))
+	{
+		local.prewhere_inputs.clear();
+		local.late_filter_inputs.clear();
+		local.prewhere_deform_program.reset();
+		local.late_filter_deform_program.reset();
+		return false;
+	}
+
+	local.prewhere_deformer = std::make_unique<DataChunkDeformer>(
+		tupdesc, &local.prewhere_deform_program);
+	local.late_filter_deformer = std::make_unique<DataChunkDeformer>(
+		tupdesc, &local.late_filter_deform_program);
+
+	yaap::core::ExprProgram pre_prog;
+	pre_prog.CopyOwnedFrom(prog);
+	pre_prog.exprs.resize(pre_expr_count);
+	pre_prog.max_scratch_slots = 0;
+	pre_prog.max_scratch_slots = pre_prog.ComputeMaxScratchSlots();
+
+	yaap::core::ExprProgram late_prog;
+	late_prog.CopyOwnedFrom(prog);
+	late_prog.exprs.assign(exprs.begin() + static_cast<std::ptrdiff_t>(pre_expr_count), exprs.end());
+	late_prog.max_scratch_slots = 0;
+	late_prog.max_scratch_slots = late_prog.ComputeMaxScratchSlots();
+
+	local.prewhere_eval.Init(parent_mcxt, pre_prog);
+	local.late_filter_eval.Init(parent_mcxt, late_prog);
+	local.use_prewhere_split = true;
+	local.prewhere_stage1_pass_rows = 0;
+	return true;
+}
+
 static inline void
 ReleaseSeqScanPage(SeqScanLocalState &local)
 {
@@ -1281,12 +1488,34 @@ SeqScanLocalState::ResetPartitionState()
 		single_pass_jit_func = nullptr;
 		single_pass_jit_batch_func = nullptr;
 	}
+	if (prewhere_jit_context != nullptr)
+	{
+		pg_yaap_release_llvm_jit_context(prewhere_jit_context);
+		prewhere_jit_context = nullptr;
+		prewhere_jit_func = nullptr;
+		prewhere_jit_batch_func = nullptr;
+	}
+	if (late_filter_jit_context != nullptr)
+	{
+		pg_yaap_release_llvm_jit_context(late_filter_jit_context);
+		late_filter_jit_context = nullptr;
+		late_filter_jit_func = nullptr;
+		late_filter_jit_batch_func = nullptr;
+	}
 	proj_deformer.reset();
 	filter_deformer.reset();
 	single_pass_deformer.reset();
+	prewhere_deformer.reset();
+	late_filter_deformer.reset();
 	proj_deform_program.reset();
 	filter_deform_program.reset();
 	single_pass_deform_program.reset();
+	prewhere_deform_program.reset();
+	late_filter_deform_program.reset();
+	prewhere_eval.Destroy();
+	late_filter_eval.Destroy();
+	prewhere_inputs.clear();
+	late_filter_inputs.clear();
 	proj_cols_data.clear();
 	proj_cols_validity.clear();
 	filter_cols_data.clear();
@@ -1296,8 +1525,10 @@ SeqScanLocalState::ResetPartitionState()
 	single_pass_cols_validity.clear();
 	adaptive_eval_rows = 0;
 	adaptive_pass_rows = 0;
+	prewhere_stage1_pass_rows = 0;
 	adaptive_decision_made = false;
 	use_single_pass_deform = false;
+	use_prewhere_split = false;
 	deform_programs_built = false;
 	runtime_filters_ready = false;
 	n_active_runtime_filters = 0;
@@ -1767,6 +1998,11 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					local.filter_cols_validity.assign(n_filter_inputs_, nullptr);
 					local.filter_deformer = std::make_unique<DataChunkDeformer>(local.scan_tupdesc,
 										    &local.filter_deform_program);
+					(void) TryBuildPrewhereSplit(filter_inputs,
+					                             n_filter_inputs_,
+					                             local.scan_tupdesc,
+					                             parent_mcxt,
+					                             local);
 				}
 			}
 			local.deform_programs_built = true;
@@ -1975,20 +2211,16 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 							batch_hdrs, batch_n, page, batch_offs, blkno, table_oid, local, topn_filter_, global.dsa);
 					if (batch_n > 0)
 					{
-						if (zero_col_output)
+						const uint16_t base_row = out.count;
+						if (!zero_col_output)
 						{
-							out.count = static_cast<uint16_t>(out.count + batch_n);
-						}
-						else
-						{
-							const uint16_t base_row = out.count;
 							if (base_row + batch_n > PIPELINE_DEFAULT_CHUNK_SIZE)
 								elog(ERROR, "pg_yaap: SeqScan output chunk overflow after batch deform");
 							local.proj_deformer->deform_tuple_headers_batch(
 								batch_hdrs, batch_n, base_row, proj_bindings);
 							NoteDeformDecimalSpecial(out, local.proj_deform_program);
-							out.count = static_cast<uint16_t>(base_row + batch_n);
 						}
+						out.count = static_cast<uint16_t>(base_row + batch_n);
 					}
 				}
 				else
@@ -2029,25 +2261,94 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 						continue;
 
 					/* Vectorized page-batch filter evaluation:
-					 * 1) Deform filter attributes for all page candidates in one tight pass
-					 * 2) Evaluate conjunctive predicates in column-major SIMD/bitmask passes
-					 * 3) Deform projected columns strictly for surviving tuples */
-					local.filter_chunk->reset_lightweight();
-					ResetDeformDecimalSpecial(*local.filter_chunk, local.filter_deform_program,
-					                          local.filter_deform_program);
-					if (n_filter_inputs_ > 0)
+					 * - Two-stage PREWHERE mode: deform & evaluate fixed-offset scalar prefix
+					 *   predicates first, then deform varlena/NUMERIC filter attributes strictly
+					 *   for stage-1 survivors.
+					 * - Unified filter mode: deform all filter attributes in one pass and
+					 *   evaluate conjunctive predicates with active-row narrowing.
+					 * - Finally deform projected columns strictly for surviving tuples. */
+					HeapTupleHeader surv_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
+					uint16_t surviving_n = 0;
+
+					if (local.use_prewhere_split &&
+					    local.prewhere_deformer != nullptr &&
+					    local.late_filter_deformer != nullptr &&
+					    local.prewhere_eval.initialized &&
+					    local.late_filter_eval.initialized)
 					{
-						local.filter_deformer->deform_tuple_headers_batch(
-							cand_hdrs, cand_n, 0, filter_bindings);
-						NoteDeformDecimalSpecial(*local.filter_chunk, local.filter_deform_program);
+						local.filter_chunk->reset_lightweight();
+						DeformBindings pre_bindings;
+						BuildFilterDeformBindings(local.prewhere_inputs.data(),
+						                          static_cast<uint16_t>(local.prewhere_inputs.size()),
+						                          local,
+						                          *local.filter_chunk,
+						                          pre_bindings);
+						local.prewhere_deformer->deform_tuple_headers_batch(
+							cand_hdrs, cand_n, 0, pre_bindings);
+						local.filter_chunk->count = cand_n;
+
+						uint16_t stage1_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
+						const uint16_t stage1_n = EvalExprProgramSelect(
+							ctx, *local.filter_chunk, local.prewhere_eval, stage1_ids);
+						local.prewhere_stage1_pass_rows += stage1_n;
+
+						if (stage1_n > 0)
+						{
+							HeapTupleHeader stage1_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
+							for (uint16_t k = 0; k < stage1_n; ++k)
+								stage1_hdrs[k] = cand_hdrs[stage1_ids[k]];
+
+							local.filter_chunk->reset_lightweight();
+							ResetDeformDecimalSpecial(*local.filter_chunk,
+							                          local.late_filter_deform_program,
+							                          local.late_filter_deform_program);
+							DeformBindings late_bindings;
+							BuildFilterDeformBindings(local.late_filter_inputs.data(),
+							                          static_cast<uint16_t>(local.late_filter_inputs.size()),
+							                          local,
+							                          *local.filter_chunk,
+							                          late_bindings);
+							local.late_filter_deformer->deform_tuple_headers_batch(
+								stage1_hdrs, stage1_n, 0, late_bindings);
+							NoteDeformDecimalSpecial(*local.filter_chunk, local.late_filter_deform_program);
+							local.filter_chunk->count = stage1_n;
+
+							uint16_t stage2_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
+							surviving_n = EvalExprProgramSelect(
+								ctx, *local.filter_chunk, local.late_filter_eval, stage2_ids);
+							if (!zero_col_output)
+							{
+								for (uint16_t s = 0; s < surviving_n; ++s)
+									surv_hdrs[s] = stage1_hdrs[stage2_ids[s]];
+							}
+						}
 					}
 					else
-						local.filter_chunk->has_selection = false;
-					local.filter_chunk->count = cand_n;
+					{
+						local.filter_chunk->reset_lightweight();
+						ResetDeformDecimalSpecial(*local.filter_chunk, local.filter_deform_program,
+						                          local.filter_deform_program);
+						if (n_filter_inputs_ > 0)
+						{
+							BuildFilterDeformBindings(filter_inputs, n_filter_inputs_, local,
+							                          *local.filter_chunk, filter_bindings);
+							local.filter_deformer->deform_tuple_headers_batch(
+								cand_hdrs, cand_n, 0, filter_bindings);
+							NoteDeformDecimalSpecial(*local.filter_chunk, local.filter_deform_program);
+						}
+						else
+							local.filter_chunk->has_selection = false;
+						local.filter_chunk->count = cand_n;
 
-					uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
-					const uint16_t surviving_n = EvalExprProgramSelect(
-						ctx, *local.filter_chunk, local.filter_eval, surviving_ids);
+						uint16_t surviving_ids[PIPELINE_DEFAULT_CHUNK_SIZE];
+						surviving_n = EvalExprProgramSelect(
+							ctx, *local.filter_chunk, local.filter_eval, surviving_ids);
+						if (!zero_col_output)
+						{
+							for (uint16_t s = 0; s < surviving_n; ++s)
+								surv_hdrs[s] = cand_hdrs[surviving_ids[s]];
+						}
+					}
 
 					local.adaptive_eval_rows += cand_n;
 					local.adaptive_pass_rows += surviving_n;
@@ -2073,10 +2374,48 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 							                            local.single_pass_jit_context,
 							                            "single_pass");
 							local.use_single_pass_deform = true;
+							local.use_prewhere_split = false;
 						}
 						else
 						{
-							if (local.filter_deformer != nullptr)
+							if (local.use_prewhere_split &&
+							    static_cast<uint64_t>(local.prewhere_stage1_pass_rows) * 100ull >
+							    static_cast<uint64_t>(local.adaptive_eval_rows) * 85ull)
+							{
+								/* Stage-1 filter drops < 15% of tuples: collapse back to unified filter deform. */
+								local.use_prewhere_split = false;
+							}
+
+							if (local.use_prewhere_split)
+							{
+								if (local.prewhere_deformer != nullptr)
+								{
+									TryAttachSeqScanJitDeformer(ctx,
+									                            global,
+									                            local.scan_tupdesc,
+									                            local.prewhere_deform_program,
+									                            *local.prewhere_deformer,
+									                            local.prewhere_jit_func,
+									                            local.prewhere_jit_batch_func,
+									                            local.prewhere_jit_context,
+									                            "prewhere_filter");
+								}
+								if (local.late_filter_deformer != nullptr &&
+								    static_cast<uint64_t>(local.prewhere_stage1_pass_rows) * 100ull >=
+								    static_cast<uint64_t>(local.adaptive_eval_rows) * 2ull)
+								{
+									TryAttachSeqScanJitDeformer(ctx,
+									                            global,
+									                            local.scan_tupdesc,
+									                            local.late_filter_deform_program,
+									                            *local.late_filter_deformer,
+									                            local.late_filter_jit_func,
+									                            local.late_filter_jit_batch_func,
+									                            local.late_filter_jit_context,
+									                            "late_filter");
+								}
+							}
+							else if (local.filter_deformer != nullptr)
 							{
 								TryAttachSeqScanJitDeformer(ctx,
 								                            global,
@@ -2108,21 +2447,14 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 					if (surviving_n == 0)
 						continue;
 
-					if (zero_col_output)
+					const uint16_t base_row = out.count;
+					if (!zero_col_output)
 					{
-						out.count = static_cast<uint16_t>(out.count + surviving_n);
-					}
-					else
-					{
-						HeapTupleHeader surv_hdrs[PIPELINE_DEFAULT_CHUNK_SIZE];
-						for (uint16_t s = 0; s < surviving_n; ++s)
-							surv_hdrs[s] = cand_hdrs[surviving_ids[s]];
-						const uint16_t base_row = out.count;
 						local.proj_deformer->deform_tuple_headers_batch(
 							surv_hdrs, surviving_n, base_row, proj_bindings);
 						NoteDeformDecimalSpecial(out, local.proj_deform_program);
-						out.count = static_cast<uint16_t>(base_row + surviving_n);
 					}
+					out.count = static_cast<uint16_t>(base_row + surviving_n);
 				}
 			}
 		}

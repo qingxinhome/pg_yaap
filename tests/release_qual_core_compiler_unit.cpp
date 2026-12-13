@@ -958,6 +958,101 @@ TestAggregateCombinePartitionInvariance()
 	assert(hv0 && hv1 && !sp0 && !sp1 && sd_s == sd_c);
 }
 
+static void
+TestClickHousePrewhereAndDictionaryDomainOptimizations()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	/* 1. PREWHERE cost model & throw-safe conjunct ordering:
+	 *    - Non-throwing predicates sort strictly by deform+eval cost:
+	 *      INT32 `status = 1` < DECIMAL `amount > 10000` < VARCHAR `description LIKE '%refund%'`
+	 *    - Throwing predicates (e.g. division `100 / d > 5`) stay AFTER all non-throwing
+	 *      predicates and preserve their relative order under ScanFilterFolding. */
+	{
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 2001u, "orders");
+		g->output_names = {"status", "amount", "description", "d"};
+		g->output_types = {
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+			yaap::ColumnTypeInfo{LogicalType::Decimal(12, 2)},
+			yaap::ColumnTypeInfo{LogicalType::Varchar()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+		};
+		g->projected_columns = {
+			yaap::ProjectionIndex{0},
+			yaap::ProjectionIndex{1},
+			yaap::ProjectionIndex{2},
+			yaap::ProjectionIndex{3},
+		};
+
+		auto like_fn = std::make_unique<yaap::BoundFunctionExpression>("~~");
+		like_fn->return_type = LogicalType::Boolean();
+		like_fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{2}},
+			"orders", "description", LogicalType::Varchar()));
+		like_fn->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Varchar("%refund%")));
+
+		auto dec_gt = yaap::MakeBoundComparison(
+			">",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+				"orders", "amount", LogicalType::Decimal(12, 2)),
+			std::make_unique<yaap::BoundConstantExpression>(
+				Value::Decimal(1000000, 12, 2, "10000.00")));
+
+		auto int_eq = yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"orders", "status", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+
+		auto div_throw = std::make_unique<yaap::BoundFunctionExpression>("/");
+		div_throw->return_type = LogicalType::Integer();
+		div_throw->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		div_throw->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Integer(100, "100")));
+		div_throw->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{3}},
+			"orders", "d", LogicalType::Integer()));
+		auto div_cmp = yaap::MakeBoundComparison(
+			">",
+			std::move(div_throw),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(5, "5")));
+
+		assert(yaap::EstimateConjunctEvalCost(int_eq.get()) < yaap::EstimateConjunctEvalCost(dec_gt.get()));
+		assert(yaap::EstimateConjunctEvalCost(dec_gt.get()) < yaap::EstimateConjunctEvalCost(like_fn.get()));
+
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		/* Deliberately scramble order: throwing division FIRST, LIKE SECOND, DECIMAL THIRD, INT32 LAST */
+		flt->expressions.push_back(std::move(div_cmp));
+		flt->expressions.push_back(std::move(like_fn));
+		flt->expressions.push_back(std::move(dec_gt));
+		flt->expressions.push_back(std::move(int_eq));
+		flt->children.push_back(std::move(g));
+
+		yaap::FilterPushdown fp;
+		yaap::ScanFilterFolding sff;
+		auto out = sff.Optimize(fp.Optimize(std::move(flt)));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		const auto *og = static_cast<const yaap::LogicalGet *>(out.get());
+		assert(og->filters.size() == 4);
+		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[0].get())->function_name == "=");
+		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[1].get())->function_name == ">");
+		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[1].get())->children[0]->type ==
+		       yaap::ExpressionType::BOUND_COLUMN_REF);
+		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[2].get())->function_name == "~~");
+		/* Throwing division predicate must remain LAST after all non-throwing filters */
+		const auto *last_fn = static_cast<const yaap::BoundFunctionExpression *>(og->filters[3].get());
+		assert(last_fn->function_name == ">" &&
+		       last_fn->children[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
+	}
+
+	(void) freg;
+
+}
+
 }  // namespace
 
 int
@@ -967,6 +1062,7 @@ main()
 	TestDataChunkBoundarySizesReuseAndOwnership();
 	TestOptimizerRewriteInvariants();
 	TestAggregateCombinePartitionInvariance();
+	TestClickHousePrewhereAndDictionaryDomainOptimizations();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

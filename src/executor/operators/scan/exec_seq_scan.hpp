@@ -129,6 +129,28 @@ public:
 	std::vector<void *>                    filter_cols_data;
 	std::vector<ValidityMask<DEFAULT_CHUNK_SIZE> *> filter_cols_validity;
 
+	/* Two-stage PREWHERE deform split: when leading filter conjuncts touch only
+	 * fixed-offset scalar columns while trailing conjuncts require varlena strings,
+	 * NUMERIC decoding, or post-varlena offset walking, deform and evaluate the
+	 * cheap prefix first and defer expensive filter deformation strictly to
+	 * surviving tuple headers. */
+	bool                                   use_prewhere_split = false;
+	uint32_t                               prewhere_stage1_pass_rows = 0;
+	DeformProgram                          prewhere_deform_program{};
+	DeformProgram                          late_filter_deform_program{};
+	std::unique_ptr<DataChunkDeformer>     prewhere_deformer;
+	std::unique_ptr<DataChunkDeformer>     late_filter_deformer;
+	ExprEvalScratchState                   prewhere_eval{};
+	ExprEvalScratchState                   late_filter_eval{};
+	std::vector<FilterInputDesc>           prewhere_inputs;
+	std::vector<FilterInputDesc>           late_filter_inputs;
+	void                                  *prewhere_jit_context = nullptr;
+	JitDeformFunc                          prewhere_jit_func = nullptr;
+	JitDeformBatchFunc                     prewhere_jit_batch_func = nullptr;
+	void                                  *late_filter_jit_context = nullptr;
+	JitDeformFunc                          late_filter_jit_func = nullptr;
+	JitDeformBatchFunc                     late_filter_jit_batch_func = nullptr;
+
 	/* Adaptive single-pass deform: when filter survival rate >= 60% after
 	 * 512 evaluated rows, fuse projection + non-overlapping filter columns into
 	 * one JIT deformer pass into `out`, run EvalExprProgramSelect once per

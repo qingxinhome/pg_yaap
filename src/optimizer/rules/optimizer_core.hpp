@@ -217,4 +217,7 @@ private:
 
 using OptimizerCore = LogicalOptimizer;
 
+uint32_t EstimateConjunctEvalCost(const Expression* expr);
+void OrderFilterConjunctsInPlan(LogicalOperator* op);
+
 } // namespace yaap
