@@ -1235,7 +1235,157 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 		assert(threw_overflow);
 	}
 
+	/* 3. Binary dictionary-domain kernels (`Dict x Const`, `Const x Dict`, and
+	 *    `SameDictionarySelection` `Dict x Dict` across checked mul/add, comparisons,
+	 *    and string concatenation `||`) preserving `DICTIONARY` encoding & shared
+	 *    selection buffer without evaluating unreferenced overflow traps. */
+	{
+		static constexpr uint16_t kRows = 128;
+		DataChunk<kDefaultChunkCapacity> chunk;
+		chunk.count = kRows;
 
+		ColumnVector src_a(&chunk.buffer_pool(), PhysicalType::INT32, kDefaultChunkCapacity);
+		ColumnVector src_b(&chunk.buffer_pool(), PhysicalType::INT32, kDefaultChunkCapacity);
+		ColumnVector src_s1(&chunk.buffer_pool(), PhysicalType::STRING, kDefaultChunkCapacity);
+		ColumnVector src_s2(&chunk.buffer_pool(), PhysicalType::STRING, kDefaultChunkCapacity);
+		auto *da = src_a.EnsureWritableFlat<int32_t>(0, true);
+		auto *db = src_b.EnsureWritableFlat<int32_t>(0, true);
+		auto *ds1 = src_s1.EnsureWritableFlat<YaapStringView>(0, true);
+		auto *ds2 = src_s2.EnsureWritableFlat<YaapStringView>(0, true);
+
+		da[0] = 10; db[0] = 3;
+		da[1] = -5; db[1] = 8;
+		src_a.SetNull(2); db[2] = 99;
+		da[3] = 25; db[3] = 4;
+		/* Unreferenced index 5 holds an overflow bomb (100000 * 100000 > INT32_MAX)! */
+		da[5] = 100000; db[5] = 100000;
+
+		ds1[0] = src_s1.StoreString("order_", 6);
+		ds2[0] = src_s2.StoreString("long_payload_alpha", 18);
+		ds1[1] = src_s1.StoreString("vip_", 4);
+		ds2[1] = src_s2.StoreString("tag", 3);
+		src_s1.SetNull(2);
+		ds2[2] = src_s2.StoreString("ignored", 7);
+		ds1[3] = src_s1.StoreString("item_", 5);
+		ds2[3] = src_s2.StoreString("999", 3);
+
+		uint16_t sel[kRows];
+		for (uint16_t r = 0; r < kRows; ++r)
+			sel[r] = static_cast<uint16_t>(r & 3u);
+
+		chunk.col(0).Slice(src_a, sel, kRows, 6);
+		chunk.col(1).Slice(src_b, chunk.col(0).sel_buf(), kRows, 6);
+		chunk.col(2).Slice(src_s1, chunk.col(0).sel_buf(), kRows, 6);
+		chunk.col(3).Slice(src_s2, chunk.col(0).sel_buf(), kRows, 6);
+		chunk.col(4).SetInt32Constant(100, false);
+
+		ExprProgram prog;
+		const uint16_t f_mul = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kMulI32Checked, "mul",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
+		const uint16_t f_add = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kAddI32Checked, "add",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
+		const uint16_t f_cat = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrConcat, "concat",
+			{LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Varchar()));
+		const uint16_t f_cmp = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "gt",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::GT)));
+
+		/* slot 5 = slot 0 * slot 1 (Dict x Dict SameDictionarySelection)
+		 * slot 6 = slot 4 + slot 5 (Const x Dict)
+		 * slot 7 = slot 2 || slot 3 (Dict x Dict string concat)
+		 * slot 8 = slot 0 > slot 1 (Dict x Dict comparison) */
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = f_mul;
+			s.out = MakeStepOperand(5, LogicalType::Integer());
+			std::vector<StepOperand> args{
+				MakeStepOperand(0, LogicalType::Integer()),
+				MakeStepOperand(1, LogicalType::Integer())};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = f_add;
+			s.out = MakeStepOperand(6, LogicalType::Integer());
+			std::vector<StepOperand> args{
+				MakeStepOperand(4, LogicalType::Integer()),
+				MakeStepOperand(5, LogicalType::Integer())};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = f_cat;
+			s.out = MakeStepOperand(7, LogicalType::Varchar());
+			std::vector<StepOperand> args{
+				MakeStepOperand(2, LogicalType::Varchar()),
+				MakeStepOperand(3, LogicalType::Varchar())};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = f_cmp;
+			s.bind_data = KernelBindData::Cmp(CmpKind::GT);
+			s.out = MakeStepOperand(8, LogicalType::Boolean());
+			std::vector<StepOperand> args{
+				MakeStepOperand(0, LogicalType::Integer()),
+				MakeStepOperand(1, LogicalType::Integer())};
+			prog.AppendStep(s, &args);
+		}
+		prog.exprs.push_back(BoundExprDesc{0, 4, 8, 0, 0});
+		prog.ResolveBindings();
+
+		ExprScratchBank scratch;
+		EvalBatchArena arena(chunk, &scratch);
+		EvalBatch batch{kRows, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		const auto *sel_hdr = chunk.col(0).sel_buf().header();
+		assert(chunk.col(5).is_dictionary() && chunk.col(5).sel_buf().header() == sel_hdr);
+		assert(chunk.col(6).is_dictionary() && chunk.col(6).sel_buf().header() == sel_hdr);
+		assert(chunk.col(7).is_dictionary() && chunk.col(7).sel_buf().header() == sel_hdr);
+		assert(chunk.col(8).is_dictionary() && chunk.col(8).sel_buf().header() == sel_hdr);
+
+		for (uint16_t r = 0; r < kRows; ++r)
+		{
+			const uint16_t k = r & 3u;
+			if (k == 2)
+			{
+				assert(chunk.is_null(5, r) && chunk.is_null(6, r) &&
+				       chunk.is_null(7, r) && chunk.is_null(8, r));
+			}
+			else if (k == 0)
+			{
+				assert(chunk.get_int32(5, r) == 30 && chunk.get_int32(6, r) == 130);
+				const auto sv = chunk.get_string_ref(7, r);
+				assert(sv.len == 24 && std::memcmp(sv.data(), "order_long_payload_alpha", 24) == 0);
+				assert(chunk.get_uint8(8, r) == 1u);
+			}
+			else if (k == 1)
+			{
+				assert(chunk.get_int32(5, r) == -40 && chunk.get_int32(6, r) == 60);
+				const auto sv = chunk.get_string_ref(7, r);
+				assert(sv.len == 7 && std::memcmp(sv.data(), "vip_tag", 7) == 0);
+				assert(chunk.get_uint8(8, r) == 0u);
+			}
+			else
+			{
+				assert(chunk.get_int32(5, r) == 100 && chunk.get_int32(6, r) == 200);
+				const auto sv = chunk.get_string_ref(7, r);
+				assert(sv.len == 8 && std::memcmp(sv.data(), "item_999", 8) == 0);
+				assert(chunk.get_uint8(8, r) == 1u);
+			}
+		}
+	}
 }
 
 }  // namespace

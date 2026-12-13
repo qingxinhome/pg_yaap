@@ -591,6 +591,17 @@ BinaryExecute(EvalCtx &ctx,
 			  const StepOperand &out_op)
 {
 	EvalBatchArena &arena = *batch.arena;
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection &&
+	    ((arena.IsConstant(lhs_op.slot) && arena.ConstantIsNull(lhs_op.slot)) ||
+	     (arena.IsConstant(rhs_op.slot) && arena.ConstantIsNull(rhs_op.slot))))
+	{
+		EmitConstant<Out>(arena, out_op.slot, Out{}, true);
+		return;
+	}
+	if (TryEvalBinaryOnDictionaryDomain<L, R, Out>(
+			ctx, batch, lhs_op, rhs_op, out_op,
+			[](const L &lv, const R &rv) -> Out { return static_cast<Out>(Op::Apply(lv, rv)); }))
+		return;
 	const InputView<L> l = ExtractInputView<L>(arena, lhs_op, batch.physical_count);
 	const InputView<R> r = ExtractInputView<R>(arena, rhs_op, batch.physical_count);
 	BinaryExecuteViews<Op, L, R, Out>(ctx, batch, l, r, out_op);
@@ -605,15 +616,25 @@ BinaryExecuteChecked(EvalCtx &ctx,
 					 const StepOperand &out_op)
 {
 	EvalBatchArena &arena = *batch.arena;
-	const InputView<T> l = ExtractInputView<T>(arena, lhs_op, batch.physical_count);
-	const InputView<T> r = ExtractInputView<T>(arena, rhs_op, batch.physical_count);
-
 	auto eval_scalar_checked = [&](T a, T b) -> T {
 		T res = 0;
 		if (YAAP_UNLIKELY(Op::Overflow(a, b, &res)))
 			Op::ThrowOverflow();
 		return res;
 	};
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection &&
+	    ((arena.IsConstant(lhs_op.slot) && arena.ConstantIsNull(lhs_op.slot)) ||
+	     (arena.IsConstant(rhs_op.slot) && arena.ConstantIsNull(rhs_op.slot))))
+	{
+		EmitConstant<T>(arena, out_op.slot, T{}, true);
+		return;
+	}
+	if (TryEvalBinaryOnDictionaryDomain<T, T, T>(
+			ctx, batch, lhs_op, rhs_op, out_op,
+			[&](const T &a, const T &b) -> T { return eval_scalar_checked(a, b); }))
+		return;
+	const InputView<T> l = ExtractInputView<T>(arena, lhs_op, batch.physical_count);
+	const InputView<T> r = ExtractInputView<T>(arena, rhs_op, batch.physical_count);
 
 	if (ctx.active_rows_override == nullptr && !ctx.partial_selection && l.is_const && r.is_const)
 	{

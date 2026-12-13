@@ -261,6 +261,46 @@ ExecuteScalarCmp(EvalCtx &ctx,
 		cmp_fn);
 }
 
+template <typename L, typename R>
+inline bool
+TryEvalCmpOnDictionaryDomain(CmpKind kind,
+                             EvalCtx &ctx,
+                             EvalBatch &batch,
+                             const StepOperand &lhs_op,
+                             const StepOperand &rhs_op,
+                             const StepOperand &out_op)
+{
+	if (kind == CmpKind::IS_DISTINCT || kind == CmpKind::IS_NOT_DISTINCT)
+		return false;
+	auto dispatch_out = [&](auto &&cmp_pair) -> bool {
+		switch (out_op.BankType())
+		{
+			case PhysicalType::INT32:
+				return TryEvalBinaryOnDictionaryDomain<L, R, int32_t>(
+					ctx, batch, lhs_op, rhs_op, out_op,
+					[&](const L &lv, const R &rv) -> int32_t { return cmp_pair(lv, rv) ? 1 : 0; });
+			case PhysicalType::INT64:
+				return TryEvalBinaryOnDictionaryDomain<L, R, int64_t>(
+					ctx, batch, lhs_op, rhs_op, out_op,
+					[&](const L &lv, const R &rv) -> int64_t { return cmp_pair(lv, rv) ? 1 : 0; });
+			default:
+				return TryEvalBinaryOnDictionaryDomain<L, R, uint8_t>(
+					ctx, batch, lhs_op, rhs_op, out_op,
+					[&](const L &lv, const R &rv) -> uint8_t { return cmp_pair(lv, rv) ? 1u : 0u; });
+		}
+	};
+	switch (kind)
+	{
+		case CmpKind::EQ: return dispatch_out([](const L &a, const R &b) { return a == b; });
+		case CmpKind::NE: return dispatch_out([](const L &a, const R &b) { return a != b; });
+		case CmpKind::LT: return dispatch_out([](const L &a, const R &b) { return a < b; });
+		case CmpKind::LE: return dispatch_out([](const L &a, const R &b) { return a <= b; });
+		case CmpKind::GT: return dispatch_out([](const L &a, const R &b) { return a > b; });
+		case CmpKind::GE: return dispatch_out([](const L &a, const R &b) { return a >= b; });
+		default: return false;
+	}
+}
+
 template <typename IntT, PhysicalType ExpectedBank>
 void
 IntCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, const ExprProgram &program)
@@ -275,6 +315,15 @@ IntCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 		lhs_op.BankType() == ExpectedBank &&
 		rhs_op.BankType() == ExpectedBank)
 	{
+		if (ctx.active_rows_override == nullptr && !ctx.partial_selection &&
+		    ((arena.IsConstant(lhs_op.slot) && arena.ConstantIsNull(lhs_op.slot)) ||
+		     (arena.IsConstant(rhs_op.slot) && arena.ConstantIsNull(rhs_op.slot))))
+		{
+			EmitBoolConstant(arena, step.out, false, true);
+			return;
+		}
+		if (TryEvalCmpOnDictionaryDomain<IntT, IntT>(kind, ctx, batch, lhs_op, rhs_op, step.out))
+			return;
 		const InputView<IntT> l = ExtractInputView<IntT>(arena, lhs_op, batch.physical_count);
 		const InputView<IntT> r = ExtractInputView<IntT>(arena, rhs_op, batch.physical_count);
 		DispatchStandardCmpViews<IntT, IntT>(kind, ctx, batch, l, r, step.out);

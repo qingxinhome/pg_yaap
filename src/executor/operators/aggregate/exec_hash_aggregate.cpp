@@ -224,6 +224,441 @@ PartitionNeedsGrowForChunkBatch(const TupleDataLayout *layout,
 								uint16_t count);
 
 
+static inline bool
+CanSingleStateFastAccumulate(const TdcAggregateDesc &agg) noexcept
+{
+	if (agg.filter_col_idx != UINT16_MAX ||
+	    agg.src_col2_idx != UINT16_MAX ||
+	    agg.order_key_count != 0 ||
+	    agg.distinct_col_count != 0 ||
+	    IsDistinctAggregate(agg))
+		return false;
+	if (agg.kind == TdcAggKind::COUNT_STAR)
+		return true;
+	if (agg.kind == TdcAggKind::COUNT_NONNULL)
+		return agg.src_col_idx < kDataChunkMaxSlots;
+	if (agg.kind != TdcAggKind::SUM_INT64 &&
+	    agg.kind != TdcAggKind::SUM_NUMERIC &&
+	    agg.kind != TdcAggKind::AVG_NUMERIC &&
+	    agg.kind != TdcAggKind::MIN_INT64 &&
+	    agg.kind != TdcAggKind::MAX_INT64 &&
+	    agg.kind != TdcAggKind::MIN_NUMERIC &&
+	    agg.kind != TdcAggKind::MAX_NUMERIC)
+		return false;
+	if (agg.src_col_idx >= kDataChunkMaxSlots)
+		return false;
+	const auto bank = yaap::core::CanonicalBankType(agg.input_phys);
+	if (bank == yaap::core::PhysicalType::INT8 ||
+	    bank == yaap::core::PhysicalType::INT16 ||
+	    bank == yaap::core::PhysicalType::INT32 ||
+	    bank == yaap::core::PhysicalType::UINT32 ||
+	    bank == yaap::core::PhysicalType::INT64)
+		return true;
+	return bank == yaap::core::PhysicalType::INT128 &&
+	       (agg.kind == TdcAggKind::SUM_NUMERIC || agg.kind == TdcAggKind::AVG_NUMERIC);
+}
+
+static inline int64_t
+ReadConstantSignedInt64(const ColumnVector &cv,
+                        yaap::core::PhysicalType phys) noexcept
+{
+	using yaap::core::PhysicalType;
+	const auto &cs = cv.constant_slot();
+	switch (yaap::core::CanonicalBankType(phys))
+	{
+		case PhysicalType::INT8:   return static_cast<int64_t>(static_cast<int8_t>(cs.val.u8));
+		case PhysicalType::INT16:  return static_cast<int64_t>(cs.val.i16);
+		case PhysicalType::INT32:  return static_cast<int64_t>(cs.val.i32);
+		case PhysicalType::UINT32: return static_cast<int64_t>(cs.val.u32);
+		default:                   return cs.val.i64;
+	}
+}
+
+static inline NumericWideInt
+ReadConstantWideInt(const ColumnVector &cv,
+                    yaap::core::PhysicalType phys) noexcept
+{
+	if (yaap::core::CanonicalBankType(phys) == yaap::core::PhysicalType::INT128)
+		return cv.constant_slot().val.i128;
+	return WideIntFromInt64(ReadConstantSignedInt64(cv, phys));
+}
+
+static inline int64_t
+ReadPayloadSignedInt64(const ColumnVector &cv,
+                       uint16_t idx,
+                       yaap::core::PhysicalType phys) noexcept
+{
+	using yaap::core::PhysicalType;
+	switch (yaap::core::CanonicalBankType(phys))
+	{
+		case PhysicalType::INT8:   return static_cast<int64_t>(static_cast<int8_t>(cv.template TryPayloadData<uint8_t>()[idx]));
+		case PhysicalType::INT16:  return static_cast<int64_t>(cv.template TryPayloadData<int16_t>()[idx]);
+		case PhysicalType::INT32:  return static_cast<int64_t>(cv.template TryPayloadData<int32_t>()[idx]);
+		case PhysicalType::UINT32: return static_cast<int64_t>(cv.template TryPayloadData<uint32_t>()[idx]);
+		default:                   return cv.template TryPayloadData<int64_t>()[idx];
+	}
+}
+
+static inline void
+AddInt64StateAt(uint8_t *row_ptr, uint32_t off, int64_t delta) noexcept
+{
+	int64_t v = 0;
+	std::memcpy(&v, row_ptr + off, sizeof(v));
+	v += delta;
+	std::memcpy(row_ptr + off, &v, sizeof(v));
+}
+
+static bool
+TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
+                                  TupleDataCollection *tdc,
+                                  const PipelineChunk &in)
+{
+	if (in.has_selection || in.count == 0 ||
+	    (!in.has_any_dictionary() && !in.has_any_constant()) ||
+	    DecimalAggInputMayHaveSpecial(layout, in))
+		return false;
+
+	const uint16_t n = in.count;
+	const TdcAggregateDesc *aggs = layout->aggregates();
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		if (!CanSingleStateFastAccumulate(aggs[a]))
+			return false;
+		if (aggs[a].kind != TdcAggKind::COUNT_STAR)
+		{
+			const ColumnVector *cv = in.try_col(aggs[a].src_col_idx);
+			if (cv == nullptr)
+				return false;
+			if (cv->is_dictionary() &&
+			    (cv->dict_size() == 0 ||
+			     cv->dict_size() > PIPELINE_DEFAULT_CHUNK_SIZE ||
+			     cv->dict_indices() == nullptr))
+				return false;
+		}
+	}
+
+	uint8_t *row_ptr = TupleDataCollectionGetRow(tdc, 0);
+	const void *cached_sel_hdr = nullptr;
+	uint16_t cached_dsize = 0;
+	uint16_t freq[PIPELINE_DEFAULT_CHUNK_SIZE];
+
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		const TdcAggregateDesc &agg = aggs[a];
+		if (agg.kind == TdcAggKind::COUNT_STAR)
+		{
+			AddInt64StateAt(row_ptr, agg.offset, static_cast<int64_t>(n));
+			continue;
+		}
+
+		const uint16_t slot = agg.src_col_idx;
+		const ColumnVector &cv = *in.try_col(slot);
+
+		if (cv.is_constant())
+		{
+			if (cv.ConstantIsNull())
+				continue;
+			const int64_t cnt = static_cast<int64_t>(n);
+			switch (agg.kind)
+			{
+				case TdcAggKind::COUNT_NONNULL:
+					AddInt64StateAt(row_ptr, agg.offset, cnt);
+					break;
+				case TdcAggKind::SUM_INT64:
+				{
+					const int64_t v = ReadConstantSignedInt64(cv, agg.input_phys);
+					AddInt64StateAt(row_ptr, agg.offset, v * cnt);
+					AddInt64StateAt(row_ptr, agg.offset + 8, cnt);
+					break;
+				}
+				case TdcAggKind::SUM_NUMERIC:
+				case TdcAggKind::AVG_NUMERIC:
+				{
+					const NumericWideInt v = ReadConstantWideInt(cv, agg.input_phys);
+					yaap::core::agg_kernels::DecimalAccum192 acc192{};
+					if (yaap::core::CanonicalBankType(agg.input_phys) != yaap::core::PhysicalType::INT128)
+					{
+						const int64_t v64 = ReadConstantSignedInt64(cv, agg.input_phys);
+						yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+							row_ptr + agg.offset,
+							static_cast<NumericWideInt>(v64) * static_cast<NumericWideInt>(cnt),
+							cnt);
+					}
+					else
+					{
+						for (uint16_t r = 0; r < n; ++r)
+							acc192.AddWide(v);
+						yaap::core::agg_kernels::DecimalSumStateOps::AddAccum192(
+							row_ptr + agg.offset, acc192, cnt);
+					}
+					break;
+				}
+				case TdcAggKind::MIN_INT64:
+				case TdcAggKind::MAX_INT64:
+					yaap::core::agg_kernels::Int64MinMaxOps::UpdateWithFlag(
+						row_ptr + agg.offset,
+						ReadConstantSignedInt64(cv, agg.input_phys),
+						agg.kind == TdcAggKind::MAX_INT64);
+					break;
+				case TdcAggKind::MIN_NUMERIC:
+				case TdcAggKind::MAX_NUMERIC:
+					yaap::core::agg_kernels::Int64MinMaxOps::UpdateSentinel(
+						row_ptr + agg.offset,
+						ReadConstantSignedInt64(cv, agg.input_phys),
+						agg.kind == TdcAggKind::MAX_NUMERIC);
+					break;
+				default:
+					break;
+			}
+			continue;
+		}
+
+		if (cv.is_dictionary())
+		{
+			const uint16_t dsize = cv.dict_size();
+			const void *sel_hdr = cv.sel_buf().header();
+			if (sel_hdr == nullptr || sel_hdr != cached_sel_hdr || dsize != cached_dsize)
+			{
+				const uint16_t *__restrict sel = cv.dict_indices();
+				std::memset(freq, 0, static_cast<size_t>(dsize) * sizeof(uint16_t));
+				for (uint16_t r = 0; r < n; ++r)
+				{
+					const uint16_t idx = sel[r];
+					if (unlikely(idx >= dsize))
+						return false;
+					++freq[idx];
+				}
+				cached_sel_hdr = sel_hdr;
+				cached_dsize = dsize;
+			}
+
+			const auto *d_vm = cv.try_validity();
+			const bool has_nulls = (d_vm != nullptr && !d_vm->all_valid);
+
+			switch (agg.kind)
+			{
+				case TdcAggKind::COUNT_NONNULL:
+				{
+					if (!has_nulls)
+					{
+						AddInt64StateAt(row_ptr, agg.offset, static_cast<int64_t>(n));
+					}
+					else
+					{
+						int64_t cnt = 0;
+						for (uint16_t d = 0; d < dsize; ++d)
+						{
+							if (freq[d] != 0 && !d_vm->row_is_null(d))
+								cnt += static_cast<int64_t>(freq[d]);
+						}
+						AddInt64StateAt(row_ptr, agg.offset, cnt);
+					}
+					break;
+				}
+				case TdcAggKind::SUM_INT64:
+				{
+					int64_t sum64 = 0;
+					int64_t cnt = 0;
+					for (uint16_t d = 0; d < dsize; ++d)
+					{
+						const uint16_t f = freq[d];
+						if (f == 0 || (has_nulls && d_vm->row_is_null(d)))
+							continue;
+						sum64 += ReadPayloadSignedInt64(cv, d, agg.input_phys) * static_cast<int64_t>(f);
+						cnt += static_cast<int64_t>(f);
+					}
+					if (cnt != 0)
+					{
+						AddInt64StateAt(row_ptr, agg.offset, sum64);
+						AddInt64StateAt(row_ptr, agg.offset + 8, cnt);
+					}
+					break;
+				}
+				case TdcAggKind::SUM_NUMERIC:
+				case TdcAggKind::AVG_NUMERIC:
+				{
+					int64_t cnt = 0;
+					if (yaap::core::CanonicalBankType(agg.input_phys) != yaap::core::PhysicalType::INT128)
+					{
+						NumericWideInt sum128 = 0;
+						for (uint16_t d = 0; d < dsize; ++d)
+						{
+							const uint16_t f = freq[d];
+							if (f == 0 || (has_nulls && d_vm->row_is_null(d)))
+								continue;
+							sum128 += static_cast<NumericWideInt>(ReadPayloadSignedInt64(cv, d, agg.input_phys)) *
+							          static_cast<NumericWideInt>(f);
+							cnt += static_cast<int64_t>(f);
+						}
+						if (cnt != 0)
+							yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+								row_ptr + agg.offset, sum128, cnt);
+					}
+					else
+					{
+						yaap::core::agg_kernels::DecimalAccum192 acc192{};
+						for (uint16_t d = 0; d < dsize; ++d)
+						{
+							const uint16_t f = freq[d];
+							if (f == 0 || (has_nulls && d_vm->row_is_null(d)))
+								continue;
+							const NumericWideInt v = cv.template TryPayloadData<NumericWideInt>()[d];
+							for (uint16_t k = 0; k < f; ++k)
+								acc192.AddWide(v);
+							cnt += static_cast<int64_t>(f);
+						}
+						if (cnt != 0)
+							yaap::core::agg_kernels::DecimalSumStateOps::AddAccum192(
+								row_ptr + agg.offset, acc192, cnt);
+					}
+					break;
+				}
+				case TdcAggKind::MIN_INT64:
+				case TdcAggKind::MAX_INT64:
+				case TdcAggKind::MIN_NUMERIC:
+				case TdcAggKind::MAX_NUMERIC:
+				{
+					const bool is_max = (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC);
+					bool have = false;
+					int64_t best = 0;
+					for (uint16_t d = 0; d < dsize; ++d)
+					{
+						if (freq[d] == 0 || (has_nulls && d_vm->row_is_null(d)))
+							continue;
+						const int64_t v = ReadPayloadSignedInt64(cv, d, agg.input_phys);
+						if (!have || (is_max ? (v > best) : (v < best)))
+						{
+							best = v;
+							have = true;
+						}
+					}
+					if (have)
+					{
+						if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MAX_INT64)
+							yaap::core::agg_kernels::Int64MinMaxOps::UpdateWithFlag(
+								row_ptr + agg.offset, best, is_max);
+						else
+							yaap::core::agg_kernels::Int64MinMaxOps::UpdateSentinel(
+								row_ptr + agg.offset, best, is_max);
+					}
+					break;
+				}
+				default:
+					break;
+			}
+			continue;
+		}
+
+		/* Flat column inside a mixed encoded/flat single-state batch. */
+		const auto *vm = cv.try_validity();
+		const bool has_nulls = (vm != nullptr && vm->has_any_null(n));
+		switch (agg.kind)
+		{
+			case TdcAggKind::COUNT_NONNULL:
+			{
+				if (!has_nulls)
+				{
+					AddInt64StateAt(row_ptr, agg.offset, static_cast<int64_t>(n));
+				}
+				else
+				{
+					int64_t cnt = 0;
+					for (uint16_t r = 0; r < n; ++r)
+						cnt += vm->row_is_valid(r) ? 1 : 0;
+					AddInt64StateAt(row_ptr, agg.offset, cnt);
+				}
+				break;
+			}
+			case TdcAggKind::SUM_INT64:
+			{
+				int64_t sum64 = 0;
+				int64_t cnt = 0;
+				for (uint16_t r = 0; r < n; ++r)
+				{
+					if (has_nulls && vm->row_is_null(r))
+						continue;
+					sum64 += ReadPayloadSignedInt64(cv, r, agg.input_phys);
+					++cnt;
+				}
+				if (cnt != 0)
+				{
+					AddInt64StateAt(row_ptr, agg.offset, sum64);
+					AddInt64StateAt(row_ptr, agg.offset + 8, cnt);
+				}
+				break;
+			}
+			case TdcAggKind::SUM_NUMERIC:
+			case TdcAggKind::AVG_NUMERIC:
+			{
+				int64_t cnt = 0;
+				if (yaap::core::CanonicalBankType(agg.input_phys) != yaap::core::PhysicalType::INT128)
+				{
+					NumericWideInt sum128 = 0;
+					for (uint16_t r = 0; r < n; ++r)
+					{
+						if (has_nulls && vm->row_is_null(r))
+							continue;
+						sum128 += static_cast<NumericWideInt>(ReadPayloadSignedInt64(cv, r, agg.input_phys));
+						++cnt;
+					}
+					if (cnt != 0)
+						yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
+							row_ptr + agg.offset, sum128, cnt);
+				}
+				else
+				{
+					yaap::core::agg_kernels::DecimalAccum192 acc192{};
+					const auto *vals128 = cv.template TryPayloadData<NumericWideInt>();
+					for (uint16_t r = 0; r < n; ++r)
+					{
+						if (has_nulls && vm->row_is_null(r))
+							continue;
+						acc192.AddWide(vals128[r]);
+						++cnt;
+					}
+					if (cnt != 0)
+						yaap::core::agg_kernels::DecimalSumStateOps::AddAccum192(
+							row_ptr + agg.offset, acc192, cnt);
+				}
+				break;
+			}
+			case TdcAggKind::MIN_INT64:
+			case TdcAggKind::MAX_INT64:
+			case TdcAggKind::MIN_NUMERIC:
+			case TdcAggKind::MAX_NUMERIC:
+			{
+				const bool is_max = (agg.kind == TdcAggKind::MAX_INT64 || agg.kind == TdcAggKind::MAX_NUMERIC);
+				bool have = false;
+				int64_t best = 0;
+				for (uint16_t r = 0; r < n; ++r)
+				{
+					if (has_nulls && vm->row_is_null(r))
+						continue;
+					const int64_t v = ReadPayloadSignedInt64(cv, r, agg.input_phys);
+					if (!have || (is_max ? (v > best) : (v < best)))
+					{
+						best = v;
+						have = true;
+					}
+				}
+				if (have)
+				{
+					if (agg.kind == TdcAggKind::MIN_INT64 || agg.kind == TdcAggKind::MAX_INT64)
+						yaap::core::agg_kernels::Int64MinMaxOps::UpdateWithFlag(
+							row_ptr + agg.offset, best, is_max);
+					else
+						yaap::core::agg_kernels::Int64MinMaxOps::UpdateSentinel(
+							row_ptr + agg.offset, best, is_max);
+				}
+				break;
+			}
+			default:
+				break;
+		}
+	}
+	return true;
+}
+
 static void
 SinkChunkSingleState(ExecCtx &ctx,
                      HashAggLocalSinkState &local,
@@ -280,6 +715,13 @@ SinkChunkSingleState(ExecCtx &ctx,
 		SyncSegmentUsed(ctx, part, tdc);
 		return;
 	}
+
+	if (TrySinkSingleStateEncodedFastPath(local.layout, tdc, in))
+	{
+		SyncSegmentUsed(ctx, part, tdc);
+		return;
+	}
+	MaterializeAggregateInputsIfEncoded(local.layout, in);
 
 	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> canonical_rows{};
 	std::array<uint16_t, PIPELINE_DEFAULT_CHUNK_SIZE> row_indices;
@@ -2191,7 +2633,6 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			in.materialize_constants();
 		return SinkChunkDistinctCountShared(ctx, local, global, in);
 	}
-	MaterializeAggregateInputsIfEncoded(local.layout, in);
 	if (pg_yaap_trace_hooks && local.layout->column_count == 0 && local.layout->aggregate_count > 0)
 		elog(LOG,
 		     "pg_yaap: HashAgg.SinkChunk in_count=%u partitions=%u",
@@ -2202,6 +2643,8 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 		SinkChunkSingleState(ctx, local, in);
 		return SinkResultType::NEED_MORE_INPUT;
 	}
+
+	MaterializeAggregateInputsIfEncoded(local.layout, in);
 
 	if (!in.has_selection &&
 		logical_n >= 32 &&

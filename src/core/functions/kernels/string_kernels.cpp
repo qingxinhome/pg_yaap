@@ -852,6 +852,28 @@ ConcatKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &step, c
 			: arena.StoreStringBytes(buf.data(), static_cast<uint32_t>(buf.size()));
 	};
 
+	if (ctx.active_rows_override == nullptr && !ctx.partial_selection &&
+	    ((arena.IsConstant(lhs_op.slot) && arena.ConstantIsNull(lhs_op.slot)) ||
+	     (arena.IsConstant(rhs_op.slot) && arena.ConstantIsNull(rhs_op.slot))))
+	{
+		arena.SetStringConstant(step.out.slot, "", 0, true);
+		return;
+	}
+
+	std::optional<FlatStringWriter> dict_writer;
+	if (TryEvalBinaryOnDictionaryDomain<EvalStringRef, EvalStringRef, EvalStringRef>(
+			ctx, batch, lhs_op, rhs_op, step.out,
+			[&](const EvalStringRef &lr, const EvalStringRef &rr) -> EvalStringRef {
+				if (!dict_writer)
+					dict_writer.emplace(arena, step.out.slot);
+				return eval_concat(&(*dict_writer), lr, rr);
+			}))
+	{
+		if (dict_writer)
+			dict_writer->Flush();
+		return;
+	}
+
 	const InputView<EvalStringRef> l = ExtractInputView<EvalStringRef>(arena, lhs_op, count);
 	const InputView<EvalStringRef> r = ExtractInputView<EvalStringRef>(arena, rhs_op, count);
 

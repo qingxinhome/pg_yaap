@@ -267,9 +267,28 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 		for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
 		{
 			const TdcAggregateDesc &agg = aggs[a];
-			if (agg.kind != TdcAggKind::COUNT_STAR)
-				materialize_slot(agg.src_col_idx);
-			materialize_slot(agg.src_col2_idx);
+			const auto in_bank = yaap::core::CanonicalBankType(agg.input_phys);
+			const bool dict_aware_agg =
+				agg.src_col2_idx == UINT16_MAX &&
+				agg.filter_col_idx == UINT16_MAX &&
+				(agg.kind == TdcAggKind::COUNT_STAR ||
+				 agg.kind == TdcAggKind::COUNT_NONNULL ||
+				 ((agg.kind == TdcAggKind::SUM_INT64 ||
+				   agg.kind == TdcAggKind::SUM_NUMERIC ||
+				   agg.kind == TdcAggKind::AVG_NUMERIC) &&
+				  (in_bank == yaap::core::PhysicalType::INT8 ||
+				   in_bank == yaap::core::PhysicalType::INT16 ||
+				   in_bank == yaap::core::PhysicalType::INT32 ||
+				   in_bank == yaap::core::PhysicalType::UINT32 ||
+				   in_bank == yaap::core::PhysicalType::INT64 ||
+				   (in_bank == yaap::core::PhysicalType::INT128 &&
+				    agg.kind != TdcAggKind::SUM_INT64))));
+			if (!dict_aware_agg)
+			{
+				if (agg.kind != TdcAggKind::COUNT_STAR)
+					materialize_slot(agg.src_col_idx);
+				materialize_slot(agg.src_col2_idx);
+			}
 		}
 	}
 
