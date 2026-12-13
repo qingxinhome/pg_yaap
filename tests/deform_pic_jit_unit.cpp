@@ -38,47 +38,81 @@ struct MockObjCache {
 			return static_cast<size_t>(k.hash ^ (static_cast<uint64_t>(k.kind) * 0x9e3779b97f4a7c15ULL));
 		}
 	};
+	struct Entry {
+		std::vector<uint8_t> key_bytes;
+		std::vector<uint8_t> obj_bytes;
+	};
 
-	std::unordered_map<Key, std::vector<uint8_t>, KeyHash> map;
+	std::unordered_map<Key, std::vector<Entry>, KeyHash> buckets;
 	uint64_t hits = 0;
 	uint64_t misses = 0;
 	uint64_t stores = 0;
+	uint64_t collision_rejects = 0;
 };
 
 static bool
 MockCacheLookup(void *ctx,
 				uint64_t key_hash,
 				uint32_t kind_tag,
+				const void *key_data,
+				size_t key_len,
 				const void **out_bytes,
 				size_t *out_len,
 				void **out_lease)
 {
 	auto *c = static_cast<MockObjCache *>(ctx);
-	auto it = c->map.find(MockObjCache::Key{key_hash, kind_tag});
-	if (it == c->map.end())
+	auto it = c->buckets.find(MockObjCache::Key{key_hash, kind_tag});
+	if (it == c->buckets.end())
 	{
 		++c->misses;
 		return false;
 	}
-	++c->hits;
-	uint8_t *copy = static_cast<uint8_t *>(std::malloc(it->second.size()));
-	std::memcpy(copy, it->second.data(), it->second.size());
-	*out_bytes = copy;
-	*out_len = it->second.size();
-	*out_lease = copy;
-	return true;
+	for (const auto &entry : it->second)
+	{
+		if (entry.key_bytes.size() == key_len &&
+			(key_len == 0 || std::memcmp(entry.key_bytes.data(), key_data, key_len) == 0))
+		{
+			++c->hits;
+			uint8_t *copy = static_cast<uint8_t *>(std::malloc(entry.obj_bytes.size()));
+			std::memcpy(copy, entry.obj_bytes.data(), entry.obj_bytes.size());
+			*out_bytes = copy;
+			*out_len = entry.obj_bytes.size();
+			*out_lease = copy;
+			return true;
+		}
+		++c->collision_rejects;
+	}
+	++c->misses;
+	return false;
 }
 
 static void
 MockCacheStore(void *ctx,
 			   uint64_t key_hash,
 			   uint32_t kind_tag,
+			   const void *key_data,
+			   size_t key_len,
 			   const void *bytes,
 			   size_t len)
 {
 	auto *c = static_cast<MockObjCache *>(ctx);
-	const auto *p = static_cast<const uint8_t *>(bytes);
-	c->map[MockObjCache::Key{key_hash, kind_tag}] = std::vector<uint8_t>(p, p + len);
+	const auto *kp = static_cast<const uint8_t *>(key_data);
+	const auto *op = static_cast<const uint8_t *>(bytes);
+	auto &vec = c->buckets[MockObjCache::Key{key_hash, kind_tag}];
+	for (auto &e : vec)
+	{
+		if (e.key_bytes.size() == key_len &&
+			(key_len == 0 || std::memcmp(e.key_bytes.data(), kp, key_len) == 0))
+		{
+			e.obj_bytes.assign(op, op + len);
+			++c->stores;
+			return;
+		}
+	}
+	vec.push_back(MockObjCache::Entry{
+		std::vector<uint8_t>(kp, kp + key_len),
+		std::vector<uint8_t>(op, op + len)
+	});
 	++c->stores;
 }
 
@@ -281,6 +315,7 @@ TestPicObjCacheRelocationAndInlineFastPaths(const YaapJitProviderVTable &vt)
 	req.last_att_index = 6;
 	req.want_batch = true;
 	req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+	req.bypass_obj_cache = false;
 
 	/* 1. Cold compile with Helper Table A */
 	char err[512] = {0};
@@ -396,16 +431,94 @@ TestPicObjCacheRelocationAndInlineFastPaths(const YaapJitProviderVTable &vt)
 		  vm[4].row_is_null(3) && vm[5].row_is_null(3),
 		  "Row 2 trailing missing attributes (maxatt < natts) marked NULL");
 
+	/* 3. Duplicate compile inside the SAME live LLJIT instance (no shutdown!)
+	 *    must hit in-process refcount without ORC duplicate-symbol error. */
+	YaapJitCompileResult dup{};
+	Check(vt.compile_deform(&req, &dup, err, sizeof(err)),
+		  "Same-LLJIT duplicate compile_deform succeeds via active module refcount");
+	Check(dup.obj_cache_hit && dup.scalar_fn == warm.scalar_fn && dup.batch_fn == warm.batch_fn,
+		  "Duplicate handle shares live relocated symbol addresses");
+
+	/* Releasing first handle must keep the underlying ORC ResourceTracker alive for dup! */
 	vt.release_context(warm.context);
+	YaapJitEngineStats mid_stats{};
+	vt.get_engine_stats(&mid_stats);
+	Check(mid_stats.live_tracked_modules == 1,
+		  "ORC ResourceTracker stays live while second refcounted handle is held");
+
+	col0[1] = 0;
+	reinterpret_cast<BatchFn>(dup.batch_fn)(hdrs, 1, col_data, col_val, /*base_row_idx=*/1, nullptr);
+	Check(col0[1] == 42, "Second refcounted handle remains executable after first handle release");
+
+	/* 4. bypass_obj_cache = true compiles isolated serial symbols without touching cache */
+	const uint64_t stores_before_bypass = cache.stores;
+	const uint64_t hits_before_bypass = cache.hits;
+	YaapJitCompileRequest bypass_req = req;
+	bypass_req.bypass_obj_cache = true;
+	YaapJitCompileResult bypassed{};
+	Check(vt.compile_deform(&bypass_req, &bypassed, err, sizeof(err)),
+		  "bypass_obj_cache compile succeeds alongside active cached deformer");
+	Check(!bypassed.obj_cache_hit &&
+		  cache.stores == stores_before_bypass &&
+		  cache.hits == hits_before_bypass,
+		  "bypass_obj_cache does not consult or mutate object cache");
+	vt.release_context(bypassed.context);
+	vt.release_context(dup.context);
+
+	/* 5. Forced hash-collision guard in object cache + request/helper validation */
+	for (auto &kv : cache.buckets)
+	{
+		/* Inject a bogus descriptor entry under the existing bucket hash to verify
+		 * byte-exact key_data verification rejects non-matching descriptors. */
+		kv.second.insert(kv.second.begin(), MockObjCache::Entry{
+			std::vector<uint8_t>{0xDE, 0xAD, 0xBE, 0xEF},
+			std::vector<uint8_t>{0x00}
+		});
+	}
+	YaapJitCompileResult after_collision{};
+	Check(vt.compile_deform(&req, &after_collision, err, sizeof(err)) &&
+		  after_collision.obj_cache_hit &&
+		  cache.collision_rejects >= 1,
+		  "Exact descriptor key verification skips colliding cache entry and finds true match");
+	vt.release_context(after_collision.context);
+
+	/* Preceding non-target cstring column (attlen == -2 at att 1, targets at 0 and 2) must be rejected */
+	const YaapJitAttMeta bad_cstr_atts[3] = {
+		{4,  4, 0, 0},
+		{-2, 1, 1, 0}, /* unprojected cstring */
+		{8,  8, 0, 0},
+	};
+	const YaapJitTargetMeta bad_cstr_targets[2] = {
+		{0, 0, YAAP_JIT_DECODE_INT32, 0, 0, 0, 0},
+		{2, 1, YAAP_JIT_DECODE_INT64, 0, 0, 0, 0},
+	};
+	YaapJitCompileRequest bad_cstr_req = req;
+	bad_cstr_req.atts = bad_cstr_atts;
+	bad_cstr_req.natts = 3;
+	bad_cstr_req.targets = bad_cstr_targets;
+	bad_cstr_req.ntargets = 2;
+	bad_cstr_req.last_att_index = 2;
+	YaapJitCompileResult bad_res{};
+	Check(!vt.compile_deform(&bad_cstr_req, &bad_res, err, sizeof(err)),
+		  "Preceding unprojected cstring attribute (attlen == -2) is rejected cleanly");
+
+	/* Null helper function pointer must be rejected before mutating bound helpers */
+	YaapJitRuntimeHelpers bad_helpers = kHelpersB;
+	bad_helpers.varsize_any = nullptr;
+	YaapJitCompileRequest bad_hlp_req = req;
+	bad_hlp_req.helpers = &bad_helpers;
+	Check(!vt.compile_deform(&bad_hlp_req, &bad_res, err, sizeof(err)),
+		  "Null runtime helper pointer is rejected cleanly");
+
 	vt.set_object_cache_callbacks(nullptr);
 
 	YaapJitEngineStats stats{};
 	vt.get_engine_stats(&stats);
 	Check(stats.live_tracked_modules == 0 &&
-		  stats.evicted_modules == 2 &&
-		  stats.object_cache_hits == 1 &&
+		  stats.evicted_modules == 4 &&
+		  stats.object_cache_hits == 3 &&
 		  stats.object_cache_stores == 1,
-		  "ORC ResourceTracker released cold + warm modules with zero live module leaks");
+		  "ORC ResourceTracker released all modules with zero live module leaks");
 }
 
 static void
@@ -464,6 +577,11 @@ TestPaddingImmuneRequestHashing()
 	req_b = req_a;
 	req_b.layout = lb; req_b.atts = ab; req_b.targets = tb;
 
+	uint8_t ser_a[256]{}, ser_b[256]{};
+	const size_t len_a = yaap_jit_serialize_deform_request(&req_a, ser_a, sizeof(ser_a));
+	const size_t len_b = yaap_jit_serialize_deform_request(&req_b, ser_b, sizeof(ser_b));
+	Check(len_a > 0 && len_a == len_b && std::memcmp(ser_a, ser_b, len_a) == 0,
+		  "yaap_jit_serialize_deform_request ignores dirty alignment padding bytes");
 	Check(yaap_jit_hash_deform_request(&req_a) == yaap_jit_hash_deform_request(&req_b),
 		  "yaap_jit_hash_deform_request ignores dirty alignment padding bytes");
 }
@@ -488,7 +606,7 @@ main(int argc, char **argv)
 	char err[512] = {0};
 	YaapJitProviderVTable vt{};
 	Check(init_fn(&vt, err, sizeof(err)) && vt.abi_version == YAAP_JIT_PROVIDER_ABI_VERSION,
-		  "YaapJitProviderInit succeeded with ABI v2");
+		  "YaapJitProviderInit succeeded with ABI v3");
 
 	TestPaddingImmuneRequestHashing();
 	TestPicObjCacheRelocationAndInlineFastPaths(vt);

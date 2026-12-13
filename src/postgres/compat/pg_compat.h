@@ -54,8 +54,12 @@ pg_yaap_compat_init_runtime_dsa_tranche(void *ptr)
 static inline int
 pg_yaap_compat_runtime_dsa_tranche_id(void)
 {
+	static int cached_tranche_id = 0;
 	bool found;
 	int *tranche_id;
+
+	if (cached_tranche_id > 0)
+		return cached_tranche_id;
 
 	tranche_id = (int *) GetNamedDSMSegment("pg_yaap_runtime_dsa_tranche_id",
 											sizeof(int),
@@ -64,7 +68,8 @@ pg_yaap_compat_runtime_dsa_tranche_id(void)
 #if PG_VERSION_NUM < 190000
 	LWLockRegisterTranche(*tranche_id, "pg_yaap_runtime_dsa");
 #endif
-	return *tranche_id;
+	cached_tranche_id = *tranche_id;
+	return cached_tranche_id;
 }
 
 #if PG_VERSION_NUM >= 190000
@@ -89,8 +94,12 @@ pg_yaap_compat_init_jit_shm_cache_tranche(void *ptr)
 static inline int
 pg_yaap_compat_jit_shm_cache_tranche_id(void)
 {
+	static int cached_tranche_id = 0;
 	bool found;
 	int *tranche_id;
+
+	if (cached_tranche_id > 0)
+		return cached_tranche_id;
 
 	tranche_id = (int *) GetNamedDSMSegment("pg_yaap_jit_obj_cache_tranche_id",
 											sizeof(int),
@@ -99,7 +108,8 @@ pg_yaap_compat_jit_shm_cache_tranche_id(void)
 #if PG_VERSION_NUM < 190000
 	LWLockRegisterTranche(*tranche_id, "pg_yaap_jit_obj_cache");
 #endif
-	return *tranche_id;
+	cached_tranche_id = *tranche_id;
+	return cached_tranche_id;
 }
 
 typedef void (*PgYaapNamedDsmInitFn)(void *ptr);

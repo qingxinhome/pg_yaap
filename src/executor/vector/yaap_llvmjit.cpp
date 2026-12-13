@@ -9,6 +9,7 @@
 #include <llvm-c/Transforms/PassBuilder.h>
 #include <llvm/Config/llvm-config.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -82,6 +83,21 @@ yaap_df_hlp_varsize_any(const void *ptr)
 	return g_bound_deform_helpers.varsize_any(ptr);
 }
 
+struct SharedOrcModuleEntry {
+	LLVMOrcResourceTrackerRef rt = nullptr;
+	uint64_t generation = 0;
+	uint64_t key_hash = 0;
+	std::vector<uint8_t> key_bytes;
+	uint64_t scalar_addr = 0;
+	uint64_t batch_addr = 0;
+	uint32_t refcount = 1;
+	bool uses_hash_sym = false;
+};
+
+struct YaapOrcModuleHandle {
+	SharedOrcModuleEntry *entry = nullptr;
+};
+
 struct SingletonEngineState {
 	bool initialized = false;
 	bool native_target_ready = false;
@@ -95,6 +111,7 @@ struct SingletonEngineState {
 	LLVMTargetMachineRef pass_tm_o1 = nullptr;
 	LLVMTargetMachineRef pass_tm_default = nullptr;
 	LLVMTargetMachineRef pass_tm_aggressive = nullptr;
+	std::vector<SharedOrcModuleEntry *> active_modules;
 
 	uint64_t lljit_init_count = 0;
 	uint64_t total_modules_compiled = 0;
@@ -102,11 +119,6 @@ struct SingletonEngineState {
 	uint64_t evicted_modules = 0;
 	uint64_t object_cache_hits = 0;
 	uint64_t object_cache_stores = 0;
-};
-
-struct YaapOrcModuleHandle {
-	LLVMOrcResourceTrackerRef rt = nullptr;
-	uint64_t generation = 0;
 };
 
 static std::mutex g_engine_mu;
@@ -1692,32 +1704,56 @@ yaap_llvmjit_release_context(void *raw_ctx)
 	auto *handle = static_cast<YaapOrcModuleHandle *>(raw_ctx);
 	if (handle == nullptr)
 		return;
-	{
-		std::lock_guard<std::mutex> lock(g_engine_mu);
-		if (handle->rt != nullptr)
-		{
-			if (g_engine.initialized &&
-				g_engine.lljit != nullptr &&
-				handle->generation == g_engine.generation)
-			{
-				LLVMErrorRef err = LLVMOrcResourceTrackerRemove(handle->rt);
-				if (err != nullptr)
-					LLVMConsumeError(err);
-				if (g_engine.live_tracked_modules > 0)
-					--g_engine.live_tracked_modules;
-				++g_engine.evicted_modules;
-			}
-			LLVMOrcReleaseResourceTracker(handle->rt);
-			handle->rt = nullptr;
-		}
-	}
+	SharedOrcModuleEntry *entry = handle->entry;
+	handle->entry = nullptr;
 	delete handle;
+	if (entry == nullptr)
+		return;
+
+	std::lock_guard<std::mutex> lock(g_engine_mu);
+	if (entry->refcount > 0)
+		--entry->refcount;
+	if (entry->refcount > 0)
+		return;
+
+	auto it = std::find(g_engine.active_modules.begin(),
+						g_engine.active_modules.end(),
+						entry);
+	if (it != g_engine.active_modules.end())
+		g_engine.active_modules.erase(it);
+
+	if (entry->rt != nullptr)
+	{
+		if (g_engine.initialized &&
+			g_engine.lljit != nullptr &&
+			entry->generation == g_engine.generation)
+		{
+			LLVMErrorRef err = LLVMOrcResourceTrackerRemove(entry->rt);
+			if (err != nullptr)
+				LLVMConsumeError(err);
+			if (g_engine.live_tracked_modules > 0)
+				--g_engine.live_tracked_modules;
+			++g_engine.evicted_modules;
+		}
+		LLVMOrcReleaseResourceTracker(entry->rt);
+		entry->rt = nullptr;
+	}
+	delete entry;
 }
 
 static void
 yaap_llvmjit_shutdown()
 {
 	std::lock_guard<std::mutex> lock(g_engine_mu);
+	for (SharedOrcModuleEntry *entry : g_engine.active_modules)
+	{
+		if (entry != nullptr && entry->rt != nullptr)
+		{
+			LLVMOrcReleaseResourceTracker(entry->rt);
+			entry->rt = nullptr;
+		}
+	}
+	g_engine.active_modules.clear();
 	if (g_engine.pass_tm_fast != nullptr)
 	{
 		LLVMDisposeTargetMachine(g_engine.pass_tm_fast);
@@ -1775,12 +1811,115 @@ yaap_llvmjit_set_object_cache_callbacks(const YaapJitObjCacheCallbacks *cbs)
 		g_obj_cache_cbs = *cbs;
 }
 
+static std::vector<uint8_t>
+build_canonical_deform_key_locked(const YaapJitCompileRequest *req, uint64_t *out_hash)
+{
+	const size_t req_bytes = yaap_jit_serialize_deform_request(req, nullptr, 0);
+	const size_t env_bytes =
+		g_engine.triple.size() + 1u + g_engine.cpu.size() + 1u + g_engine.features.size() + 1u;
+	std::vector<uint8_t> key(req_bytes + env_bytes, 0);
+	if (req_bytes > 0)
+		(void) yaap_jit_serialize_deform_request(req, key.data(), req_bytes);
+	size_t pos = req_bytes;
+	if (!g_engine.triple.empty())
+	{
+		std::memcpy(key.data() + pos, g_engine.triple.data(), g_engine.triple.size());
+		pos += g_engine.triple.size();
+	}
+	key[pos++] = 0;
+	if (!g_engine.cpu.empty())
+	{
+		std::memcpy(key.data() + pos, g_engine.cpu.data(), g_engine.cpu.size());
+		pos += g_engine.cpu.size();
+	}
+	key[pos++] = 0;
+	if (!g_engine.features.empty())
+	{
+		std::memcpy(key.data() + pos, g_engine.features.data(), g_engine.features.size());
+		pos += g_engine.features.size();
+	}
+	key[pos++] = 0;
+	if (out_hash != nullptr)
+		*out_hash = yaap_jit_hash_bytes_seeded(key.data(), key.size(), 0x594141504A495433ULL);
+	return key;
+}
+
+static bool
+validate_deform_request_and_helpers(const YaapJitCompileRequest *req, std::string *out_err)
+{
+	const YaapJitRuntimeHelpers *h = req->helpers;
+	if (h->store_numeric64_fast == nullptr ||
+		h->store_numeric64_scaled == nullptr ||
+		h->store_numeric128_scaled == nullptr ||
+		h->store_stringref_owned == nullptr ||
+		h->store_nameref_owned == nullptr ||
+		h->store_fixed_bytes == nullptr ||
+		h->store_bpchar1_uint8 == nullptr ||
+		h->varsize_any == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = "JIT runtime helper table contains null function pointer";
+		return false;
+	}
+	if (req->ntargets <= 0 || req->targets == nullptr)
+	{
+		if (out_err != nullptr)
+			*out_err = "deform request has no target columns";
+		return false;
+	}
+	if (req->last_att_index < -1)
+	{
+		if (out_err != nullptr)
+			*out_err = "deform request has invalid last_att_index";
+		return false;
+	}
+	if (req->last_att_index >= 0)
+	{
+		if (req->atts == nullptr || req->natts <= req->last_att_index)
+		{
+			if (out_err != nullptr)
+				*out_err = "deform request attribute metadata shorter than last_att_index";
+			return false;
+		}
+		for (int32_t a = 0; a <= req->last_att_index; ++a)
+		{
+			const int16_t len = req->atts[a].attlen;
+			if (len != -1 && len <= 0)
+			{
+				if (out_err != nullptr)
+					*out_err = "cstring or invalid-length attributes are not supported by deform JIT";
+				return false;
+			}
+		}
+	}
+	for (int32_t i = 0; i < req->ntargets; ++i)
+	{
+		const int16_t att_idx = req->targets[i].att_index;
+		if (att_idx < 0 || att_idx > req->last_att_index)
+		{
+			if (out_err != nullptr)
+				*out_err = "deform target att_index out of bounds";
+			return false;
+		}
+		if (i > 0 && req->targets[i - 1].att_index > att_idx)
+		{
+			if (out_err != nullptr)
+				*out_err = "deform targets must be sorted by att_index";
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool
 link_object_buffer_locked(LLVMMemoryBufferRef obj_buf,
 						  const char *sym0_name,
 						  uint64_t *out_sym0_addr,
 						  const char *sym1_name,
 						  uint64_t *out_sym1_addr,
+						  uint64_t key_hash,
+						  std::vector<uint8_t> &&key_bytes,
+						  bool uses_hash_sym,
 						  YaapOrcModuleHandle **out_handle,
 						  std::string *out_err)
 {
@@ -1815,6 +1954,7 @@ link_object_buffer_locked(LLVMMemoryBufferRef obj_buf,
 	}
 	*out_sym0_addr = static_cast<uint64_t>(addr0);
 
+	uint64_t resolved_sym1 = 0;
 	if (sym1_name != nullptr && out_sym1_addr != nullptr)
 	{
 		LLVMOrcExecutorAddress addr1 = 0;
@@ -1829,13 +1969,24 @@ link_object_buffer_locked(LLVMMemoryBufferRef obj_buf,
 				*out_err = "secondary JIT symbol lookup failed";
 			return false;
 		}
-		*out_sym1_addr = static_cast<uint64_t>(addr1);
+		resolved_sym1 = static_cast<uint64_t>(addr1);
+		*out_sym1_addr = resolved_sym1;
 	}
 
-	auto *handle = new YaapOrcModuleHandle();
-	handle->rt = rt;
-	handle->generation = g_engine.generation;
+	auto *entry = new SharedOrcModuleEntry();
+	entry->rt = rt;
+	entry->generation = g_engine.generation;
+	entry->key_hash = key_hash;
+	entry->key_bytes = std::move(key_bytes);
+	entry->scalar_addr = static_cast<uint64_t>(addr0);
+	entry->batch_addr = resolved_sym1;
+	entry->refcount = 1;
+	entry->uses_hash_sym = uses_hash_sym;
+	g_engine.active_modules.push_back(entry);
 	++g_engine.live_tracked_modules;
+
+	auto *handle = new YaapOrcModuleHandle();
+	handle->entry = entry;
 	*out_handle = handle;
 	return true;
 }
@@ -1844,6 +1995,7 @@ link_object_buffer_locked(LLVMMemoryBufferRef obj_buf,
 static int
 try_load_from_obj_cache_locked(uint64_t key_hash,
 							   uint32_t kind_tag,
+							   const std::vector<uint8_t> &key_bytes,
 							   const char *sym0_name,
 							   uint64_t *out_sym0_addr,
 							   const char *sym1_name,
@@ -1857,8 +2009,14 @@ try_load_from_obj_cache_locked(uint64_t key_hash,
 	const void *bytes = nullptr;
 	size_t len = 0;
 	void *lease = nullptr;
-	if (!g_obj_cache_cbs.lookup(g_obj_cache_cbs.user_ctx, key_hash, kind_tag,
-								&bytes, &len, &lease))
+	if (!g_obj_cache_cbs.lookup(g_obj_cache_cbs.user_ctx,
+								key_hash,
+								kind_tag,
+								key_bytes.data(),
+								key_bytes.size(),
+								&bytes,
+								&len,
+								&lease))
 		return 0;
 
 	const auto t_link_start = std::chrono::steady_clock::now();
@@ -1873,8 +2031,17 @@ try_load_from_obj_cache_locked(uint64_t key_hash,
 			*out_err = "failed to copy cached PIC object buffer";
 		return -1;
 	}
-	if (!link_object_buffer_locked(obj_buf, sym0_name, out_sym0_addr,
-								   sym1_name, out_sym1_addr, out_handle, out_err))
+	std::vector<uint8_t> key_copy = key_bytes;
+	if (!link_object_buffer_locked(obj_buf,
+								   sym0_name,
+								   out_sym0_addr,
+								   sym1_name,
+								   out_sym1_addr,
+								   key_hash,
+								   std::move(key_copy),
+								   /*uses_hash_sym=*/true,
+								   out_handle,
+								   out_err))
 		return -1;
 
 	const auto t_link_end = std::chrono::steady_clock::now();
@@ -1885,10 +2052,18 @@ try_load_from_obj_cache_locked(uint64_t key_hash,
 }
 
 static inline void
-abort_obj_cache_compile_if_active(uint64_t key_hash, uint32_t kind_tag)
+abort_obj_cache_compile_if_active(uint64_t key_hash,
+								  uint32_t kind_tag,
+								  const std::vector<uint8_t> &key_bytes)
 {
 	if (kind_tag != 0 && g_obj_cache_cbs.abort_compile != nullptr)
-		g_obj_cache_cbs.abort_compile(g_obj_cache_cbs.user_ctx, key_hash, kind_tag);
+	{
+		g_obj_cache_cbs.abort_compile(g_obj_cache_cbs.user_ctx,
+									  key_hash,
+									  kind_tag,
+									  key_bytes.data(),
+									  key_bytes.size());
+	}
 }
 
 static bool
@@ -1904,7 +2079,9 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 								uint64_t *out_codegen_ns,
 								std::string *out_err,
 								uint64_t cache_key_hash,
-								uint32_t cache_kind_tag)
+								uint32_t cache_kind_tag,
+								std::vector<uint8_t> &&cache_key_bytes,
+								bool uses_hash_sym)
 {
 	const uint8_t eff_tier = resolve_effective_opt_tier(opt_tier);
 	const auto t_opt_start = std::chrono::steady_clock::now();
@@ -1914,7 +2091,7 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 	{
 		LLVMDisposeModule(mod);
 		LLVMOrcDisposeThreadSafeContext(tsc);
-		abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag);
+		abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
 		if (out_err != nullptr)
 			*out_err = "persistent PIC TargetMachine unavailable";
 		return false;
@@ -1926,7 +2103,7 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 		LLVMDisposePassBuilderOptions(opts);
 		if (consume_llvm_error(pass_err, out_err))
 		{
-			abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag);
+			abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
 			LLVMDisposeModule(mod);
 			LLVMOrcDisposeThreadSafeContext(tsc);
 			return false;
@@ -1953,7 +2130,7 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 			*out_err = (emit_err != nullptr) ? emit_err : "LLVMTargetMachineEmitToMemoryBuffer failed";
 		if (emit_err != nullptr)
 			LLVMDisposeMessage(emit_err);
-		abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag);
+		abort_obj_cache_compile_if_active(cache_key_hash, cache_kind_tag, cache_key_bytes);
 		LLVMDisposeModule(mod);
 		LLVMOrcDisposeThreadSafeContext(tsc);
 		return false;
@@ -1971,14 +2148,27 @@ optimize_and_link_module_locked(LLVMModuleRef mod,
 		const size_t obj_len = LLVMGetBufferSize(obj_buf);
 		if (obj_bytes != nullptr && obj_len > 0)
 		{
-			g_obj_cache_cbs.store(g_obj_cache_cbs.user_ctx, cache_key_hash, cache_kind_tag,
-								  obj_bytes, obj_len);
+			g_obj_cache_cbs.store(g_obj_cache_cbs.user_ctx,
+								  cache_key_hash,
+								  cache_kind_tag,
+								  cache_key_bytes.data(),
+								  cache_key_bytes.size(),
+								  obj_bytes,
+								  obj_len);
 			++g_engine.object_cache_stores;
 		}
 	}
 
-	if (!link_object_buffer_locked(obj_buf, sym0_name, out_sym0_addr,
-								   sym1_name, out_sym1_addr, out_handle, out_err))
+	if (!link_object_buffer_locked(obj_buf,
+								   sym0_name,
+								   out_sym0_addr,
+								   sym1_name,
+								   out_sym1_addr,
+								   cache_key_hash,
+								   std::move(cache_key_bytes),
+								   uses_hash_sym,
+								   out_handle,
+								   out_err))
 		return false;
 
 	const auto t_cg_end = std::chrono::steady_clock::now();
@@ -2004,6 +2194,12 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 		write_err(err_buf, err_buf_len, "yaap_llvmjit ABI version mismatch");
 		return false;
 	}
+	std::string validation_err;
+	if (!validate_deform_request_and_helpers(req, &validation_err))
+	{
+		write_err(err_buf, err_buf_len, validation_err.c_str());
+		return false;
+	}
 
 	std::memset(out, 0, sizeof(*out));
 	const auto t_start = std::chrono::steady_clock::now();
@@ -2021,8 +2217,42 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 	YaapJitCompileRequest norm_req = *req;
 	norm_req.opt_tier = resolve_effective_opt_tier(req->opt_tier);
 
-	const bool use_obj_cache = (g_obj_cache_cbs.lookup != nullptr);
-	const uint64_t key_hash = use_obj_cache ? yaap_jit_hash_deform_request(&norm_req) : 0ULL;
+	bool use_obj_cache = !norm_req.bypass_obj_cache && (g_obj_cache_cbs.lookup != nullptr);
+	uint64_t key_hash = 0ULL;
+	std::vector<uint8_t> key_bytes;
+	if (use_obj_cache)
+	{
+		key_bytes = build_canonical_deform_key_locked(&norm_req, &key_hash);
+		for (SharedOrcModuleEntry *entry : g_engine.active_modules)
+		{
+			if (entry == nullptr || !entry->uses_hash_sym || entry->key_hash != key_hash)
+				continue;
+			if (entry->key_bytes == key_bytes)
+			{
+				/* Identical deformer already linked in MainJITDylib: retain refcount. */
+				++entry->refcount;
+				++g_engine.object_cache_hits;
+				auto *dup_handle = new YaapOrcModuleHandle();
+				dup_handle->entry = entry;
+				const auto t_end = std::chrono::steady_clock::now();
+				out->context = dup_handle;
+				out->scalar_fn = reinterpret_cast<void *>(static_cast<uintptr_t>(entry->scalar_addr));
+				out->batch_fn = norm_req.want_batch
+					? reinterpret_cast<void *>(static_cast<uintptr_t>(entry->batch_addr))
+					: nullptr;
+				out->compile_ns = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+				out->engine_init_ns = init_ns;
+				out->obj_cache_hit = true;
+				return true;
+			}
+			/* Rare 64-bit hash collision with a distinct live module in MainJITDylib:
+			 * fall back to unique serial symbol naming to prevent duplicate symbol error. */
+			use_obj_cache = false;
+			break;
+		}
+	}
+
 	char funcname[128];
 	char inner_funcname[144];
 	char batch_funcname[128];
@@ -2037,11 +2267,16 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 		uint64_t s_addr = 0, b_addr = 0, link_ns = 0;
 		YaapOrcModuleHandle *hit_handle = nullptr;
 		int hit = try_load_from_obj_cache_locked(
-			key_hash, YAAP_JIT_OBJ_DEFORM,
-			funcname, &s_addr,
+			key_hash,
+			YAAP_JIT_OBJ_DEFORM,
+			key_bytes,
+			funcname,
+			&s_addr,
 			norm_req.want_batch ? batch_funcname : nullptr,
 			norm_req.want_batch ? &b_addr : nullptr,
-			&hit_handle, &link_ns, &llvm_err);
+			&hit_handle,
+			&link_ns,
+			&llvm_err);
 		if (hit == 1)
 		{
 			const auto t_end = std::chrono::steady_clock::now();
@@ -2079,7 +2314,9 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 	LLVMContextRef lc = nullptr;
 	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
 	{
-		abort_obj_cache_compile_if_active(key_hash, use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u);
+		abort_obj_cache_compile_if_active(key_hash,
+										  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										  key_bytes);
 		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
 		return false;
 	}
@@ -2098,7 +2335,9 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 		compile_deform_to_datachunk(mod, &norm_req, type_sizet, type_heap_tuple_header, body_name);
 	if (v_body_fn == nullptr)
 	{
-		abort_obj_cache_compile_if_active(key_hash, use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u);
+		abort_obj_cache_compile_if_active(key_hash,
+										  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										  key_bytes);
 		LLVMDisposeModule(mod);
 		LLVMOrcDisposeThreadSafeContext(tsc);
 		write_err(err_buf, err_buf_len, "failed to build LLVM deform IR");
@@ -2115,7 +2354,9 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 			compile_deform_batch_wrapper(mod, type_heap_tuple_header, v_body_fn, batch_funcname);
 		if (v_batch_fn == nullptr)
 		{
-			abort_obj_cache_compile_if_active(key_hash, use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u);
+			abort_obj_cache_compile_if_active(key_hash,
+											  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+											  key_bytes);
 			LLVMDisposeModule(mod);
 			LLVMOrcDisposeThreadSafeContext(tsc);
 			write_err(err_buf, err_buf_len, "failed to build LLVM deform batch wrapper IR");
@@ -2170,7 +2411,9 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 										 &codegen_ns,
 										 &llvm_err,
 										 key_hash,
-										 use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u))
+										 use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										 std::move(key_bytes),
+										 use_obj_cache))
 	{
 		write_err(err_buf, err_buf_len, llvm_err.c_str());
 		return false;

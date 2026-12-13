@@ -555,6 +555,16 @@ pg_yaap_jit_deform_supported(TupleDesc desc,
 			*failure_reason = "deform program references attribute outside tuple descriptor";
 		return false;
 	}
+	for (int att_index = 0; att_index <= program->last_att_index; ++att_index)
+	{
+		CompactAttribute *att = TupleDescCompactAttr(desc, att_index);
+		if (att->attlen == -2 || att->attlen < -1 || att->attlen == 0)
+		{
+			if (failure_reason != nullptr)
+				*failure_reason = "cstring or invalid-length attributes are not supported by deform JIT";
+			return false;
+		}
+	}
 	for (int i = 0; i < program->ntargets; i++)
 	{
 		const DeformTarget &target = program->targets[i];
@@ -694,6 +704,9 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 		}
 	}
 
+	if (use_cache)
+		pg_yaap_jit_shm_cache_preattach();
+
 	YaapJitCompileRequest req{};
 	req.abi_version = YAAP_JIT_PROVIDER_ABI_VERSION;
 	req.layout = &kLayoutInfo;
@@ -705,17 +718,14 @@ pg_yaap_try_compile_jit_deform_to_datachunk(TupleDesc desc,
 	req.last_att_index = program->last_att_index;
 	req.want_batch = want_batch;
 	req.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+	req.bypass_obj_cache = !use_cache;
 
 	YaapJitCompileResult res{};
 	char err_buf[512] = {0};
-	if (!use_cache && g_provider.vtable.set_object_cache_callbacks != nullptr)
-		g_provider.vtable.set_object_cache_callbacks(nullptr);
 	const bool compiled_ok =
 		g_provider.vtable.compile_deform(&req, &res, err_buf, sizeof(err_buf)) &&
 		res.scalar_fn != nullptr &&
 		(!want_batch || res.batch_fn != nullptr);
-	if (!use_cache && g_provider.vtable.set_object_cache_callbacks != nullptr)
-		g_provider.vtable.set_object_cache_callbacks(pg_yaap_jit_shm_cache_callbacks());
 
 	if (!compiled_ok)
 	{

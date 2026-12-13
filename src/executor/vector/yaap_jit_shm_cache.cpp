@@ -3,6 +3,7 @@ extern "C" {
 
 #include "datatype/timestamp.h"
 #include "miscadmin.h"
+#include "port/atomics.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
@@ -20,11 +21,12 @@ namespace pg_yaap {
 namespace {
 
 static constexpr uint32_t kShmCacheMagic          = 0x594A4F43u; /* 'YJOC' */
-static constexpr uint32_t kShmCacheFormatVersion  = 2u;
+static constexpr uint32_t kShmCacheFormatVersion  = 3u;
 static constexpr uint32_t kNumSlots               = 2048u;       /* power of 2 */
 static constexpr uint32_t kSlotMask               = kNumSlots - 1u;
 static constexpr uint32_t kMaxProbeSteps          = 16u;
 static constexpr uint64_t kRingCapacityBytes      = 8ULL * 1024ULL * 1024ULL; /* 8 MiB */
+static constexpr size_t   kMaxSingleKeyBytes      = 64u * 1024u;              /* 64 KiB */
 static constexpr size_t   kMaxSingleObjectBytes   = 256u * 1024u;             /* 256 KiB */
 static constexpr int64_t  kMaxSingleFlightWaitUs  = 250000;   /* 250 ms */
 static constexpr int64_t  kStaleCompileTimeoutUs  = 1000000;  /* 1000 ms */
@@ -37,51 +39,87 @@ enum SlotState : uint8_t {
 };
 
 struct alignas(64) YaapJitShmSlot {
-	uint64_t key_hash;
-	uint64_t ring_start; /* monotonic logical byte offset in [0, +inf) */
-	uint32_t obj_len;
-	uint32_t kind_tag;
-	int32_t  compiler_pid;
-	uint8_t  state;
-	uint8_t  _pad[3];
-	int64_t  compile_start_us;
-	uint64_t last_access_seq;
+	uint64_t         key_hash;
+	uint64_t         key_fp2;          /* secondary 64-bit digest disambiguating kSlotCompiling */
+	uint64_t         ring_start;       /* monotonic logical offset of [key_bytes | obj_bytes] */
+	uint32_t         key_len;
+	uint32_t         obj_len;
+	uint32_t         kind_tag;
+	int32_t          compiler_pid;
+	int64_t          compile_start_us;
+	pg_atomic_uint64 last_access_seq;
+	uint8_t          state;
+	uint8_t          _pad[7];
 };
+static_assert(sizeof(YaapJitShmSlot) == 64, "YaapJitShmSlot must fit in one 64B cache line");
 
 struct alignas(64) YaapJitShmSegment {
-	LWLock   lock;
-	uint32_t magic;
-	uint32_t format_version;
-	uint32_t abi_version;
-	uint32_t _reserved;
-	uint64_t ring_write_pos;
-	uint64_t access_clock;
-	uint64_t hits;
-	uint64_t misses;
-	uint64_t stores;
-	uint64_t single_flight_waits;
-	YaapJitShmSlot slots[kNumSlots];
+	LWLock           lock;
+	uint32_t         magic;
+	uint32_t         format_version;
+	uint32_t         abi_version;
+	uint32_t         _reserved;
+	uint64_t         ring_write_pos;
+	pg_atomic_uint64 access_clock;
+	pg_atomic_uint64 hits;
+	pg_atomic_uint64 misses;
+	pg_atomic_uint64 stores;
+	pg_atomic_uint64 single_flight_waits;
+	YaapJitShmSlot   slots[kNumSlots];
 	alignas(64) uint8_t ring[kRingCapacityBytes];
 };
 
 struct OwnedClaim {
 	uint64_t key_hash = 0;
+	uint64_t key_fp2 = 0;
 	uint32_t kind_tag = 0;
 	bool     active = false;
 };
 
-static constexpr size_t kMaxOwnedClaims = 8;
+static constexpr size_t kMaxOwnedClaims = 32;
 static OwnedClaim g_owned_claims[kMaxOwnedClaims];
 static YaapJitShmSegment *g_shm_seg = nullptr;
+static int g_jit_shm_tranche_id = 0;
+static bool g_shm_attach_failed = false;
 static bool g_shm_exit_hook_registered = false;
 
+static inline void
+release_seg_lock_if_held(YaapJitShmSegment *seg) noexcept
+{
+	if (seg != nullptr && MyProc != nullptr && LWLockHeldByMe(&seg->lock))
+		LWLockRelease(&seg->lock);
+}
+
+static inline uint64_t
+compute_secondary_key_fp(uint64_t key_hash,
+						 uint32_t kind_tag,
+						 const void *key_data,
+						 size_t key_len) noexcept
+{
+	const uint64_t seed = 0x9e3779b97f4a7c15ULL ^ key_hash ^
+		(static_cast<uint64_t>(kind_tag) * 0xbf58476d1ce4e5b9ULL);
+	if (key_data == nullptr || key_len == 0)
+		return yaap_jit_splitmix64(seed);
+	return yaap_jit_hash_bytes_seeded(key_data, key_len, seed);
+}
+
+/*
+ * Invoked inside GetNamedDSMSegment while dsm_registry holds its dshash
+ * exclusive partition LWLock: NEVER call GetNamedDSMSegment re-entrantly here.
+ */
 static void
 init_shm_cache_segment(void *ptr)
 {
 	auto *seg = static_cast<YaapJitShmSegment *>(ptr);
 	std::memset(seg, 0, offsetof(YaapJitShmSegment, ring));
-	const int tranche_id = pg_yaap_compat_jit_shm_cache_tranche_id();
-	LWLockInitialize(&seg->lock, tranche_id);
+	LWLockInitialize(&seg->lock, g_jit_shm_tranche_id);
+	pg_atomic_init_u64(&seg->access_clock, 0);
+	pg_atomic_init_u64(&seg->hits, 0);
+	pg_atomic_init_u64(&seg->misses, 0);
+	pg_atomic_init_u64(&seg->stores, 0);
+	pg_atomic_init_u64(&seg->single_flight_waits, 0);
+	for (uint32_t i = 0; i < kNumSlots; ++i)
+		pg_atomic_init_u64(&seg->slots[i].last_access_seq, 0);
 	seg->magic = kShmCacheMagic;
 	seg->format_version = kShmCacheFormatVersion;
 	seg->abi_version = YAAP_JIT_PROVIDER_ABI_VERSION;
@@ -94,28 +132,43 @@ shm_cache_on_proc_exit(int /*code*/, Datum /*arg*/)
 }
 
 static YaapJitShmSegment *
-ensure_shm_segment_attached() noexcept
+ensure_shm_segment_attached(bool allow_create) noexcept
 {
 	if (g_shm_seg != nullptr)
 		return g_shm_seg;
-	if (!IsUnderPostmaster && MyProc == nullptr)
+	if (!allow_create || g_shm_attach_failed)
+		return nullptr;
+	if ((!IsUnderPostmaster && MyProc == nullptr) || MyProc == nullptr)
+		return nullptr;
+	/*
+	 * In PostgreSQL, every LWLockAcquire increments InterruptHoldoffCount.
+	 * Refusing creation whenever InterruptHoldoffCount > 0 or CritSectionCount > 0
+	 * guarantees zero caller LWLocks are held if GetNamedDSMSegment fails.
+	 */
+	if (InterruptHoldoffCount > 0 || CritSectionCount > 0)
 		return nullptr;
 
 	bool found = false;
 	void *raw = nullptr;
+	HOLD_INTERRUPTS();
 	PG_TRY();
 	{
-		/* Ensure tranche name is registered in this backend before attaching lock. */
-		(void) pg_yaap_compat_jit_shm_cache_tranche_id();
+		/* Resolve & cache tranche ID BEFORE acquiring dsm_registry partition lock
+		 * for the main cache segment so init_shm_cache_segment never re-enters. */
+		g_jit_shm_tranche_id = pg_yaap_compat_jit_shm_cache_tranche_id();
 		raw = pg_yaap_compat_get_named_dsm_segment(
-			"pg_yaap_deform_jit_obj_cache_v2",
+			"pg_yaap_deform_jit_obj_cache_v3",
 			sizeof(YaapJitShmSegment),
 			init_shm_cache_segment,
 			&found);
+		RESUME_INTERRUPTS();
 	}
 	PG_CATCH();
 	{
+		/* Safe because InterruptHoldoffCount == 0 at entry proved 0 caller LWLocks. */
 		LWLockReleaseAll();
+		InterruptHoldoffCount = 0;
+		g_shm_attach_failed = true;
 		FlushErrorState();
 		raw = nullptr;
 	}
@@ -128,7 +181,10 @@ ensure_shm_segment_attached() noexcept
 	if (seg->magic != kShmCacheMagic ||
 		seg->format_version != kShmCacheFormatVersion ||
 		seg->abi_version != YAAP_JIT_PROVIDER_ABI_VERSION)
+	{
+		g_shm_attach_failed = true;
 		return nullptr;
+	}
 
 	if (!g_shm_exit_hook_registered)
 	{
@@ -142,12 +198,34 @@ ensure_shm_segment_attached() noexcept
 static inline bool
 slot_ring_bytes_alive(const YaapJitShmSegment *seg, const YaapJitShmSlot &s) noexcept
 {
-	if (s.state != kSlotReady || s.obj_len == 0 || s.obj_len > kRingCapacityBytes)
+	if (s.state != kSlotReady || s.obj_len == 0 ||
+		s.key_len > kMaxSingleKeyBytes || s.obj_len > kMaxSingleObjectBytes)
 		return false;
-	const uint64_t end_pos = s.ring_start + static_cast<uint64_t>(s.obj_len);
+	const uint64_t total_len = static_cast<uint64_t>(s.key_len) + static_cast<uint64_t>(s.obj_len);
+	if (total_len == 0 || total_len > kRingCapacityBytes)
+		return false;
+	const uint64_t end_pos = s.ring_start + total_len;
 	if (end_pos > seg->ring_write_pos)
 		return false;
 	return (seg->ring_write_pos - s.ring_start) <= kRingCapacityBytes;
+}
+
+static inline bool
+ring_equals(const YaapJitShmSegment *seg,
+			uint64_t ring_start,
+			const uint8_t *expected,
+			uint32_t len) noexcept
+{
+	if (len == 0)
+		return true;
+	if (expected == nullptr)
+		return false;
+	const uint64_t off = ring_start & (kRingCapacityBytes - 1ULL);
+	const uint64_t first = kRingCapacityBytes - off;
+	if (static_cast<uint64_t>(len) <= first)
+		return std::memcmp(seg->ring + off, expected, len) == 0;
+	return std::memcmp(seg->ring + off, expected, static_cast<size_t>(first)) == 0 &&
+		   std::memcmp(seg->ring, expected + first, static_cast<size_t>(len - first)) == 0;
 }
 
 static inline void
@@ -175,6 +253,8 @@ copy_to_ring(YaapJitShmSegment *seg,
 			 const uint8_t *src,
 			 uint32_t len) noexcept
 {
+	if (len == 0)
+		return;
 	const uint64_t off = ring_start & (kRingCapacityBytes - 1ULL);
 	const uint64_t first = kRingCapacityBytes - off;
 	if (static_cast<uint64_t>(len) <= first)
@@ -188,36 +268,6 @@ copy_to_ring(YaapJitShmSegment *seg,
 	}
 }
 
-static void
-record_owned_claim(uint64_t key_hash, uint32_t kind_tag) noexcept
-{
-	for (auto &c : g_owned_claims)
-	{
-		if (c.active && c.key_hash == key_hash && c.kind_tag == kind_tag)
-			return;
-	}
-	for (auto &c : g_owned_claims)
-	{
-		if (!c.active)
-		{
-			c.key_hash = key_hash;
-			c.kind_tag = kind_tag;
-			c.active = true;
-			return;
-		}
-	}
-}
-
-static void
-clear_owned_claim(uint64_t key_hash, uint32_t kind_tag) noexcept
-{
-	for (auto &c : g_owned_claims)
-	{
-		if (c.active && c.key_hash == key_hash && c.kind_tag == kind_tag)
-			c.active = false;
-	}
-}
-
 static inline uint32_t
 base_slot_index(uint64_t key_hash, uint32_t kind_tag) noexcept
 {
@@ -226,6 +276,94 @@ base_slot_index(uint64_t key_hash, uint32_t kind_tag) noexcept
 	mixed *= 0xff51afd7ed558ccdULL;
 	mixed ^= (mixed >> 33);
 	return static_cast<uint32_t>(mixed) & kSlotMask;
+}
+
+static void
+reset_slot_empty(YaapJitShmSlot &s) noexcept
+{
+	s.key_hash = 0;
+	s.key_fp2 = 0;
+	s.ring_start = 0;
+	s.key_len = 0;
+	s.obj_len = 0;
+	s.kind_tag = 0;
+	s.compiler_pid = 0;
+	s.compile_start_us = 0;
+	pg_atomic_write_u64(&s.last_access_seq, 0);
+	s.state = kSlotEmpty;
+}
+
+static void
+abort_single_claim_in_shm(uint64_t key_hash, uint64_t key_fp2, uint32_t kind_tag) noexcept
+{
+	YaapJitShmSegment *seg = g_shm_seg;
+	if (seg == nullptr || MyProc == nullptr)
+		return;
+
+	PG_TRY();
+	{
+		const uint32_t base = base_slot_index(key_hash, kind_tag);
+		LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
+		for (uint32_t step = 0; step < kMaxProbeSteps; ++step)
+		{
+			YaapJitShmSlot &s = seg->slots[(base + step) & kSlotMask];
+			if (s.state == kSlotCompiling &&
+				s.key_hash == key_hash &&
+				s.key_fp2 == key_fp2 &&
+				s.kind_tag == kind_tag &&
+				s.compiler_pid == MyProcPid)
+			{
+				reset_slot_empty(s);
+				break;
+			}
+		}
+		LWLockRelease(&seg->lock);
+	}
+	PG_CATCH();
+	{
+		release_seg_lock_if_held(seg);
+		FlushErrorState();
+	}
+	PG_END_TRY();
+}
+
+static void
+record_owned_claim(uint64_t key_hash, uint64_t key_fp2, uint32_t kind_tag) noexcept
+{
+	for (auto &c : g_owned_claims)
+	{
+		if (c.active && c.key_hash == key_hash && c.key_fp2 == key_fp2 && c.kind_tag == kind_tag)
+			return;
+	}
+	for (auto &c : g_owned_claims)
+	{
+		if (!c.active)
+		{
+			c.key_hash = key_hash;
+			c.key_fp2 = key_fp2;
+			c.kind_tag = kind_tag;
+			c.active = true;
+			return;
+		}
+	}
+	/* All tracking slots occupied: actively release slot 0 in SHM rather than leaking it. */
+	abort_single_claim_in_shm(g_owned_claims[0].key_hash,
+							  g_owned_claims[0].key_fp2,
+							  g_owned_claims[0].kind_tag);
+	g_owned_claims[0].key_hash = key_hash;
+	g_owned_claims[0].key_fp2 = key_fp2;
+	g_owned_claims[0].kind_tag = kind_tag;
+	g_owned_claims[0].active = true;
+}
+
+static void
+clear_owned_claim(uint64_t key_hash, uint64_t key_fp2, uint32_t kind_tag) noexcept
+{
+	for (auto &c : g_owned_claims)
+	{
+		if (c.active && c.key_hash == key_hash && c.key_fp2 == key_fp2 && c.kind_tag == kind_tag)
+			c.active = false;
+	}
 }
 
 static inline bool
@@ -244,14 +382,17 @@ compiler_is_alive_and_fresh(const YaapJitShmSlot &s, TimestampTz now_us) noexcep
 static bool
 shm_cache_lookup_impl(uint64_t key_hash,
 					  uint32_t kind_tag,
+					  const uint8_t *key_bytes,
+					  uint32_t key_len,
 					  const void **out_bytes,
 					  size_t *out_len,
 					  void **out_lease)
 {
-	YaapJitShmSegment *seg = ensure_shm_segment_attached();
-	if (seg == nullptr || MyProc == nullptr)
+	YaapJitShmSegment *seg = ensure_shm_segment_attached(/*allow_create=*/false);
+	if (seg == nullptr || MyProc == nullptr || key_len > kMaxSingleKeyBytes)
 		return false;
 
+	const uint64_t key_fp2 = compute_secondary_key_fp(key_hash, kind_tag, key_bytes, key_len);
 	const uint32_t base = base_slot_index(key_hash, kind_tag);
 	const TimestampTz wait_start_us = GetCurrentTimestamp();
 	const TimestampTz wait_deadline_us = wait_start_us + kMaxSingleFlightWaitUs;
@@ -259,88 +400,124 @@ shm_cache_lookup_impl(uint64_t key_hash,
 
 	for (;;)
 	{
-		/* Fast shared-lock check for READY hit or active single-flight compiler */
+		if (QueryCancelPending || ProcDiePending)
+			return false;
+
+		/* Fast shared-lock check for READY hit or active single-flight compiler.
+		 * Never call malloc or upgrade to LW_EXCLUSIVE on the hit path. */
 		bool need_exclusive = false;
 		bool wait_for_peer = false;
+		int32_t hit_idx = -1;
+		uint64_t hit_ring_start = 0;
+		uint32_t hit_obj_len = 0;
 
 		LWLockAcquire(&seg->lock, LW_SHARED);
 		for (uint32_t step = 0; step < kMaxProbeSteps; ++step)
 		{
-			const YaapJitShmSlot &s = seg->slots[(base + step) & kSlotMask];
+			const uint32_t idx = (base + step) & kSlotMask;
+			const YaapJitShmSlot &s = seg->slots[idx];
 			if (s.state == kSlotEmpty)
 			{
 				need_exclusive = true;
 				break;
 			}
-			if (s.key_hash == key_hash && s.kind_tag == kind_tag)
+			if (s.key_hash != key_hash || s.key_fp2 != key_fp2 || s.kind_tag != kind_tag)
+				continue;
+
+			if (s.state == kSlotReady)
 			{
-				if (s.state == kSlotReady && slot_ring_bytes_alive(seg, s))
+				if (!slot_ring_bytes_alive(seg, s))
 				{
-					uint8_t *buf = static_cast<uint8_t *>(std::malloc(s.obj_len));
-					if (buf != nullptr)
-					{
-						const uint32_t len = s.obj_len;
-						copy_from_ring(seg, s.ring_start, len, buf);
-						LWLockRelease(&seg->lock);
-						/* Best-effort hit counter bump under exclusive lock */
-						LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
-						++seg->hits;
-						LWLockRelease(&seg->lock);
-						*out_bytes = buf;
-						*out_len = len;
-						*out_lease = buf;
-						return true;
-					}
-					LWLockRelease(&seg->lock);
-					return false;
+					need_exclusive = true;
+					break;
 				}
-				if (s.state == kSlotCompiling && s.compiler_pid != MyProcPid)
+				/* Byte-exact descriptor verification prevents hash-collision wrong-code hits. */
+				if (s.key_len != key_len || !ring_equals(seg, s.ring_start, key_bytes, key_len))
+					continue;
+
+				hit_idx = static_cast<int32_t>(idx);
+				hit_ring_start = s.ring_start;
+				hit_obj_len = s.obj_len;
+				break;
+			}
+
+			if (s.state == kSlotCompiling && s.compiler_pid != MyProcPid)
+			{
+				const TimestampTz now_us = GetCurrentTimestamp();
+				if (compiler_is_alive_and_fresh(s, now_us))
 				{
-					const TimestampTz now_us = GetCurrentTimestamp();
-					if (compiler_is_alive_and_fresh(s, now_us))
+					if (now_us < wait_deadline_us && !(QueryCancelPending || ProcDiePending))
 					{
-						if (now_us < wait_deadline_us)
-						{
-							wait_for_peer = true;
-						}
-						else
-						{
-							/* Waiter timed out while original compiler is still healthy:
-							 * fall back to local compile WITHOUT hijacking compiler_pid. */
-							LWLockRelease(&seg->lock);
-							LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
-							++seg->misses;
-							LWLockRelease(&seg->lock);
-							return false;
-						}
+						wait_for_peer = true;
 					}
 					else
 					{
-						need_exclusive = true;
+						/* Waiter timed out or interrupted while original compiler is alive:
+						 * fall back to local compile WITHOUT hijacking compiler_pid. */
+						pg_atomic_fetch_add_u64(&seg->misses, 1);
+						LWLockRelease(&seg->lock);
+						return false;
 					}
-					break;
 				}
-				need_exclusive = true;
+				else
+				{
+					need_exclusive = true;
+				}
 				break;
 			}
-		}
-		if (!wait_for_peer)
+
 			need_exclusive = true;
+			break;
+		}
 		LWLockRelease(&seg->lock);
+
+		if (hit_idx >= 0)
+		{
+			/* Allocate lease buffer OUTSIDE seg->lock, then re-verify under LW_SHARED. */
+			uint8_t *buf = static_cast<uint8_t *>(std::malloc(hit_obj_len));
+			if (buf == nullptr)
+				return false;
+
+			LWLockAcquire(&seg->lock, LW_SHARED);
+			YaapJitShmSlot &s = seg->slots[hit_idx];
+			if (s.state == kSlotReady &&
+				s.key_hash == key_hash &&
+				s.key_fp2 == key_fp2 &&
+				s.kind_tag == kind_tag &&
+				s.ring_start == hit_ring_start &&
+				s.key_len == key_len &&
+				s.obj_len == hit_obj_len &&
+				slot_ring_bytes_alive(seg, s))
+			{
+				copy_from_ring(seg, hit_ring_start + static_cast<uint64_t>(key_len), hit_obj_len, buf);
+				const uint64_t seq = pg_atomic_fetch_add_u64(&seg->access_clock, 1) + 1;
+				pg_atomic_write_u64(&s.last_access_seq, seq);
+				pg_atomic_fetch_add_u64(&seg->hits, 1);
+				LWLockRelease(&seg->lock);
+				*out_bytes = buf;
+				*out_len = hit_obj_len;
+				*out_lease = buf;
+				return true;
+			}
+			LWLockRelease(&seg->lock);
+			std::free(buf);
+			continue;
+		}
 
 		if (wait_for_peer)
 		{
+			if (QueryCancelPending || ProcDiePending)
+				return false;
 			if (!counted_wait)
 			{
 				counted_wait = true;
-				LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
-				++seg->single_flight_waits;
-				LWLockRelease(&seg->lock);
+				pg_atomic_fetch_add_u64(&seg->single_flight_waits, 1);
 			}
 			pg_usleep(kWaitPollSleepUs);
 			continue;
 		}
 
+		need_exclusive = true;
 		if (need_exclusive)
 		{
 			LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
@@ -350,47 +527,40 @@ shm_cache_lookup_impl(uint64_t key_hash,
 			int32_t lru_idx = static_cast<int32_t>(base);
 			uint64_t lru_seq = UINT64_MAX;
 			bool retry_wait = false;
+			bool race_ready_hit = false;
 
 			for (uint32_t step = 0; step < kMaxProbeSteps; ++step)
 			{
 				const uint32_t idx = (base + step) & kSlotMask;
 				YaapJitShmSlot &s = seg->slots[idx];
 
-				if (s.state != kSlotEmpty && s.key_hash == key_hash && s.kind_tag == kind_tag)
+				if (s.state != kSlotEmpty &&
+					s.key_hash == key_hash &&
+					s.key_fp2 == key_fp2 &&
+					s.kind_tag == kind_tag)
 				{
 					if (s.state == kSlotReady && slot_ring_bytes_alive(seg, s))
 					{
-						uint8_t *buf = static_cast<uint8_t *>(std::malloc(s.obj_len));
-						if (buf != nullptr)
-						{
-							const uint32_t len = s.obj_len;
-							copy_from_ring(seg, s.ring_start, len, buf);
-							s.last_access_seq = ++seg->access_clock;
-							++seg->hits;
-							LWLockRelease(&seg->lock);
-							*out_bytes = buf;
-							*out_len = len;
-							*out_lease = buf;
-							return true;
-						}
-						LWLockRelease(&seg->lock);
-						return false;
+						if (s.key_len != key_len || !ring_equals(seg, s.ring_start, key_bytes, key_len))
+							goto check_eviction_candidate;
+						race_ready_hit = true;
+						break;
 					}
 					if (s.state == kSlotCompiling && s.compiler_pid != MyProcPid &&
 						compiler_is_alive_and_fresh(s, now_us))
 					{
-						if (now_us < wait_deadline_us)
+						if (now_us < wait_deadline_us && !(QueryCancelPending || ProcDiePending))
 						{
 							if (!counted_wait)
 							{
 								counted_wait = true;
-								++seg->single_flight_waits;
+								pg_atomic_fetch_add_u64(&seg->single_flight_waits, 1);
 							}
 							retry_wait = true;
 						}
 						else
 						{
-							++seg->misses;
+							pg_atomic_fetch_add_u64(&seg->misses, 1);
 						}
 						LWLockRelease(&seg->lock);
 						if (retry_wait)
@@ -401,6 +571,7 @@ shm_cache_lookup_impl(uint64_t key_hash,
 					break;
 				}
 
+			check_eviction_candidate:
 				if (first_free_or_dead_idx < 0)
 				{
 					if (s.state == kSlotEmpty ||
@@ -410,15 +581,29 @@ shm_cache_lookup_impl(uint64_t key_hash,
 						first_free_or_dead_idx = static_cast<int32_t>(idx);
 					}
 				}
-				if (s.state != kSlotCompiling && s.last_access_seq < lru_seq)
+				if (s.state != kSlotCompiling)
 				{
-					lru_seq = s.last_access_seq;
-					lru_idx = static_cast<int32_t>(idx);
+					const uint64_t seq = pg_atomic_read_u64(&s.last_access_seq);
+					if (seq < lru_seq)
+					{
+						lru_seq = seq;
+						lru_idx = static_cast<int32_t>(idx);
+					}
 				}
+			}
+
+			if (race_ready_hit)
+			{
+				/* Peer published kSlotReady right before we took LW_EXCLUSIVE: loop back
+				 * to the lock-free-malloc LW_SHARED hit path. */
+				LWLockRelease(&seg->lock);
+				continue;
 			}
 
 			if (retry_wait)
 			{
+				if (QueryCancelPending || ProcDiePending)
+					return false;
 				pg_usleep(kWaitPollSleepUs);
 				continue;
 			}
@@ -432,23 +617,26 @@ shm_cache_lookup_impl(uint64_t key_hash,
 				compiler_is_alive_and_fresh(claim, now_us))
 			{
 				/* All 16 probe slots are actively compiling on live peers: fall back locally. */
-				++seg->misses;
+				pg_atomic_fetch_add_u64(&seg->misses, 1);
 				LWLockRelease(&seg->lock);
 				return false;
 			}
 
 			claim.key_hash = key_hash;
+			claim.key_fp2 = key_fp2;
 			claim.ring_start = 0;
+			claim.key_len = 0;
 			claim.obj_len = 0;
 			claim.kind_tag = kind_tag;
 			claim.compiler_pid = MyProcPid;
-			claim.state = kSlotCompiling;
 			claim.compile_start_us = now_us;
-			claim.last_access_seq = ++seg->access_clock;
-			++seg->misses;
+			const uint64_t seq = pg_atomic_fetch_add_u64(&seg->access_clock, 1) + 1;
+			pg_atomic_write_u64(&claim.last_access_seq, seq);
+			claim.state = kSlotCompiling;
+			pg_atomic_fetch_add_u64(&seg->misses, 1);
 			LWLockRelease(&seg->lock);
 
-			record_owned_claim(key_hash, kind_tag);
+			record_owned_claim(key_hash, key_fp2, kind_tag);
 			return false;
 		}
 	}
@@ -457,12 +645,14 @@ shm_cache_lookup_impl(uint64_t key_hash,
 /*
  * Note: All callbacks below are invoked across C++ / std::lock_guard frames in
  * yaap_llvmjit.dylib. Never allow a PostgreSQL siglongjmp (ereport/ERROR) to
- * unwind out of these callbacks.
+ * unwind out of these callbacks, and never release caller-held LWLocks.
  */
 static bool
 shm_cache_lookup_cb(void * /*user_ctx*/,
 					uint64_t key_hash,
 					uint32_t kind_tag,
+					const void *key_data,
+					size_t key_len,
 					const void **out_bytes,
 					size_t *out_len,
 					void **out_lease)
@@ -470,15 +660,23 @@ shm_cache_lookup_cb(void * /*user_ctx*/,
 	*out_bytes = nullptr;
 	*out_len = 0;
 	*out_lease = nullptr;
+	if (key_len > kMaxSingleKeyBytes)
+		return false;
 
 	volatile bool hit = false;
 	PG_TRY();
 	{
-		hit = shm_cache_lookup_impl(key_hash, kind_tag, out_bytes, out_len, out_lease);
+		hit = shm_cache_lookup_impl(key_hash,
+									kind_tag,
+									static_cast<const uint8_t *>(key_data),
+									static_cast<uint32_t>(key_len),
+									out_bytes,
+									out_len,
+									out_lease);
 	}
 	PG_CATCH();
 	{
-		LWLockReleaseAll();
+		release_seg_lock_if_held(g_shm_seg);
 		FlushErrorState();
 		if (*out_lease != nullptr)
 			std::free(*out_lease);
@@ -502,120 +700,129 @@ static void
 shm_cache_store_cb(void * /*user_ctx*/,
 				   uint64_t key_hash,
 				   uint32_t kind_tag,
+				   const void *key_data,
+				   size_t key_len,
 				   const void *bytes,
 				   size_t len)
 {
-	clear_owned_claim(key_hash, kind_tag);
-	if (bytes == nullptr || len == 0 || len > kMaxSingleObjectBytes)
+	const uint64_t key_fp2 = compute_secondary_key_fp(key_hash, kind_tag, key_data, key_len);
+	clear_owned_claim(key_hash, key_fp2, kind_tag);
+	if (bytes == nullptr || len == 0 || len > kMaxSingleObjectBytes || key_len > kMaxSingleKeyBytes)
+	{
+		abort_single_claim_in_shm(key_hash, key_fp2, kind_tag);
+		return;
+	}
+
+	YaapJitShmSegment *seg = ensure_shm_segment_attached(/*allow_create=*/false);
+	if (seg == nullptr || MyProc == nullptr)
 		return;
 
 	PG_TRY();
 	{
-		YaapJitShmSegment *seg = ensure_shm_segment_attached();
-		if (seg != nullptr && MyProc != nullptr)
+		const auto *key_bytes = static_cast<const uint8_t *>(key_data);
+		const uint32_t ukey_len = static_cast<uint32_t>(key_len);
+		const uint32_t uobj_len = static_cast<uint32_t>(len);
+		const uint32_t base = base_slot_index(key_hash, kind_tag);
+		const TimestampTz now_us = GetCurrentTimestamp();
+
+		LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
+		int32_t target_idx = -1;
+		int32_t first_free_idx = -1;
+		int32_t lru_idx = static_cast<int32_t>(base);
+		uint64_t lru_seq = UINT64_MAX;
+		bool already_ready = false;
+
+		for (uint32_t step = 0; step < kMaxProbeSteps; ++step)
 		{
-			const uint32_t base = base_slot_index(key_hash, kind_tag);
-			const TimestampTz now_us = GetCurrentTimestamp();
-
-			LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
-			int32_t target_idx = -1;
-			int32_t first_free_idx = -1;
-			int32_t lru_idx = static_cast<int32_t>(base);
-			uint64_t lru_seq = UINT64_MAX;
-			bool already_ready = false;
-
-			for (uint32_t step = 0; step < kMaxProbeSteps; ++step)
+			const uint32_t idx = (base + step) & kSlotMask;
+			YaapJitShmSlot &s = seg->slots[idx];
+			if (s.state != kSlotEmpty &&
+				s.key_hash == key_hash &&
+				s.key_fp2 == key_fp2 &&
+				s.kind_tag == kind_tag)
 			{
-				const uint32_t idx = (base + step) & kSlotMask;
-				YaapJitShmSlot &s = seg->slots[idx];
-				if (s.state != kSlotEmpty && s.key_hash == key_hash && s.kind_tag == kind_tag)
+				if (s.state == kSlotReady && slot_ring_bytes_alive(seg, s))
 				{
-					if (s.state == kSlotReady && slot_ring_bytes_alive(seg, s))
-						already_ready = true;
-					target_idx = static_cast<int32_t>(idx);
-					break;
+					if (s.key_len != ukey_len || !ring_equals(seg, s.ring_start, key_bytes, ukey_len))
+						goto store_evict_check;
+					already_ready = true;
 				}
-				if (first_free_idx < 0 &&
-					(s.state == kSlotEmpty ||
-					 (s.state == kSlotReady && !slot_ring_bytes_alive(seg, s)) ||
-					 (s.state == kSlotCompiling && !compiler_is_alive_and_fresh(s, now_us))))
+				target_idx = static_cast<int32_t>(idx);
+				break;
+			}
+
+		store_evict_check:
+			if (first_free_idx < 0 &&
+				(s.state == kSlotEmpty ||
+				 (s.state == kSlotReady && !slot_ring_bytes_alive(seg, s)) ||
+				 (s.state == kSlotCompiling && !compiler_is_alive_and_fresh(s, now_us))))
+			{
+				first_free_idx = static_cast<int32_t>(idx);
+			}
+			if (s.state != kSlotCompiling)
+			{
+				const uint64_t seq = pg_atomic_read_u64(&s.last_access_seq);
+				if (seq < lru_seq)
 				{
-					first_free_idx = static_cast<int32_t>(idx);
-				}
-				if (s.state != kSlotCompiling && s.last_access_seq < lru_seq)
-				{
-					lru_seq = s.last_access_seq;
+					lru_seq = seq;
 					lru_idx = static_cast<int32_t>(idx);
 				}
 			}
-
-			if (!already_ready)
-			{
-				if (target_idx < 0)
-					target_idx = (first_free_idx >= 0) ? first_free_idx : lru_idx;
-
-				YaapJitShmSlot &dst = seg->slots[target_idx];
-				if (!(dst.state == kSlotCompiling &&
-					  dst.compiler_pid != MyProcPid &&
-					  compiler_is_alive_and_fresh(dst, now_us)))
-				{
-					const uint32_t ulen = static_cast<uint32_t>(len);
-					const uint64_t start_pos = seg->ring_write_pos;
-					copy_to_ring(seg, start_pos, static_cast<const uint8_t *>(bytes), ulen);
-					seg->ring_write_pos = start_pos + static_cast<uint64_t>(ulen);
-
-					dst.key_hash = key_hash;
-					dst.ring_start = start_pos;
-					dst.obj_len = ulen;
-					dst.kind_tag = kind_tag;
-					dst.compiler_pid = 0;
-					dst.state = kSlotReady;
-					dst.last_access_seq = ++seg->access_clock;
-					++seg->stores;
-				}
-			}
-			LWLockRelease(&seg->lock);
 		}
+
+		if (!already_ready)
+		{
+			if (target_idx < 0)
+				target_idx = (first_free_idx >= 0) ? first_free_idx : lru_idx;
+
+			YaapJitShmSlot &dst = seg->slots[target_idx];
+			if (!(dst.state == kSlotCompiling &&
+				  dst.compiler_pid != MyProcPid &&
+				  compiler_is_alive_and_fresh(dst, now_us)))
+			{
+				const uint64_t start_pos = seg->ring_write_pos;
+				copy_to_ring(seg, start_pos, key_bytes, ukey_len);
+				copy_to_ring(seg,
+							 start_pos + static_cast<uint64_t>(ukey_len),
+							 static_cast<const uint8_t *>(bytes),
+							 uobj_len);
+				seg->ring_write_pos =
+					start_pos + static_cast<uint64_t>(ukey_len) + static_cast<uint64_t>(uobj_len);
+
+				dst.key_hash = key_hash;
+				dst.key_fp2 = key_fp2;
+				dst.ring_start = start_pos;
+				dst.key_len = ukey_len;
+				dst.obj_len = uobj_len;
+				dst.kind_tag = kind_tag;
+				dst.compiler_pid = 0;
+				dst.compile_start_us = 0;
+				const uint64_t seq = pg_atomic_fetch_add_u64(&seg->access_clock, 1) + 1;
+				pg_atomic_write_u64(&dst.last_access_seq, seq);
+				dst.state = kSlotReady;
+				pg_atomic_fetch_add_u64(&seg->stores, 1);
+			}
+		}
+		LWLockRelease(&seg->lock);
 	}
 	PG_CATCH();
 	{
-		LWLockReleaseAll();
+		release_seg_lock_if_held(seg);
 		FlushErrorState();
 	}
 	PG_END_TRY();
 }
 
 static void
-shm_cache_abort_cb(void * /*user_ctx*/, uint64_t key_hash, uint32_t kind_tag)
+shm_cache_abort_cb(void * /*user_ctx*/,
+				   uint64_t key_hash,
+				   uint32_t kind_tag,
+				   const void *key_data,
+				   size_t key_len)
 {
-	clear_owned_claim(key_hash, kind_tag);
-	if (g_shm_seg == nullptr || MyProc == nullptr)
-		return;
-
-	PG_TRY();
-	{
-		const uint32_t base = base_slot_index(key_hash, kind_tag);
-		LWLockAcquire(&g_shm_seg->lock, LW_EXCLUSIVE);
-		for (uint32_t step = 0; step < kMaxProbeSteps; ++step)
-		{
-			YaapJitShmSlot &s = g_shm_seg->slots[(base + step) & kSlotMask];
-			if (s.state == kSlotCompiling &&
-				s.key_hash == key_hash &&
-				s.kind_tag == kind_tag &&
-				s.compiler_pid == MyProcPid)
-			{
-				std::memset(&s, 0, sizeof(s));
-				break;
-			}
-		}
-		LWLockRelease(&g_shm_seg->lock);
-	}
-	PG_CATCH();
-	{
-		LWLockReleaseAll();
-		FlushErrorState();
-	}
-	PG_END_TRY();
+	const uint64_t key_fp2 = compute_secondary_key_fp(key_hash, kind_tag, key_data, key_len);
+	clear_owned_claim(key_hash, key_fp2, kind_tag);
+	abort_single_claim_in_shm(key_hash, key_fp2, kind_tag);
 }
 
 static const YaapJitObjCacheCallbacks kShmCacheCallbacks = {
@@ -627,6 +834,12 @@ static const YaapJitObjCacheCallbacks kShmCacheCallbacks = {
 };
 
 }  // namespace
+
+void
+pg_yaap_jit_shm_cache_preattach() noexcept
+{
+	(void) ensure_shm_segment_attached(/*allow_create=*/true);
+}
 
 const YaapJitObjCacheCallbacks *
 pg_yaap_jit_shm_cache_callbacks() noexcept
@@ -649,11 +862,12 @@ pg_yaap_jit_shm_cache_abort_owned_claims() noexcept
 	if (!any_active)
 		return;
 
-	if (g_shm_seg != nullptr && MyProc != nullptr)
+	YaapJitShmSegment *seg = g_shm_seg;
+	if (seg != nullptr && MyProc != nullptr)
 	{
 		PG_TRY();
 		{
-			LWLockAcquire(&g_shm_seg->lock, LW_EXCLUSIVE);
+			LWLockAcquire(&seg->lock, LW_EXCLUSIVE);
 			for (auto &c : g_owned_claims)
 			{
 				if (!c.active)
@@ -661,23 +875,24 @@ pg_yaap_jit_shm_cache_abort_owned_claims() noexcept
 				const uint32_t base = base_slot_index(c.key_hash, c.kind_tag);
 				for (uint32_t step = 0; step < kMaxProbeSteps; ++step)
 				{
-					YaapJitShmSlot &s = g_shm_seg->slots[(base + step) & kSlotMask];
+					YaapJitShmSlot &s = seg->slots[(base + step) & kSlotMask];
 					if (s.state == kSlotCompiling &&
 						s.key_hash == c.key_hash &&
+						s.key_fp2 == c.key_fp2 &&
 						s.kind_tag == c.kind_tag &&
 						s.compiler_pid == MyProcPid)
 					{
-						std::memset(&s, 0, sizeof(s));
+						reset_slot_empty(s);
 						break;
 					}
 				}
 				c.active = false;
 			}
-			LWLockRelease(&g_shm_seg->lock);
+			LWLockRelease(&seg->lock);
 		}
 		PG_CATCH();
 		{
-			LWLockReleaseAll();
+			release_seg_lock_if_held(seg);
 			FlushErrorState();
 			for (auto &c : g_owned_claims)
 				c.active = false;
@@ -696,25 +911,25 @@ pg_yaap_jit_shm_cache_get_stats(YaapJitShmCacheStats *out_stats) noexcept
 {
 	if (out_stats == nullptr)
 		return false;
+	YaapJitShmSegment *seg = ensure_shm_segment_attached(/*allow_create=*/true);
+	if (seg == nullptr || MyProc == nullptr)
+		return false;
+
 	volatile bool ok = false;
 	PG_TRY();
 	{
-		YaapJitShmSegment *seg = ensure_shm_segment_attached();
-		if (seg != nullptr && MyProc != nullptr)
-		{
-			LWLockAcquire(&seg->lock, LW_SHARED);
-			out_stats->hits = seg->hits;
-			out_stats->misses = seg->misses;
-			out_stats->stores = seg->stores;
-			out_stats->single_flight_waits = seg->single_flight_waits;
-			out_stats->ring_bytes_written = seg->ring_write_pos;
-			LWLockRelease(&seg->lock);
-			ok = true;
-		}
+		LWLockAcquire(&seg->lock, LW_SHARED);
+		out_stats->hits = pg_atomic_read_u64(&seg->hits);
+		out_stats->misses = pg_atomic_read_u64(&seg->misses);
+		out_stats->stores = pg_atomic_read_u64(&seg->stores);
+		out_stats->single_flight_waits = pg_atomic_read_u64(&seg->single_flight_waits);
+		out_stats->ring_bytes_written = seg->ring_write_pos;
+		LWLockRelease(&seg->lock);
+		ok = true;
 	}
 	PG_CATCH();
 	{
-		LWLockReleaseAll();
+		release_seg_lock_if_held(seg);
 		FlushErrorState();
 		ok = false;
 	}

@@ -15,6 +15,12 @@ struct YaapJitShmCacheStats {
 };
 
 /*
+ * Pre-attaches the PostgreSQL 18 DSM-Registry PIC .o shared cache segment
+ * outside provider C++ mutex frames when no LWLocks are held.
+ */
+void pg_yaap_jit_shm_cache_preattach() noexcept;
+
+/*
  * Returns process-ready PIC .o cache callbacks backed by a PostgreSQL 18
  * DSM-Registry shared memory segment (works both under shared_preload_libraries
  * and dynamic LOAD 'pg_yaap' across sessions and parallel bgworkers).

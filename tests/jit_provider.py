@@ -217,6 +217,67 @@ def test_pg_jit_coexistence():
     print(f'  PG built-in JIT coexistence verified (pg_jit_available={has_pg_llvm}).')
 
 
+def test_cross_session_shm_obj_cache():
+    checked_sql(f"""
+        LOAD {quote(LIBRARY)};
+        SET search_path TO {SCHEMA}, public;
+        CREATE TABLE shm_cache_probe_t (
+            k1 bigint NOT NULL,
+            pad_var varchar(64),
+            s_short varchar(12),
+            s_long text,
+            amt numeric(15, 2)
+        );
+        INSERT INTO shm_cache_probe_t
+        SELECT
+            i,
+            repeat('p', (i % 40) + 1),
+            's_' || (i % 999)::text,
+            CASE WHEN i % 3 = 0 THEN NULL ELSE 'long_payload_value_' || i::text END,
+            ((i % 10000) - 5000 + 0.75)::numeric(15, 2)
+        FROM generate_series(1, 4000) AS g(i);
+        ANALYZE shm_cache_probe_t;
+    """)
+
+    probe_q = """
+        SELECT count(*), sum(k1), sum(amt), max(s_short), max(s_long)
+        FROM shm_cache_probe_t
+        WHERE k1 >= 10;
+    """
+    pg_ref = checked_sql(f"""
+        SET search_path TO {SCHEMA}, public;
+        SET pg_yaap.enabled = off;
+        {probe_q}
+    """).stdout.strip()
+
+    # Session 1 (populates cross-process DSM .o cache on cold compile)
+    s1 = checked_sql(f"""
+        LOAD {quote(LIBRARY)};
+        SET search_path TO {SCHEMA}, public;
+        SET pg_yaap.enabled = on;
+        SET pg_yaap.jit = 'required';
+        SET pg_yaap.parallel_max_workers = 0;
+        {probe_q}
+    """)
+    if s1.stdout.strip() != pg_ref:
+        raise AssertionError(f'Session 1 SHM cache warm-up mismatch: {s1.stdout!r} vs {pg_ref!r}')
+
+    # Session 2 (brand-new backend process -> empty L1 cache, must hit DSM .o cache + parallel workers)
+    s2 = checked_sql(f"""
+        LOAD {quote(LIBRARY)};
+        SET search_path TO {SCHEMA}, public;
+        SET client_min_messages = 'log';
+        SET pg_yaap.trace_hooks = on;
+        SET pg_yaap.enabled = on;
+        SET pg_yaap.jit = 'required';
+        SET pg_yaap.parallel_max_workers = 4;
+        {probe_q}
+    """)
+    if s2.stdout.strip() != pg_ref:
+        raise AssertionError(f'Session 2 SHM .o cache hit mismatch: {s2.stdout!r} vs {pg_ref!r}')
+    assert_contains(s2.stderr, 'deform JIT SHM .o link hit', 'Cross-session DSM .o cache link hit')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--expect-unavailable', action='store_true',
@@ -241,6 +302,8 @@ def main():
         if expect_available:
             test_pg_jit_coexistence()
             print('PASS: PG JIT + YAAP JIT coexistence')
+            test_cross_session_shm_obj_cache()
+            print('PASS: cross-session DSM .o cache link hit & parallel parity')
     finally:
         teardown_data()
 
