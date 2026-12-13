@@ -158,6 +158,38 @@ def main():
             profile_query.replace('SELECT a.id,b.s', 'SELECT a.id,a.s,b.s'),
             4, '256MB',
             "SET pg_yaap.memory_soft_limit='16MB'; ")
+
+        # Extreme single-key data skew: 100% identical join key on a build table whose
+        # payload exceeds a single partition's build window under memory_limit='64MB',
+        # forcing Chunked Build Window execution instead of throwing extreme key skew ERROR.
+        runtime.ddl(
+            f"CREATE TABLE {SCHEMA}.skew_build AS "
+            "SELECT CASE WHEN i <= 18000 THEN 7::int ELSE (100 + i)::int END AS k, "
+            "i::bigint AS bid, repeat('B', 900)::text AS pad "
+            "FROM generate_series(1, 18020) i; "
+            f"CREATE TABLE {SCHEMA}.skew_probe AS "
+            "SELECT CASE WHEN i <= 6 THEN 7::int WHEN i <= 12 THEN (18005 + i)::int ELSE 999999::int END AS k, "
+            "i::bigint AS pid, (i * 3000)::bigint AS cutoff "
+            "FROM generate_series(1, 18) i; "
+            f"ANALYZE {SCHEMA}.skew_build; ANALYZE {SCHEMA}.skew_probe;"
+        )
+        sb, sp = f'{SCHEMA}.skew_build', f'{SCHEMA}.skew_probe'
+        skew_extra = "SET pg_yaap.memory_soft_limit='1MB'; "
+        for skew_tag, skew_q in (
+            ('skew-chunked-inner',
+             f'SELECT count(*), sum(p.pid + b.bid), min(length(b.pad)) FROM {sp} p JOIN {sb} b ON p.k = b.k WHERE b.bid <= p.cutoff;'),
+            ('skew-chunked-left',
+             f'SELECT p.pid, count(b.bid), coalesce(min(b.bid), -1), coalesce(max(b.bid), -1) FROM {sp} p LEFT JOIN {sb} b ON p.k = b.k AND b.bid <= p.cutoff GROUP BY p.pid ORDER BY p.pid;'),
+            ('skew-chunked-right',
+             f'SELECT count(*), count(p.pid), count(b.bid) FROM {sp} p RIGHT JOIN {sb} b ON p.k = b.k AND b.bid <= p.cutoff;'),
+            ('skew-chunked-full',
+             f'SELECT count(*), count(p.pid), count(b.bid) FROM {sp} p FULL JOIN {sb} b ON p.k = b.k AND b.bid <= p.cutoff;'),
+            ('skew-chunked-semi',
+             f'SELECT p.pid FROM {sp} p WHERE EXISTS (SELECT 1 FROM {sb} b WHERE b.k = p.k AND b.bid > p.cutoff) ORDER BY p.pid;'),
+            ('skew-chunked-anti',
+             f'SELECT p.pid FROM {sp} p WHERE NOT EXISTS (SELECT 1 FROM {sb} b WHERE b.k = p.k AND b.bid > p.cutoff) ORDER BY p.pid;'),
+        ):
+            check_case(skew_tag, skew_q, 4, '64MB', skew_extra)
         recovery = f'SELECT k,count(*),sum(id) FROM {a} GROUP BY k ORDER BY k;'
         slow = f'SELECT sum(a.id+b.id+c.id) FROM {a} a JOIN {b} b ON a.k=b.k JOIN {b} c ON b.k=c.k;'
         result = runtime.run(

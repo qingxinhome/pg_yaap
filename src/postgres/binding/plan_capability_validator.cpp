@@ -9,6 +9,7 @@ extern "C" {
 
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
 #include "core/vector/data_chunk.hpp"
@@ -201,9 +202,14 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 	if (!expr->return_type.IsValid())
 		return Reject("expression missing bound LogicalType");
 
+	const bool strict_numeric = (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT);
+
 	switch (expr->type)
 	{
 		case yaap::ExpressionType::BOUND_COLUMN_REF:
+			if (strict_numeric && expr->return_type.IsUnconstrainedDecimal())
+				return Reject("unconstrained NUMERIC column requires pg_yaap.numeric_mode = 'bounded' or explicit NUMERIC(p, s)");
+			return {true, ""};
 		case yaap::ExpressionType::BOUND_CONSTANT:
 			return {true, ""};
 		case yaap::ExpressionType::BOUND_SQL_VALUE:
@@ -211,6 +217,8 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 		{
 			if (!expr->return_type.IsPassThroughSafe())
 				return Reject("unsupported runtime parameter or SQLValueFunction return type");
+			if (strict_numeric && expr->return_type.IsUnconstrainedDecimal())
+				return Reject("unconstrained NUMERIC parameter requires pg_yaap.numeric_mode = 'bounded' or explicit NUMERIC(p, s)");
 			return {true, ""};
 		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
@@ -222,6 +230,10 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 				return Reject("un-expanded deferred expression: " + fn.function_name);
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid())
 				return Reject("unbound scalar function: " + fn.function_name);
+			if (strict_numeric && !IsStructuralControlFunction(fn) &&
+				fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
+				expr->return_type.IsUnconstrainedDecimal())
+				return Reject("host function returning unconstrained NUMERIC requires pg_yaap.numeric_mode = 'bounded'");
 			for (const auto &ch : fn.children)
 			{
 				auto r = ValidateExpression(ch.get(), false);
@@ -303,6 +315,16 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*expr);
 			if (!cast.bound_fn.IsValid())
 				return Reject("unbound cast expression");
+			if (strict_numeric && expr->return_type.IsUnconstrainedDecimal())
+			{
+				const bool exact_int_to_dec =
+					cast.bound_fn.IsNative() &&
+					(cast.bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastIntToDec ||
+					 cast.bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastReinterpret) &&
+					expr->return_type.scale == 0;
+				if (!exact_int_to_dec)
+					return Reject("unconstrained NUMERIC cast requires pg_yaap.numeric_mode = 'bounded' or explicit NUMERIC(p, s)");
+			}
 			return ValidateExpression(cast.child.get(), false);
 		}
 		default:
@@ -437,6 +459,8 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 			const LogicalType &lt = scan.column_types[attidx].logical_type;
 			if (!lt.IsValid() || !lt.IsPassThroughSafe())
 				return Reject("table scan projects unsupported column type");
+			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT && lt.IsUnconstrainedDecimal())
+				return Reject("table scan projects unconstrained NUMERIC column under pg_yaap.numeric_mode = 'strict'");
 		}
 		if (non_dropped == 0)
 			return Reject("table scan relation has no non-dropped columns");
@@ -455,6 +479,8 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 			const LogicalType &lt = scan.column_types[proj.index].logical_type;
 			if (!lt.IsValid() || !lt.IsPassThroughSafe())
 				return Reject("table scan projects unsupported column type");
+			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT && lt.IsUnconstrainedDecimal())
+				return Reject("table scan projects unconstrained NUMERIC column under pg_yaap.numeric_mode = 'strict'");
 		}
 	}
 	if (scan.is_partitioned)

@@ -205,7 +205,7 @@ public:
 										int16_t scale_override = -1);
 	static Datum EncodeWideDecimalDatum(yaap::core::NumericWideInt val, int scale);
 	static Datum EncodeTemporalDatum(const char *ptr, uint32_t len, bool is_interval);
-	static Oid PgElementOidForArrayOid(Oid array_oid) noexcept;
+	static Oid PgElementOidForArrayOid(Oid array_oid);
 	static void LerpIntervalBytes(const char lo[16], const char hi[16], double prop, char out[16]);
 	static bool BuildArray1DBytes(Oid elem_oid,
 								  int32_t elem_typmod,

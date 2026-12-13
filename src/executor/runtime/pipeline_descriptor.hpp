@@ -672,9 +672,13 @@ struct HashJoinBatch {
 	pg_atomic_uint32 unmatched_cursor;
 	pg_atomic_uint32 matched_build_rows;
 	uint8_t          is_subpartition;
-	uint8_t          _sub_pad[7];
+	uint8_t          is_skew_chunk;
+	uint8_t          is_final_skew_chunk;
+	uint8_t          _sub_pad[5];
 	dsa_pointer      sub_build_key_first_dp;
 	dsa_pointer      sub_build_row_first_dp;
+	dsa_pointer      skew_probe_state_dp;
+	uint64_t         skew_probe_state_words;
 	int64_t          perfect_min_key;
 	uint32_t         perfect_range;
 	pg_atomic_uint32 perfect_has_duplicates;

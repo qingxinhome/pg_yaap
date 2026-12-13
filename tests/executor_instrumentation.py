@@ -26,19 +26,45 @@ def main():
                         str(ROOT / 'tests/executor_instrument_probe.c'), '-o', module], check=True)
         try:
             run(f'CREATE SCHEMA {SCHEMA}; CREATE TABLE {SCHEMA}.items AS SELECT generate_series(1,20000)::int AS id; ANALYZE {SCHEMA}.items;')
-            q = (f"LOAD '{LIBRARY}'; LOAD '{module}'; SET pg_yaap.enabled=on; SET pg_yaap.routing_mode='force'; "
-                 f"EXPLAIN (COSTS OFF) SELECT id FROM {SCHEMA}.items; "
-                 f"SELECT id FROM {SCHEMA}.items /* yaap_instrument_probe */;")
-            result = run(q)
-            if 'YAAP optimizer' not in result.stdout:
-                raise AssertionError('query did not use YAAP: ' + result.stdout[:500])
-            match = re.search(r'yaap_instrument_probe elapsed=([0-9.]+) processed=(\d+) total=(\d+) context=(\d+)', result.stderr)
-            if not match:
-                raise AssertionError('missing executor probe: ' + result.stderr)
-            elapsed, processed, total, context = match.groups()
-            if float(elapsed) <= 0 or (processed, total, context) != ('20000', '20000', '1'):
-                raise AssertionError('incorrect executor instrumentation: ' + match.group(0))
-            print('PASS: executor timer, row totals and per-query memory context')
+            # Test BOTH hook registration orders:
+            #   1. pg_yaap loaded first, probe loaded second (probe wraps pg_yaap)
+            #   2. probe loaded first, pg_yaap loaded second (pg_yaap chains into prev_ExecutorRun!)
+            for order_label, load_sql in (
+                ('outer_probe', f"LOAD '{LIBRARY}'; LOAD '{module}';"),
+                ('prev_ExecutorRun_chained', f"LOAD '{module}'; LOAD '{LIBRARY}';"),
+            ):
+                q = (f"{load_sql} SET pg_yaap.enabled=on; SET pg_yaap.routing_mode='force'; "
+                     f"EXPLAIN (COSTS OFF) SELECT id FROM {SCHEMA}.items; "
+                     f"SELECT id FROM {SCHEMA}.items /* yaap_instrument_probe */;")
+                result = run(q)
+                if 'YAAP optimizer' not in result.stdout:
+                    raise AssertionError(f'[{order_label}] query did not use YAAP: ' + result.stdout[:500])
+                match = re.search(r'yaap_instrument_probe elapsed=([0-9.]+) processed=(\d+) total=(\d+) context=(\d+)', result.stderr)
+                if not match:
+                    raise AssertionError(f'[{order_label}] missing executor probe: ' + result.stderr)
+                elapsed, processed, total, context = match.groups()
+                if float(elapsed) <= 0 or (processed, total, context) != ('20000', '20000', '1'):
+                    raise AssertionError(f'[{order_label}] incorrect executor instrumentation: ' + match.group(0))
+
+            # Verify bounded cursor FETCH count chaining when prev_ExecutorRun != NULL
+            cursor_q = (
+                f"LOAD '{module}'; LOAD '{LIBRARY}'; "
+                f"SET pg_yaap.enabled=on; SET pg_yaap.routing_mode='force'; "
+                f"BEGIN; "
+                f"DECLARE c CURSOR FOR SELECT id FROM {SCHEMA}.items ORDER BY id /* yaap_instrument_probe */; "
+                f"FETCH 125 FROM c; "
+                f"FETCH 75 FROM c; "
+                f"CLOSE c; COMMIT;"
+            )
+            c_res = run(cursor_q)
+            c_matches = re.findall(r'yaap_instrument_probe elapsed=([0-9.]+) processed=(\d+) total=(\d+) context=(\d+)', c_res.stderr)
+            if len(c_matches) != 2:
+                raise AssertionError(f'expected 2 cursor FETCH probe notices, got {len(c_matches)}: ' + c_res.stderr)
+            if (c_matches[0][1], c_matches[0][2], c_matches[0][3]) != ('125', '125', '1'):
+                raise AssertionError('unexpected first cursor FETCH probe: ' + str(c_matches[0]))
+            if (c_matches[1][1], c_matches[1][2], c_matches[1][3]) != ('75', '200', '1'):
+                raise AssertionError('unexpected second cursor FETCH probe: ' + str(c_matches[1]))
+            print('PASS: executor timer, row totals, per-query memory context, and prev_ExecutorRun hook chaining')
         finally:
             run(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE')
 

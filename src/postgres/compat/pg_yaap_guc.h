@@ -39,10 +39,20 @@ typedef enum YaapRoutingMode {
 } YaapRoutingMode;
 #endif
 
+#ifndef YAAP_NUMERIC_MODE_DEFINED
+#define YAAP_NUMERIC_MODE_DEFINED
+typedef enum YaapNumericMode {
+	YAAP_NUMERIC_STRICT = 0,
+	YAAP_NUMERIC_BOUNDED = 1
+} YaapNumericMode;
+#endif
+
 struct ExplainState;
 
 extern bool pg_yaap_enabled;
 extern int pg_yaap_routing_mode;
+extern int pg_yaap_auto_routing_min_pages;
+extern int pg_yaap_numeric_mode;
 extern bool pg_yaap_trace_hooks;
 extern bool pg_yaap_trace_execution_path;
 extern int pg_yaap_jit_mode;
@@ -56,6 +66,7 @@ extern bool pg_yaap_leader_participation;
 extern int pg_yaap_memory_limit_mb;
 extern int pg_yaap_memory_soft_limit_mb;
 extern int pg_yaap_dsa_memory_limit_mb;
+extern int pg_yaap_global_memory_limit_mb;
 extern char pg_yaap_bgworker_library_path[];
 
 int pg_yaap_runtime_dsa_tranche_id(void);

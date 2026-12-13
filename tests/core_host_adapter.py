@@ -52,6 +52,7 @@ def setup_prefix(workers=4, enabled=True):
         f"LOAD {quote(LIBRARY)};\n"
         f"SET pg_yaap.enabled = {'on' if enabled else 'off'};\n"
         "SET pg_yaap.routing_mode = 'force';\n"
+        "SET pg_yaap.numeric_mode = 'bounded';\n"
         f"SET pg_yaap.parallel_max_workers = {workers};\n"
         "SET pg_yaap.memory_limit = '256MB';\n"
         "SET statement_timeout = '30s';\n"

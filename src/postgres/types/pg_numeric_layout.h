@@ -196,10 +196,11 @@ PgNumericNDigits(const void *datum_ptr) noexcept
 inline bool
 TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcept
 {
-	const void *datum_ptr = DatumGetPointer(value);
-	if (out == nullptr || datum_ptr == nullptr)
+	const auto *vl = reinterpret_cast<const struct varlena *>(DatumGetPointer(value));
+	const void *datum_ptr = vl;
+	if (out == nullptr || vl == nullptr)
 		return false;
-	if (VARATT_IS_EXTENDED(static_cast<const struct varlena *>(datum_ptr)))
+	if (VARATT_IS_EXTERNAL(vl) || VARATT_IS_COMPRESSED(vl))
 		return false;
 	if (PgNumericIsSpecial(datum_ptr))
 		return false;
@@ -207,7 +208,7 @@ TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcep
 		return false;
 
 	const int dscale = PgNumericDscale(datum_ptr);
-	if (dscale < 0 || dscale > kPgNumericDecDigits || dscale > target_scale)
+	if (dscale < 0)
 		return false;
 
 	const int ndigits = PgNumericNDigits(datum_ptr);
@@ -271,7 +272,8 @@ TryFastNumericToScaledInt64(Datum value, int target_scale, int64_t *out) noexcep
 		uaccum += frac_add;
 	}
 
-	for (int i = std::max(frac_index + 1, 0); i < ndigits; ++i)
+	const int first_tail_digit = (target_scale > 0) ? (frac_index + 1) : frac_index;
+	for (int i = std::max(first_tail_digit, 0); i < ndigits; ++i)
 	{
 		if (PgNumericDigitAt(digits_bytes, i) != 0)
 			return false;
@@ -300,10 +302,11 @@ TryFastNumericToScaledWideInt(Datum value,
 							  int target_scale,
 							  yaap::core::NumericWideInt *out) noexcept
 {
-	const void *datum_ptr = DatumGetPointer(value);
-	if (out == nullptr || datum_ptr == nullptr)
+	const auto *vl = reinterpret_cast<const struct varlena *>(DatumGetPointer(value));
+	const void *datum_ptr = vl;
+	if (out == nullptr || vl == nullptr)
 		return false;
-	if (VARATT_IS_EXTENDED(static_cast<const struct varlena *>(datum_ptr)))
+	if (VARATT_IS_EXTERNAL(vl) || VARATT_IS_COMPRESSED(vl))
 		return false;
 	if (PgNumericIsSpecial(datum_ptr))
 		return false;

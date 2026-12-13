@@ -590,12 +590,10 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 				out.is_null = true;
 				return false;
 			}
-			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl) ? PG_DETOAST_DATUM_PACKED(c->constvalue) : raw_vl;
-			struct PackedCleanup {
-				struct varlena *raw;
-				struct varlena *packed;
-				~PackedCleanup() { if (packed != nullptr && packed != raw) pfree(packed); }
-			} cleanup{raw_vl, packed_vl};
+			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl)
+				? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(c->constvalue); })
+				: raw_vl;
+			ScopedPallocPtr<struct varlena> cleanup(packed_vl, raw_vl);
 
 			if (PgNumericIsSpecial(packed_vl))
 			{
@@ -638,8 +636,11 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 		{
 			static_assert(sizeof(Interval) == 16);
 			Interval zero_iv{};
-			if (DatumGetBool(DirectFunctionCall2(
-					interval_lt, c->constvalue, IntervalPGetDatum(&zero_iv))))
+			const bool is_neg = InvokePgKernelCall([&]() {
+				return DatumGetBool(DirectFunctionCall2(
+					interval_lt, c->constvalue, IntervalPGetDatum(&zero_iv)));
+			});
+			if (is_neg)
 			{
 				out.is_negative = true;
 				return false;

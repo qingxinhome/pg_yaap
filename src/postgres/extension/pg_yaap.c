@@ -25,6 +25,7 @@
 #include "optimizer/planner.h"
 #include "parser/parsetree.h"
 #include "parser/scansup.h"
+#include "storage/bufmgr.h"
 #include "storage/dsm_registry.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
@@ -162,6 +163,10 @@ typedef struct YaapScanState
 	Tuplestorestate *store;
 	TupleTableSlot *slot;
 	char *explain_analyze_stats;
+	QueryDesc *active_query_desc;
+	PgYaapQueryState *active_yaap_state;
+	bool allow_standard_exec;
+	bool store_materialized;
 } YaapScanState;
 
 static const CustomExecMethods yaap_plan_exec_methods;
@@ -192,8 +197,70 @@ yaap_plan_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
 static TupleTableSlot *
 yaap_plan_exec_custom_scan(CustomScanState *node)
 {
-	(void) node;
-	ereport(ERROR, (errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+	YaapScanState *scan = (YaapScanState *) node;
+	QueryDesc  *queryDesc;
+	PgYaapQueryState *state;
+
+	if (scan == NULL || !scan->allow_standard_exec ||
+		scan->active_query_desc == NULL || scan->active_yaap_state == NULL)
+	{
+		ereport(ERROR, (errmsg("pg_yaap: optimizer plan reached standard executor without YAAP hook")));
+		return NULL;
+	}
+
+	queryDesc = scan->active_query_desc;
+	state = scan->active_yaap_state;
+
+	if (!scan->store_materialized)
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
+		DestReceiver *saved_dest = queryDesc->dest;
+		DestReceiver *store_receiver;
+
+		if (scan->store == NULL)
+			scan->store = tuplestore_begin_heap(false, false, work_mem);
+		store_receiver = CreateTuplestoreDestReceiver();
+		SetTuplestoreDestReceiverParams(store_receiver,
+										scan->store,
+										queryDesc->estate->es_query_cxt,
+										false,
+										NULL,
+										NULL);
+		queryDesc->dest = store_receiver;
+		PG_TRY();
+		{
+			const char *stats;
+
+			if (!pg_yaap_execute_query(queryDesc, state, ForwardScanDirection, 0))
+				ereport(ERROR, (errmsg("pg_yaap: pipeline execution failed")));
+			stats = pg_yaap_get_explain_stats(state);
+			if (stats != NULL && scan->explain_analyze_stats == NULL)
+				scan->explain_analyze_stats =
+					MemoryContextStrdup(queryDesc->estate->es_query_cxt, stats);
+			scan->store_materialized = true;
+		}
+		PG_FINALLY();
+		{
+			queryDesc->dest = saved_dest;
+			store_receiver->rDestroy(store_receiver);
+			MemoryContextSwitchTo(oldcontext);
+		}
+		PG_END_TRY();
+	}
+
+	if (scan->slot == NULL)
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
+
+		scan->slot = MakeSingleTupleTableSlot(queryDesc->tupDesc, &TTSOpsMinimalTuple);
+		MemoryContextSwitchTo(oldcontext);
+	}
+
+	ExecClearTuple(scan->slot);
+	if (scan->store != NULL &&
+		tuplestore_gettupleslot(scan->store, true, false, scan->slot))
+		return scan->slot;
+
 	return NULL;
 }
 
@@ -377,6 +444,7 @@ pg_yaap_is_simple_table_free_query(const Query *parse)
 
 #define YAAP_AUTO_ROUTING_MAX_POINT_SORT_ROWS INT64CONST(1000)
 #define YAAP_INLINE_VISITED_CTES 16
+#define YAAP_INLINE_TRACKED_USER_RELS 32
 
 typedef struct YaapQueryScope
 {
@@ -393,6 +461,9 @@ typedef struct YaapQueryTreeProfile
 	int			other_from_refs;
 	bool		has_olap_feature;
 	bool		has_pg_only_feature;
+	bool		user_relids_overflow;
+	Oid			user_relids[YAAP_INLINE_TRACKED_USER_RELS];
+	int			num_unique_user_relids;
 	const CommonTableExpr *inline_visited_ctes[YAAP_INLINE_VISITED_CTES];
 	int			num_inline_visited_ctes;
 	List	   *extra_visited_ctes;
@@ -815,7 +886,27 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 					 * here keeps QueryTree routing zero-overhead.
 					 */
 					if (rte->relid >= FirstNormalObjectId)
+					{
+						int			ri;
+						bool		seen_rel = false;
+
 						profile->user_rel_refs++;
+						for (ri = 0; ri < profile->num_unique_user_relids; ri++)
+						{
+							if (profile->user_relids[ri] == rte->relid)
+							{
+								seen_rel = true;
+								break;
+							}
+						}
+						if (!seen_rel)
+						{
+							if (profile->num_unique_user_relids < YAAP_INLINE_TRACKED_USER_RELS)
+								profile->user_relids[profile->num_unique_user_relids++] = rte->relid;
+							else
+								profile->user_relids_overflow = true;
+						}
+					}
 					else if (OidIsValid(rte->relid))
 						profile->catalog_rel_refs++;
 					break;
@@ -884,6 +975,7 @@ pg_yaap_profile_query_tree_walker(Node *node, void *context)
 }
 
 #define YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES 1000
+#define YAAP_OLTP_MAX_JOIN_RELS 4
 #define YAAP_OLTP_MAX_TRACKED_ATTS 32
 
 typedef struct YaapOltpRelPreds
@@ -1126,7 +1218,7 @@ pg_yaap_collect_flat_inner_rels(const Query *parse,
 		Index		rtindex = ((const RangeTblRef *) from_node)->rtindex;
 		const RangeTblEntry *rte;
 
-		if (*nrels >= 2 || rtindex == 0 || rtindex > (Index) list_length(parse->rtable))
+		if (*nrels >= YAAP_OLTP_MAX_JOIN_RELS || rtindex == 0 || rtindex > (Index) list_length(parse->rtable))
 			return false;
 		rte = rt_fetch(rtindex, parse->rtable);
 		if (rte->rtekind != RTE_RELATION ||
@@ -1152,7 +1244,7 @@ pg_yaap_collect_flat_inner_rels(const Query *parse,
 		if (!pg_yaap_collect_flat_inner_rels(parse, j->rarg, rels, nrels, extra_join_qual))
 			return false;
 		if (j->quals != NULL)
-			*extra_join_qual = j->quals;
+			pg_yaap_collect_oltp_quals(j->quals, rels, *nrels);
 		return true;
 	}
 
@@ -1175,15 +1267,13 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 
 	/*
 	 * The planner already holds AccessShareLock on every RTE_RELATION in the
-	 * query, so NoLock avoids redundant lock-table traffic.
+	 * query, so NoLock avoids redundant lock-table traffic. Inspect unique
+	 * join-lookup indexes even on small dimension/lookup tables (< 1000 pages)
+	 * so a selective indexed lookup on a large table joined against a small PK
+	 * lookup table is also recognized as an OLTP point join.
 	 */
 	rel = table_open(rp->relid, NoLock);
-	if (rel->rd_rel->relpages < YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES)
-	{
-		table_close(rel, NoLock);
-		return;
-	}
-	*out_large = true;
+	*out_large = (rel->rd_rel->relpages >= YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES);
 
 	index_oids = RelationGetIndexList(rel);
 	foreach(lc, index_oids)
@@ -1272,13 +1362,15 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 static bool
 pg_yaap_is_selective_indexed_oltp_query(const Query *parse)
 {
-	YaapOltpRelPreds rels[2];
+	YaapOltpRelPreds rels[YAAP_OLTP_MAX_JOIN_RELS];
 	int			nrels = 0;
 	const Node *extra_join_qual = NULL;
 	ListCell   *lc;
-	bool		large[2] = {false, false};
-	bool		driving[2] = {false, false};
-	bool		unique_join[2] = {false, false};
+	bool		large[YAAP_OLTP_MAX_JOIN_RELS] = {false, false, false, false};
+	bool		driving[YAAP_OLTP_MAX_JOIN_RELS] = {false, false, false, false};
+	bool		unique_join[YAAP_OLTP_MAX_JOIN_RELS] = {false, false, false, false};
+	int			i;
+	bool		any_large = false;
 
 	if (parse == NULL ||
 		parse->commandType != CMD_SELECT ||
@@ -1306,7 +1398,7 @@ pg_yaap_is_selective_indexed_oltp_query(const Query *parse)
 			return false;
 	}
 
-	if (nrels < 1 || nrels > 2)
+	if (nrels < 1 || nrels > YAAP_OLTP_MAX_JOIN_RELS)
 		return false;
 
 	pg_yaap_collect_oltp_quals(parse->jointree->quals, rels, nrels);
@@ -1321,18 +1413,80 @@ pg_yaap_is_selective_indexed_oltp_query(const Query *parse)
 		return large[0] && driving[0];
 	}
 
-	/* 2-table inner join: one selective driving index + one unique index probe. */
-	if (rels[0].num_eq_join == 0 || rels[1].num_eq_join == 0)
+	/* 2..4-table inner join: at least one large table, one selective driving
+	 * index, and every other table probed via a unique index on join/const keys. */
+	for (i = 0; i < nrels; i++)
+	{
+		if (rels[i].num_eq_join == 0)
+			return false;
+		pg_yaap_inspect_rel_indexes(&rels[i], &large[i], &driving[i], &unique_join[i]);
+		if (large[i])
+			any_large = true;
+	}
+	if (!any_large)
 		return false;
 
-	pg_yaap_inspect_rel_indexes(&rels[0], &large[0], &driving[0], &unique_join[0]);
-	if (!large[0])
-		return false;
-	pg_yaap_inspect_rel_indexes(&rels[1], &large[1], &driving[1], &unique_join[1]);
-	if (!large[1])
+	for (i = 0; i < nrels; i++)
+	{
+		int			j;
+		bool		others_unique = true;
+
+		if (!driving[i])
+			continue;
+		for (j = 0; j < nrels; j++)
+		{
+			if (j != i && !unique_join[j])
+			{
+				others_unique = false;
+				break;
+			}
+		}
+		if (others_unique)
+			return true;
+	}
+	return false;
+}
+
+static bool
+pg_yaap_user_rels_below_min_pages(const YaapQueryTreeProfile *profile)
+{
+	int64		total_pages = 0;
+	int			i;
+
+	if (pg_yaap_auto_routing_min_pages <= 0 ||
+		profile == NULL ||
+		profile->num_unique_user_relids <= 0 ||
+		profile->user_relids_overflow ||
+		profile->other_from_refs > 0)
 		return false;
 
-	return (driving[0] && unique_join[1]) || (driving[1] && unique_join[0]);
+	for (i = 0; i < profile->num_unique_user_relids; i++)
+	{
+		Relation	rel = table_open(profile->user_relids[i], AccessShareLock);
+		char		relkind = rel->rd_rel->relkind;
+		bool		has_subclass = rel->rd_rel->relhassubclass;
+		int64		pages = (int64) Max(rel->rd_rel->relpages, 0);
+
+		if ((relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW) ||
+			has_subclass)
+		{
+			table_close(rel, AccessShareLock);
+			return false;
+		}
+		if (RELKIND_HAS_STORAGE(relkind))
+		{
+			BlockNumber phys_blocks = RelationGetNumberOfBlocks(rel);
+
+			if ((int64) phys_blocks > pages)
+				pages = (int64) phys_blocks;
+		}
+		table_close(rel, AccessShareLock);
+
+		total_pages += pages;
+		if (total_pages >= (int64) pg_yaap_auto_routing_min_pages)
+			return false;
+	}
+	return total_pages < (int64) pg_yaap_auto_routing_min_pages;
 }
 
 static bool
@@ -1388,6 +1542,15 @@ pg_yaap_should_route_query_to_yaap(const Query *parse, ParamListInfo boundParams
 		if (pg_yaap_trace_hooks)
 			elog(LOG,
 				 "pg_yaap: routing_mode=auto bypassed selective indexed OLTP query to PostgreSQL");
+		return false;
+	}
+
+	if (pg_yaap_user_rels_below_min_pages(&profile))
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG,
+				 "pg_yaap: routing_mode=auto bypassed small-table query below auto_routing_min_pages (%d)",
+				 pg_yaap_auto_routing_min_pages);
 		return false;
 	}
 
@@ -1735,8 +1898,10 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 	result->jitFlags = pg_yaap_forced_jit_flags();
 	plan->scan.scanrelid = 0;
 	/* The standard CustomScan initializer expects INDEX_VAR references into
-	 * custom_scan_tlist, even though YAAP materializes rows via its pipeline. */
-	plan->custom_scan_tlist = copyObject(parse->targetList);
+	 * custom_scan_tlist. Omit resjunk sort/group entries here so InitPlan
+	 * leaves es_junkFilter NULL and ps_ResultTupleDesc matches queryDesc->tupDesc
+	 * when standard_ExecutorRun drives yaap_plan_exec_custom_scan. */
+	plan->custom_scan_tlist = NIL;
 	{
 		ListCell *lc;
 		int attno = 0;
@@ -1744,10 +1909,19 @@ pg_yaap_build_plannedstmt(Query *parse, uint64 plan_id)
 		foreach(lc, parse->targetList)
 		{
 			TargetEntry *source = (TargetEntry *) lfirst(lc);
-			TargetEntry *target = copyObject(source);
+			TargetEntry *scan_tle;
+			TargetEntry *target;
 			Expr *expr = source->expr;
 
+			if (source->resjunk)
+				continue;
 			attno++;
+			scan_tle = copyObject(source);
+			scan_tle->resno = (AttrNumber) attno;
+			plan->custom_scan_tlist = lappend(plan->custom_scan_tlist, scan_tle);
+
+			target = copyObject(source);
+			target->resno = (AttrNumber) attno;
 			target->expr = (Expr *) makeVar(INDEX_VAR, attno,
 				exprType((Node *) expr), exprTypmod((Node *) expr),
 				exprCollation((Node *) expr), 0);
@@ -1920,11 +2094,39 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		Instrumentation *instrument = queryDesc->planstate->instrument;
 		YaapScanState *scan;
 		YaapCountingReceiver receiver = {{0}, original, 0};
-		MemoryContext oldcontext = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
+		MemoryContext oldcontext;
 
 		Assert(IsA(queryDesc->planstate, CustomScanState) &&
 			   ((CustomScanState *) queryDesc->planstate)->methods == &yaap_plan_exec_methods);
 		scan = (YaapScanState *) queryDesc->planstate;
+
+		/*
+		 * When an earlier extension (e.g. pg_stat_statements, auto_explain,
+		 * pgaudit) installed an ExecutorRun_hook before pg_yaap, chain through
+		 * prev_ExecutorRun so its nested-level, timing, and row accounting see
+		 * this execution; standard_ExecutorRun at the bottom of the chain
+		 * pulls tuples through yaap_plan_exec_custom_scan.
+		 */
+		if (prev_ExecutorRun != NULL)
+		{
+			scan->active_query_desc = queryDesc;
+			scan->active_yaap_state = state;
+			scan->allow_standard_exec = true;
+			PG_TRY();
+			{
+				prev_ExecutorRun(queryDesc, direction, count);
+			}
+			PG_FINALLY();
+			{
+				scan->allow_standard_exec = false;
+				scan->active_query_desc = NULL;
+				scan->active_yaap_state = NULL;
+			}
+			PG_END_TRY();
+			return;
+		}
+
+		oldcontext = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
 		receiver.receiver.receiveSlot = yaap_receive_slot;
 		receiver.receiver.rStartup = yaap_receiver_start;
 		receiver.receiver.rShutdown = yaap_receiver_shutdown;

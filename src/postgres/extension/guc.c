@@ -19,6 +19,8 @@
 
 bool pg_yaap_enabled = true;
 int pg_yaap_routing_mode = YAAP_ROUTING_AUTO;
+int pg_yaap_auto_routing_min_pages = 0;
+int pg_yaap_numeric_mode = YAAP_NUMERIC_STRICT;
 bool pg_yaap_trace_hooks = false;
 bool pg_yaap_trace_execution_path = false;
 int pg_yaap_jit_mode = YAAP_JIT_AUTO;
@@ -35,6 +37,7 @@ bool pg_yaap_leader_participation = false;
 int pg_yaap_memory_limit_mb = 256;
 int pg_yaap_memory_soft_limit_mb = -1;
 int pg_yaap_dsa_memory_limit_mb = -1;
+int pg_yaap_global_memory_limit_mb = 0;
 char pg_yaap_bgworker_library_path[MAXPGPATH] = "pg_yaap";
 
 static const struct config_enum_entry yaap_routing_mode_options[] = {
@@ -43,6 +46,25 @@ static const struct config_enum_entry yaap_routing_mode_options[] = {
 	{"all", YAAP_ROUTING_FORCE, true},
 	{NULL, 0, false}
 };
+
+static const struct config_enum_entry yaap_numeric_mode_options[] = {
+	{"strict", YAAP_NUMERIC_STRICT, false},
+	{"bounded", YAAP_NUMERIC_BOUNDED, false},
+	{NULL, 0, false}
+};
+
+static bool
+pg_yaap_check_global_memory_limit(int *newval, void **extra, GucSource source)
+{
+	(void) extra;
+	(void) source;
+	if (newval != NULL && *newval != 0 && *newval < 64)
+	{
+		GUC_check_errdetail("pg_yaap.global_memory_limit must be 0 (disabled) or at least 64MB.");
+		return false;
+	}
+	return true;
+}
 
 static const struct config_enum_entry yaap_jit_mode_options[] = {
 	{"auto", YAAP_JIT_AUTO, false},
@@ -277,6 +299,19 @@ pg_yaap_register_gucs(void)
 							 NULL,
 							 NULL);
 
+	DefineCustomIntVariable("pg_yaap.auto_routing_min_pages",
+							"Minimum total user-relation heap pages required before routing_mode='auto' admits an analytical query (0 disables size gating).",
+							NULL,
+							&pg_yaap_auto_routing_min_pages,
+							0,
+							0,
+							INT_MAX,
+							PGC_USERSET,
+							0,
+							NULL,
+							NULL,
+							NULL);
+
 	DefineCustomBoolVariable("pg_yaap.trace_hooks",
 							 "Emit log messages when pg_yaap planner/executor hooks run.",
 							 NULL,
@@ -409,4 +444,29 @@ pg_yaap_register_gucs(void)
 							"Maximum total YAAP DSA segment capacity (-1 uses the automatic payload plus metadata limit).",
 							NULL, &pg_yaap_dsa_memory_limit_mb, -1, -1, INT_MAX / 1024,
 							PGC_USERSET, GUC_UNIT_MB, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pg_yaap.global_memory_limit",
+							"Instance-wide shared breaker memory ceiling across all concurrent YAAP queries (0 disables).",
+							NULL,
+							&pg_yaap_global_memory_limit_mb,
+							0,
+							0,
+							INT_MAX / 1024,
+							PGC_SUSET,
+							GUC_UNIT_MB,
+							pg_yaap_check_global_memory_limit,
+							NULL,
+							NULL);
+
+	DefineCustomEnumVariable("pg_yaap.numeric_mode",
+							 "NUMERIC precision compatibility policy ('strict' falls back to PostgreSQL when exact arbitrary-precision semantics cannot be proven; 'bounded' enables fixed-point DECIMAL acceleration on unconstrained NUMERIC).",
+							 NULL,
+							 &pg_yaap_numeric_mode,
+							 YAAP_NUMERIC_STRICT,
+							 yaap_numeric_mode_options,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 }

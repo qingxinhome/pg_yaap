@@ -55,7 +55,9 @@ static constexpr int kJitFastNumericScale = 2;
 static void
 pg_yaap_jit_store_numeric_int64_fast(const char *ptr, int64_t *dst)
 {
-	DecodeNumeric64ToSlot(ptr, 18, kJitFastNumericScale, dst);
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		DecodeNumeric64ToSlot(ptr, 18, kJitFastNumericScale, dst);
+	});
 }
 
 static void
@@ -64,7 +66,9 @@ pg_yaap_jit_store_numeric64_scaled(const char *ptr,
 								   int32_t target_prec,
 								   int32_t target_scale)
 {
-	DecodeNumeric64ToSlot(ptr, target_prec, target_scale, dst);
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		DecodeNumeric64ToSlot(ptr, target_prec, target_scale, dst);
+	});
 }
 
 static void
@@ -72,22 +76,27 @@ pg_yaap_jit_store_numeric128_scaled(const char *ptr,
 									void *dst,
 									int32_t target_scale)
 {
-	DecodeNumeric128ToSlot(ptr, target_scale, reinterpret_cast<NumericWideInt *>(dst));
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		DecodeNumeric128ToSlot(ptr, target_scale, reinterpret_cast<NumericWideInt *>(dst));
+	});
 }
 
 static void
 pg_yaap_jit_store_stringref_fallback(const char *ptr, void *dst)
 {
-	struct varlena *v = (struct varlena *) ptr;
-	struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
-	const char *vptr = VARDATA_ANY(detoasted);
-	const uint32_t len = static_cast<uint32_t>(VARSIZE_ANY_EXHDR(detoasted));
-	VecStringRef ref = (len <= VecStringRef::kInlineLength)
-		? VecStringRef::MakeInline(vptr, len)
-		: VecStringRef::MakeExternal(detoasted == v ? vptr : ptr, len);
-	std::memcpy(dst, &ref, sizeof(ref));
-	if (detoasted != v)
-		pfree(detoasted);
+	yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		struct varlena *v = (struct varlena *) ptr;
+		struct varlena *detoasted = VARATT_IS_EXTENDED(v)
+			? yaap::postgres::InvokePgKernelCall([&]() { return pg_detoast_datum_packed(v); })
+			: v;
+		yaap::postgres::ScopedPallocPtr<struct varlena> guard(detoasted, v);
+		const char *vptr = VARDATA_ANY(detoasted);
+		const uint32_t len = static_cast<uint32_t>(VARSIZE_ANY_EXHDR(detoasted));
+		VecStringRef ref = (len <= VecStringRef::kInlineLength)
+			? VecStringRef::MakeInline(vptr, len)
+			: VecStringRef::MakeExternal(detoasted == v ? vptr : ptr, len);
+		std::memcpy(dst, &ref, sizeof(ref));
+	});
 }
 
 static void
@@ -104,12 +113,10 @@ pg_yaap_jit_store_stringref_owned(const char *ptr, void *dst, void *chunk_ptr)
 	/* Never allow a C++ exception to unwind across a raw LLVM JIT frame. */
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		struct varlena *v = (struct varlena *) ptr;
-		struct varlena *detoasted = VARATT_IS_EXTENDED(v) ? pg_detoast_datum_packed(v) : v;
-		struct DetoastGuard {
-			const struct varlena *raw;
-			struct varlena *packed;
-			~DetoastGuard() { if (packed != nullptr && packed != raw) pfree(packed); }
-		} guard{v, detoasted};
+		struct varlena *detoasted = VARATT_IS_EXTENDED(v)
+			? yaap::postgres::InvokePgKernelCall([&]() { return pg_detoast_datum_packed(v); })
+			: v;
+		yaap::postgres::ScopedPallocPtr<struct varlena> guard(detoasted, v);
 		char *vptr = VARDATA_ANY(detoasted);
 		int len = VARSIZE_ANY_EXHDR(detoasted);
 		VecStringRef ref = chunk->store_string_bytes(vptr, static_cast<uint32_t>(len));

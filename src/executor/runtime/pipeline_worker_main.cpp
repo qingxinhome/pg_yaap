@@ -45,6 +45,7 @@ extern "C" {
 #include "runtime/pipeline_descriptor.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
 #include "runtime/runtime_dsm.hpp"
+#include "buffer_manager/yaap_buffer_shared.hpp"
 #include "runtime/execution_trace.hpp"
 #include "runtime/task.hpp"
 #include "runtime/task_scheduler.hpp"
@@ -92,6 +93,13 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 						   volatile bool *dsm_detached_out)
 {
 	dsa_area *dsa = dsa_attach_in_place(dsa_buf, seg);
+	if (DsaPointerIsValid(ctl->buffer_state_root))
+	{
+		auto *bstate = static_cast<buffer::YaapBufferSharedState *>(
+			dsa_get_address(dsa, ctl->buffer_state_root));
+		if (bstate != nullptr && bstate->global_hard_limit > 0)
+			buffer::YaapBufferPreattachGlobalBudget();
+	}
 	PGPROC *leader_proc = (ctl->leader_proc != nullptr && ctl->leader_proc->pid == ctl->leader_pid)
 		? ctl->leader_proc
 		: BackendPidGetProc(ctl->leader_pid);

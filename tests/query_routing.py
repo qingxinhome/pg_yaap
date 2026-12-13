@@ -874,6 +874,45 @@ ORDER BY id;
                 f'Partitioned pre_projection host UDF invalidation mismatch:\n--- PG ---\n{pg_inval}\n--- YAAP ---\n{yaap_inval}'
             )
         print('[PASS] admission_review_fixes_ordering_srf_semantic_key_and_pre_proj', flush=True)
+
+        # 5. Selective indexed OLTP 2-table join (large driving table >= 1000 pages + small unique-indexed lookup table)
+        #    and pg_yaap.auto_routing_min_pages small-table gate
+        checked_sql(f"""
+        SET search_path TO {SCHEMA}, public;
+        CREATE TABLE oltp_big (
+            id int PRIMARY KEY,
+            dim_id int NOT NULL,
+            pad text NOT NULL
+        );
+        INSERT INTO oltp_big
+        SELECT g, (g % 20) + 1, repeat('x', 220)
+        FROM generate_series(1, 36000) AS g;
+        ANALYZE oltp_big;
+        """)
+        assert_routing_and_parity(
+            'auto_bypass_selective_indexed_oltp_2table_join',
+            'SELECT b.id, d.label FROM oltp_big b JOIN dim_t d ON b.dim_id = d.grp WHERE b.id = 12345;',
+            expect_yaap=False,
+        )
+        assert_routing_and_parity(
+            'auto_routing_min_pages_bypasses_small_table_agg',
+            'SELECT grp, count(*), sum(val) FROM user_t GROUP BY grp ORDER BY grp;',
+            expect_yaap=False,
+            extra_setup='SET pg_yaap.auto_routing_min_pages = 500;',
+        )
+        assert_routing_and_parity(
+            'auto_routing_min_pages_bypasses_small_table_join',
+            'SELECT d.label, count(*) FROM user_t u JOIN dim_t d ON u.grp = d.grp GROUP BY d.label ORDER BY d.label;',
+            expect_yaap=False,
+            extra_setup='SET pg_yaap.auto_routing_min_pages = 500;',
+        )
+        assert_routing_and_parity(
+            'auto_routing_min_pages_admits_large_table_agg',
+            'SELECT dim_id, count(*) FROM oltp_big GROUP BY dim_id ORDER BY dim_id;',
+            expect_yaap=True,
+            extra_setup='SET pg_yaap.auto_routing_min_pages = 500;',
+        )
+        print('[PASS] selective_oltp_join_and_auto_routing_min_pages', flush=True)
     finally:
         run_sql(f'DROP SCHEMA IF EXISTS {s1} CASCADE;\nDROP SCHEMA IF EXISTS {s2} CASCADE;')
 

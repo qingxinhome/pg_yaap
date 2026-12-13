@@ -133,6 +133,7 @@ public:
 
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
 	void SetProbeBatch(OperatorState &state, dsa_pointer batch_dp);
+	void SetProbeBatchChunkOrdinalBase(OperatorState &state, uint64_t base_ord);
 	void BuildBatchPartition(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t partition_id);
 	bool IsBatchBuildRowMatched(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx) const;
 	void EmitBuildResultRow(ExecCtx &ctx, dsa_pointer batch_dp, uint32_t row_idx,

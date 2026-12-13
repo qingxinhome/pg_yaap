@@ -40,6 +40,18 @@ RuntimeDsmOnDetach(dsm_segment *seg, Datum arg)
 		return;
 	if (state->runtime_dsa != nullptr)
 	{
+		shm_toc *toc = shm_toc_attach(PIPELINE_DSM_MAGIC, dsm_segment_address(seg));
+		if (toc != nullptr)
+		{
+			auto *control = static_cast<PipelineSharedControl *>(
+				shm_toc_lookup(toc, PIPELINE_DSM_KEY_CONTROL, true));
+			if (control != nullptr && DsaPointerIsValid(control->buffer_state_root))
+			{
+				auto *buffer_state = static_cast<buffer::YaapBufferSharedState *>(
+					dsa_get_address(state->runtime_dsa, control->buffer_state_root));
+				buffer::YaapBufferReleaseAllGlobalBytes(buffer_state);
+			}
+		}
 		dsa_detach(state->runtime_dsa);
 		state->runtime_dsa = nullptr;
 	}
@@ -176,12 +188,19 @@ CreateRuntimeDsm(PgYaapQueryState *state, const char **error_out)
 	dsa_set_size_limit(area, static_cast<size_t>(dsa_limit));
 	shm_toc_insert(toc, PIPELINE_DSM_KEY_DSA, dsa_place);
 
+	const uint64_t global_hard_limit = pg_yaap_global_memory_limit_mb > 0
+		? static_cast<uint64_t>(pg_yaap_global_memory_limit_mb) * 1024u * 1024u
+		: 0;
+	if (global_hard_limit > 0)
+		buffer::YaapBufferPreattachGlobalBudget();
+
 	dsa_pointer buffer_state_dp = dsa_allocate0(area, sizeof(buffer::YaapBufferSharedState));
 	auto *buffer_state = static_cast<buffer::YaapBufferSharedState *>(
 		dsa_get_address(area, buffer_state_dp));
 	buffer::YaapBufferSharedStateInit(buffer_state,
 								  runtime_dsa_limit - control_bytes,
-								  soft_limit);
+								  soft_limit,
+								  global_hard_limit);
 	control->buffer_state_root = buffer_state_dp;
 	control->shared_segment_arena_root = buffer::YaapSharedSegmentArenaCreate(
 		area, buffer_state, 1, kSharedSegmentSizeBytes);
@@ -221,6 +240,7 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 					? static_cast<buffer::YaapBufferSharedState *>(
 						dsa_get_address(state->runtime_dsa, control->buffer_state_root))
 					: nullptr;
+				buffer::YaapBufferReleaseAllGlobalBytes(buffer_state);
 				if (buffer_state != nullptr && pg_yaap_trace_execution_path)
 				{
 					auto *small_arena = buffer::YaapSharedSegmentArenaResolve(
