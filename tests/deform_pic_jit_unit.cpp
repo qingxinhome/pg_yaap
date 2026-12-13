@@ -658,6 +658,42 @@ main(int argc, char **argv)
 	TestPaddingImmuneRequestHashing();
 	TestPicObjCacheRelocationAndInlineFastPaths(vt);
 
+	/* Verify single-flight abort_compile fires cleanly if lookup runs without a store callback */
+	{
+		static uint32_t g_abort_calls = 0;
+		const YaapJitObjCacheCallbacks abort_only_cbs = {
+			nullptr,
+			[](void *, uint64_t, uint32_t, const void *, size_t, const void **, size_t *, void **) -> bool {
+				return false; /* cache miss + single-flight claim */
+			},
+			nullptr, /* no store callback -> must release claim via abort_compile */
+			nullptr,
+			[](void *, uint64_t, uint32_t, const void *, size_t) {
+				++g_abort_calls;
+			}
+		};
+		vt.set_object_cache_callbacks(&abort_only_cbs);
+		const YaapJitAttMeta a1[1] = {{4, 4, 1, 0}};
+		const YaapJitTargetMeta t1[1] = {{0, 0, YAAP_JIT_DECODE_INT32, 0, 0, 0, 0}};
+		YaapJitCompileRequest r1{};
+		r1.abi_version = YAAP_JIT_PROVIDER_ABI_VERSION;
+		r1.layout = &kMockLayout;
+		r1.helpers = &kHelpersA;
+		r1.atts = a1;
+		r1.natts = 1;
+		r1.targets = t1;
+		r1.ntargets = 1;
+		r1.last_att_index = 0;
+		r1.want_batch = false;
+		r1.opt_tier = YAAP_JIT_OPT_LIGHT_O1;
+		r1.bypass_obj_cache = false;
+		YaapJitCompileResult out1{};
+		Check(vt.compile_deform(&r1, &out1, err, sizeof(err)), "Compile with store==nullptr");
+		Check(g_abort_calls == 1, "abort_compile invoked when object cache store is skipped");
+		vt.release_context(out1.context);
+		vt.set_object_cache_callbacks(nullptr);
+	}
+
 	vt.shutdown();
 	dlclose(dl);
 	std::printf("PASS: PIC Deform JIT + .o Relocation + Inline <=12B StringView Unit Suite\n");

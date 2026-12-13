@@ -64,6 +64,8 @@ void pg_yaap_resolve_bgworker_library_path(void);
 
 bool pg_yaap_jit_deform_is_available(const char **failure_reason,
 									 const char **backend_name);
+void pg_yaap_jit_enter_execution(void);
+void pg_yaap_jit_leave_execution(void);
 void pg_yaap_jit_invalidate_cache(void);
 void pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
 void pg_yaap_explain_jit_properties(struct ExplainState *es);

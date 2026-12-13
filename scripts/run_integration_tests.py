@@ -44,6 +44,7 @@ FULL_SUITE = [
     ('bounded_portal.py', []),
     ('executor_instrumentation.py', []),
     ('query_routing.py', []),
+    ('ch_optimizations_regression.py', []),
 ]
 
 NO_LLVM_SUITE = [
@@ -58,6 +59,7 @@ NO_LLVM_SUITE = [
     ('bounded_portal.py', []),
     ('executor_instrumentation.py', []),
     ('query_routing.py', []),
+    ('ch_optimizations_regression.py', []),
 ]
 
 

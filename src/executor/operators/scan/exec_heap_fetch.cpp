@@ -13,7 +13,10 @@ extern "C" {
 #include <algorithm>
 
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 #include "runtime/cancel.hpp"
+#include "runtime/dsm_control.hpp"
+#include "vector/llvmjit_deform_datachunk.h"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -104,6 +107,11 @@ struct FetchReq {
 HeapFetchOperatorState::~HeapFetchOperatorState()
 {
 	single_cache.deformer.reset();
+	if (single_cache.jit_context != nullptr)
+	{
+		pg_yaap_release_llvm_jit_context(single_cache.jit_context);
+		single_cache.jit_context = nullptr;
+	}
 	if (single_cache.rel != nullptr)
 	{
 		relation_close(single_cache.rel, AccessShareLock);
@@ -113,6 +121,11 @@ HeapFetchOperatorState::~HeapFetchOperatorState()
 	for (auto &pc : part_caches)
 	{
 		pc.deformer.reset();
+		if (pc.jit_context != nullptr)
+		{
+			pg_yaap_release_llvm_jit_context(pc.jit_context);
+			pc.jit_context = nullptr;
+		}
 		if (pc.rel != nullptr)
 		{
 			relation_close(pc.rel, AccessShareLock);
@@ -337,6 +350,43 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 			content_locked = false;
 
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				pc.fetched_rows += page_n;
+				if (!pc.jit_checked && pc.fetched_rows >= 64u && pc.deformer != nullptr)
+				{
+					pc.jit_checked = true;
+					const YaapJitMode mode = (ctx.control != nullptr)
+						? static_cast<YaapJitMode>(ctx.control->jit_mode)
+						: static_cast<YaapJitMode>(pg_yaap_jit_mode);
+					if (mode != YAAP_JIT_OFF && pc.deform_program.ntargets >= 2)
+					{
+						JitDeformFunc fn = nullptr;
+						void *jc = nullptr;
+						const char *err = nullptr;
+						uint64_t compile_ns = 0;
+						bool cache_hit = false;
+						if (pg_yaap_try_compile_jit_deform_to_datachunk(pc.tupdesc,
+						                                                &pc.deform_program,
+						                                                &fn,
+						                                                &jc,
+						                                                &err,
+						                                                nullptr,
+						                                                &compile_ns,
+						                                                &cache_hit) &&
+						    fn != nullptr)
+						{
+							pc.jit_context = jc;
+							pc.deformer->set_jit_func(fn);
+							if (ctx.control != nullptr)
+							{
+								pg_atomic_fetch_add_u32(&ctx.control->jit_compiled_count, 1);
+								if (cache_hit)
+									pg_atomic_fetch_add_u32(&ctx.control->jit_cache_hit_count, 1);
+								else if (compile_ns > 0)
+									pg_atomic_fetch_add_u64(&ctx.control->jit_compile_ns, compile_ns);
+							}
+						}
+					}
+				}
 				for (uint16_t m = 0; m < page_n; ++m)
 					pc.deformer->deform_tuple_header(page_hdrs[m], page_rows[m], bindings);
 				NoteDeformDecimalSpecial(chunk, pc.deform_program);

@@ -535,6 +535,72 @@ def main():
             """
         )
 
+        # 4) Review round 3: unkeyed COUNT(DISTINCT ...) over DICTIONARY & CONSTANT string columns
+        #    (covers empty strings '', NULLs, <=12B inline strings, and >12B external strings)
+        checked_sql("""
+            CREATE TABLE dict_distinct_dim (
+                id int4 PRIMARY KEY,
+                s text,
+                v int4
+            );
+            INSERT INTO dict_distinct_dim VALUES
+                (0, '', 10),
+                (1, NULL, 20),
+                (2, 'short_a', 30),
+                (3, 'short_b', 40),
+                (4, 'external_long_dictionary_string_alpha_12345', 50),
+                (5, 'external_long_dictionary_string_beta_67890', 60),
+                (6, '', 70),
+                (7, '   trimmed_external_long_string_value   ', 80);
+            CREATE TABLE dict_distinct_fact (
+                id int4,
+                pad int4
+            );
+            INSERT INTO dict_distinct_fact
+            SELECT (g % 8)::int4, g::int4
+            FROM generate_series(1, 12000) g;
+            ANALYZE dict_distinct_dim;
+            ANALYZE dict_distinct_fact;
+        """)
+        assert_parity(
+            'review_unkeyed_count_distinct_on_join_dictionary_strings',
+            """
+            SELECT count(DISTINCT d.s)
+            FROM dict_distinct_fact f
+            JOIN dict_distinct_dim d ON f.id = d.id;
+            """
+        )
+        assert_parity(
+            'review_unkeyed_count_distinct_on_projected_dictionary_strings',
+            """
+            SELECT count(DISTINCT upper(btrim(d.s)))
+            FROM dict_distinct_fact f
+            JOIN dict_distinct_dim d ON f.id = d.id;
+            """
+        )
+        assert_parity(
+            'review_unkeyed_count_distinct_on_constant_empty_and_nonempty_strings',
+            """
+            SELECT
+                (SELECT count(DISTINCT ''::text) FROM dict_distinct_fact WHERE pad <= 3000) AS c_empty,
+                (SELECT count(DISTINCT 'const_long_dictionary_test_string_12345'::text) FROM dict_distinct_fact WHERE pad <= 3000) AS c_nonempty,
+                (SELECT count(DISTINCT NULL::text) FROM dict_distinct_fact WHERE pad <= 3000) AS c_null;
+            """
+        )
+
+        # 5) Review round 3: multi-step chained dictionary-domain expressions recycling scratch slots
+        assert_parity(
+            'review_chained_dictionary_domain_scratch_slot_reuse',
+            """
+            SELECT
+                count(*),
+                count(DISTINCT upper(btrim(d.s || '_tail'))),
+                sum(((d.v + 7) * 3) - (d.v - 5))
+            FROM dict_distinct_fact f
+            JOIN dict_distinct_dim d ON f.id = d.id;
+            """
+        )
+
         print('=== ALL CH OPTIMIZATIONS (OPTS 1-6) DIFFERENTIAL PARITY CHECKS PASSED ===')
     finally:
         checked_sql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')

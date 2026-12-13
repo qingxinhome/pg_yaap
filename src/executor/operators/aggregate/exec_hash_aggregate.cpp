@@ -1721,8 +1721,6 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 	const TdcAggregateDesc &distinct_agg = local.layout->aggregates()[local.distinct_agg_idx];
 	const bool unkeyed = (local.layout->column_count == 0);
 	const bool dedup_unkeyed_empty_str = unkeyed && distinct_agg.input_is_string != 0;
-	const VecStringRef *const distinct_strs = dedup_unkeyed_empty_str
-		? in.try_string_col(distinct_agg.src_col_idx) : nullptr;
 
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> distinct_hashes;
 	std::array<uint64_t, PIPELINE_DEFAULT_CHUNK_SIZE> group_hashes;
@@ -1764,7 +1762,8 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 			partitions[row_idx] = UINT32_MAX;
 			continue;
 		}
-		if (dedup_unkeyed_empty_str && distinct_strs[row_idx].len == 0)
+		if (dedup_unkeyed_empty_str &&
+		    in.get_string_ref(distinct_agg.src_col_idx, row_idx).len == 0)
 		{
 			if (local.seen_empty_distinct_str)
 			{

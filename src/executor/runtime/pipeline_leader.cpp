@@ -298,6 +298,12 @@ FormatEpochPipelineStats(const void *plan_base,
 			out += OpKindName(op.kind);
 			out += "(rows=" + std::to_string(rows) +
 				   ", calls=" + std::to_string(calls);
+			if (op.kind == OpKind::HEAP_FETCH)
+			{
+				if (const auto *fs = ResolveArenaSchema(plan_base, plan_bytes, op.body.heap_fetch.fetch_schema);
+				    fs != nullptr)
+					out += ", deferred_cols=" + std::to_string(fs->n_columns);
+			}
 			if (channels != nullptr && op.shared_channel_id < control->num_shared_channels)
 			{
 				const dsa_pointer pdp = static_cast<dsa_pointer>(
@@ -392,6 +398,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 	cleanup.handles = &handles;
 	volatile bool leader_snapshot_pushed = false;
+	volatile bool jit_exec_active = true;
+	pg_yaap_jit_enter_execution();
 	LeaderOutputSession leader_session;
 
 	bool success = false;
@@ -1050,7 +1058,11 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 		CHECK_FOR_INTERRUPTS();
 		cleanup.control = nullptr;
-		pg_yaap_proc_exit_release_jit_contexts(0, (Datum) 0);
+		if (jit_exec_active)
+		{
+			jit_exec_active = false;
+			pg_yaap_jit_leave_execution();
+		}
 		yaap::core::decimal_special::Detach();
 		DestroyRuntimeDsm(state);
 		state->plan_mode = PG_YAAP_PLAN_NONE;
@@ -1091,7 +1103,11 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			DestroyRuntimeDsm(cleanup.state);
 		/* PG_RE_THROW skips operator destructors. Drain the raw-pointer
 		 * registry before transaction abort releases its ResourceOwner. */
-		pg_yaap_proc_exit_release_jit_contexts(1, (Datum) 0);
+		if (jit_exec_active)
+		{
+			jit_exec_active = false;
+			pg_yaap_jit_leave_execution();
+		}
 		yaap::core::decimal_special::Detach();
 		/*
 		 * Bug L: do NOT DestroyLeaderMemoryContext here. PG_RE_THROW
@@ -1103,6 +1119,11 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		ReThrowError(query_error);
 	}
 	PG_END_TRY();
+	if (jit_exec_active)
+	{
+		jit_exec_active = false;
+		pg_yaap_jit_leave_execution();
+	}
 	return success;
 }
 

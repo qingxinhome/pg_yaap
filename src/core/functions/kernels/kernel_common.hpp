@@ -679,10 +679,13 @@ TryEvalUnaryOnDictionaryDomain(EvalCtx &ctx,
 	const EvalValidityMask *in_v = in_cv->try_validity();
 	const bool in_has_nulls = (in_v != nullptr && !in_v->all_valid);
 
-	arena.ClearConstant(out_op.slot);
-	Out *__restrict out_data = EnsureTypedSlot<Out>(arena, out_op.slot);
+	/* Output slot is guaranteed disjoint from in_op.slot and covers the full
+	 * dense batch: reset any prior DICTIONARY/CONSTANT/string-buffer state
+	 * before allocating writable storage so EnsureWritableFlat never triggers
+	 * a spurious 2048-row Flatten on dead values. */
 	ColumnVector &out_cv = arena.Col(out_op.slot);
-	out_cv.ResetValidityAllValid();
+	out_cv.PrepareForReuse();
+	Out *__restrict out_data = out_cv.template EnsureWritableFlat<Out>(0, false);
 	EvalValidityMask *out_v = nullptr;
 
 	if constexpr (std::is_same_v<Out, EvalStringRef>)
@@ -739,7 +742,8 @@ TryEvalBinaryOnDictionaryDomain(EvalCtx &ctx,
                                 const StepOperand &out_op,
                                 EvalFn &&eval_pair)
 {
-	if (ctx.active_rows_override != nullptr || batch.has_selection || ctx.partial_selection)
+	if (ctx.active_rows_override != nullptr || batch.has_selection || ctx.partial_selection ||
+	    out_op.slot == lhs_op.slot || out_op.slot == rhs_op.slot)
 		return false;
 	const uint16_t count = batch.physical_count;
 	if (count < 64)
@@ -814,10 +818,9 @@ TryEvalBinaryOnDictionaryDomain(EvalCtx &ctx,
 	const bool l_has_nulls = (l_v != nullptr && !l_v->all_valid);
 	const bool r_has_nulls = (r_v != nullptr && !r_v->all_valid);
 
-	arena.ClearConstant(out_op.slot);
-	Out *__restrict out_data = EnsureTypedSlot<Out>(arena, out_op.slot);
 	ColumnVector &out_cv = arena.Col(out_op.slot);
-	out_cv.ResetValidityAllValid();
+	out_cv.PrepareForReuse();
+	Out *__restrict out_data = out_cv.template EnsureWritableFlat<Out>(0, false);
 	EvalValidityMask *out_v = nullptr;
 
 	if constexpr (std::is_same_v<Out, EvalStringRef>)

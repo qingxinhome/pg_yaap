@@ -27,6 +27,8 @@ void pg_yaap_release_llvm_jit_context(void *context);
 } /* namespace pg_yaap */
 
 extern "C" {
+void pg_yaap_jit_enter_execution(void);
+void pg_yaap_jit_leave_execution(void);
 void pg_yaap_proc_exit_release_jit_contexts(int code, Datum arg);
 bool pg_yaap_jit_deform_is_available(const char **failure_reason,
 									 const char **backend_name);

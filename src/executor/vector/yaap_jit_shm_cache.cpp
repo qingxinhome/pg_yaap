@@ -398,13 +398,52 @@ shm_cache_lookup_impl(uint64_t key_hash,
 	const TimestampTz wait_deadline_us = wait_start_us + kMaxSingleFlightWaitUs;
 	bool counted_wait = false;
 
+	auto try_lease_ready_slot = [&](int32_t slot_idx,
+									uint64_t expected_ring_start,
+									uint32_t expected_obj_len) -> int {
+		/* Allocate lease buffer OUTSIDE seg->lock, then re-verify under LW_SHARED. */
+		uint8_t *buf = static_cast<uint8_t *>(std::malloc(expected_obj_len));
+		if (buf == nullptr)
+			return -1;
+
+		LWLockAcquire(&seg->lock, LW_SHARED);
+		YaapJitShmSlot &s = seg->slots[slot_idx];
+		if (s.state == kSlotReady &&
+			s.key_hash == key_hash &&
+			s.key_fp2 == key_fp2 &&
+			s.kind_tag == kind_tag &&
+			s.ring_start == expected_ring_start &&
+			s.key_len == key_len &&
+			s.obj_len == expected_obj_len &&
+			slot_ring_bytes_alive(seg, s) &&
+			ring_equals(seg, expected_ring_start, key_bytes, key_len))
+		{
+			copy_from_ring(seg,
+						   expected_ring_start + static_cast<uint64_t>(key_len),
+						   expected_obj_len,
+						   buf);
+			const uint64_t seq = pg_atomic_fetch_add_u64(&seg->access_clock, 1) + 1;
+			pg_atomic_write_u64(&s.last_access_seq, seq);
+			pg_atomic_fetch_add_u64(&seg->hits, 1);
+			LWLockRelease(&seg->lock);
+			*out_bytes = buf;
+			*out_len = expected_obj_len;
+			*out_lease = buf;
+			return 1;
+		}
+		LWLockRelease(&seg->lock);
+		std::free(buf);
+		return 0;
+	};
+
 	for (;;)
 	{
 		if (QueryCancelPending || ProcDiePending)
 			return false;
 
 		/* Fast shared-lock check for READY hit or active single-flight compiler.
-		 * Never call malloc or upgrade to LW_EXCLUSIVE on the hit path. */
+		 * Note: aborted compiles reset slots to kSlotEmpty without tombstones, so
+		 * always scan the full 16-slot probe window rather than breaking on holes. */
 		bool need_exclusive = false;
 		bool wait_for_peer = false;
 		int32_t hit_idx = -1;
@@ -419,7 +458,7 @@ shm_cache_lookup_impl(uint64_t key_hash,
 			if (s.state == kSlotEmpty)
 			{
 				need_exclusive = true;
-				break;
+				continue;
 			}
 			if (s.key_hash != key_hash || s.key_fp2 != key_fp2 || s.kind_tag != kind_tag)
 				continue;
@@ -429,7 +468,7 @@ shm_cache_lookup_impl(uint64_t key_hash,
 				if (!slot_ring_bytes_alive(seg, s))
 				{
 					need_exclusive = true;
-					break;
+					continue;
 				}
 				/* Byte-exact descriptor verification prevents hash-collision wrong-code hits. */
 				if (s.key_len != key_len || !ring_equals(seg, s.ring_start, key_bytes, key_len))
@@ -473,34 +512,11 @@ shm_cache_lookup_impl(uint64_t key_hash,
 
 		if (hit_idx >= 0)
 		{
-			/* Allocate lease buffer OUTSIDE seg->lock, then re-verify under LW_SHARED. */
-			uint8_t *buf = static_cast<uint8_t *>(std::malloc(hit_obj_len));
-			if (buf == nullptr)
-				return false;
-
-			LWLockAcquire(&seg->lock, LW_SHARED);
-			YaapJitShmSlot &s = seg->slots[hit_idx];
-			if (s.state == kSlotReady &&
-				s.key_hash == key_hash &&
-				s.key_fp2 == key_fp2 &&
-				s.kind_tag == kind_tag &&
-				s.ring_start == hit_ring_start &&
-				s.key_len == key_len &&
-				s.obj_len == hit_obj_len &&
-				slot_ring_bytes_alive(seg, s))
-			{
-				copy_from_ring(seg, hit_ring_start + static_cast<uint64_t>(key_len), hit_obj_len, buf);
-				const uint64_t seq = pg_atomic_fetch_add_u64(&seg->access_clock, 1) + 1;
-				pg_atomic_write_u64(&s.last_access_seq, seq);
-				pg_atomic_fetch_add_u64(&seg->hits, 1);
-				LWLockRelease(&seg->lock);
-				*out_bytes = buf;
-				*out_len = hit_obj_len;
-				*out_lease = buf;
+			const int leased = try_lease_ready_slot(hit_idx, hit_ring_start, hit_obj_len);
+			if (leased == 1)
 				return true;
-			}
-			LWLockRelease(&seg->lock);
-			std::free(buf);
+			if (leased < 0)
+				return false;
 			continue;
 		}
 
@@ -527,7 +543,9 @@ shm_cache_lookup_impl(uint64_t key_hash,
 			int32_t lru_idx = static_cast<int32_t>(base);
 			uint64_t lru_seq = UINT64_MAX;
 			bool retry_wait = false;
-			bool race_ready_hit = false;
+			int32_t race_hit_idx = -1;
+			uint64_t race_ring_start = 0;
+			uint32_t race_obj_len = 0;
 
 			for (uint32_t step = 0; step < kMaxProbeSteps; ++step)
 			{
@@ -543,7 +561,9 @@ shm_cache_lookup_impl(uint64_t key_hash,
 					{
 						if (s.key_len != key_len || !ring_equals(seg, s.ring_start, key_bytes, key_len))
 							goto check_eviction_candidate;
-						race_ready_hit = true;
+						race_hit_idx = static_cast<int32_t>(idx);
+						race_ring_start = s.ring_start;
+						race_obj_len = s.obj_len;
 						break;
 					}
 					if (s.state == kSlotCompiling && s.compiler_pid != MyProcPid &&
@@ -592,11 +612,14 @@ shm_cache_lookup_impl(uint64_t key_hash,
 				}
 			}
 
-			if (race_ready_hit)
+			if (race_hit_idx >= 0)
 			{
-				/* Peer published kSlotReady right before we took LW_EXCLUSIVE: loop back
-				 * to the lock-free-malloc LW_SHARED hit path. */
 				LWLockRelease(&seg->lock);
+				const int leased = try_lease_ready_slot(race_hit_idx, race_ring_start, race_obj_len);
+				if (leased == 1)
+					return true;
+				if (leased < 0)
+					return false;
 				continue;
 			}
 
