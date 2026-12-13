@@ -39,6 +39,7 @@ void YaapBufferSharedStateInit(YaapBufferSharedState *state,
 void YaapBufferPreattachGlobalBudget(void);
 void YaapBufferReleaseAllGlobalBytes(YaapBufferSharedState *state);
 uint64_t YaapBufferGlobalResidentBytes(void);
+uint64_t YaapBufferEffectiveHardLimit(const YaapBufferSharedState *state);
 
 bool YaapBufferTryChargeExternalBytes(YaapBufferSharedState *state,
 								  uint64_t bytes);

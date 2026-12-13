@@ -895,6 +895,16 @@ ORDER BY id;
             expect_yaap=False,
         )
         assert_routing_and_parity(
+            'auto_bypass_selective_indexed_oltp_3table_chain_join',
+            'SELECT b.id, d1.label, d2.label FROM oltp_big b JOIN dim_t d1 ON b.dim_id = d1.grp JOIN dim_t d2 ON d1.grp = d2.grp WHERE b.id = 12345;',
+            expect_yaap=False,
+        )
+        assert_routing_and_parity(
+            'auto_yaap_disconnected_mutual_pk_4table_join_not_bypassed',
+            'SELECT count(*) FROM dim_t d1 JOIN dim_t d2 ON d1.grp = d2.grp, oltp_big b1 JOIN oltp_big b2 ON b1.id = b2.id WHERE d1.grp = 1;',
+            expect_yaap=True,
+        )
+        assert_routing_and_parity(
             'auto_routing_min_pages_bypasses_small_table_agg',
             'SELECT grp, count(*), sum(val) FROM user_t GROUP BY grp ORDER BY grp;',
             expect_yaap=False,

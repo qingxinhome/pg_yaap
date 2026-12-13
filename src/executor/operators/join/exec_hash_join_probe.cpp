@@ -385,13 +385,14 @@ uint64_t AdmissionBudget(ExecCtx &ctx, ProbePayload *p, bool hard_mode = false) 
 	}
 	if (p != nullptr && DsaPointerIsValid(p->arena_dp))
 		add_evictable(p->arena_dp);
+	const uint64_t eff_hard = buffer::YaapBufferEffectiveHardLimit(budget);
 	const uint64_t resident = buffer::YaapBufferResidentBytes(budget);
 	const uint64_t fixed = resident > evictable ? resident - evictable : 0;
 	const uint64_t reserve = hard_mode
-		? std::min<uint64_t>(budget->hard_limit / 16u, 8u * 1024u * 1024u)
-		: budget->hard_limit / 4u;
-	const uint64_t available = budget->hard_limit > fixed ? budget->hard_limit - fixed : 0;
-	const uint64_t cap = hard_mode ? budget->hard_limit : p->budget;
+		? std::min<uint64_t>(eff_hard / 16u, 8u * 1024u * 1024u)
+		: eff_hard / 4u;
+	const uint64_t available = eff_hard > fixed ? eff_hard - fixed : 0;
+	const uint64_t cap = hard_mode ? eff_hard : std::min(p->budget, eff_hard);
 	return std::min(cap, available > reserve ? available - reserve : 0);
 }
 
@@ -1035,6 +1036,7 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
 	auto append_one = [&](buffer::YaapSegmentedTdc &w, dsa_pointer layout_dp,
 	                      const TupleDataLayout *layout, uint32_t seg_rows,
 	                      uint32_t heap, const char *label,
+	                      uint64_t &io_seg_bytes,
 	                      TupleDataCollection **out_tdc, uint8_t **out_row) {
 		if (!DsaPointerIsValid(w.arena_dp)) {
 			buffer::YaapSegmentedTdcInit(&w, build->segment_arena_dp, layout_dp, ExecutionTaskSlot(ctx),
@@ -1051,6 +1053,7 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
 					seal_and_spill_writer(w);
 			}
 		}
+		const uint32_t prev_seg_count = w.segment_count;
 		buffer::YaapSegmentedRowHandle handle;
 		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, Budget(ctx), &w, heap, &handle, out_tdc, out_row)) {
 			seal_and_spill_writer(w);
@@ -1062,6 +1065,11 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
 			}
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, Budget(ctx), &w, heap, &handle, out_tdc, out_row))
 				elog(ERROR, "pg_yaap: hash join skew chunk writer ran out of memory");
+		}
+		if (w.segment_count > prev_seg_count && w.active.IsValid()) {
+			auto *aseg = buffer::YaapSharedSegmentResolve(ctx.dsa, w.arena_dp, w.active);
+			io_seg_bytes += (aseg != nullptr ? aseg->capacity : build_arena->segment_size) +
+				sizeof(HashJoinBatchSegment);
 		}
 	};
 
@@ -1107,6 +1115,7 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
 		PgMemoryContextAllocator<SkewBuildChunkDesc>(ctx.mcxt)};
 	buffer::YaapSegmentedTdc cur_kw{}, cur_rw{};
 	uint32_t cur_rows = 0;
+	uint64_t cur_build_seg_bytes = 0;
 
 	auto flush_chunk = [&]() {
 		if (cur_rows == 0) return;
@@ -1125,6 +1134,7 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
 		cur_kw = buffer::YaapSegmentedTdc{};
 		cur_rw = buffer::YaapSegmentedTdc{};
 		cur_rows = 0;
+		cur_build_seg_bytes = 0;
 	};
 
 	StreamingChainReader kr, rr_reader;
@@ -1142,13 +1152,17 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
 				elog(ERROR, "pg_yaap: skew chunking build payload chain ended early");
 			prow = TupleDataCollectionGetRowConst(rr_reader.tdc, rr_reader.row++);
 		}
+		const uint32_t kheap = RequiredHeapBytesForTdcRow(build_key_layout, krow);
+		const uint32_t rheap = (!build->build_rows_use_keys && prow != nullptr)
+			? RequiredHeapBytesForTdcRow(build_row_layout, prow) : 0u;
 		if (cur_rows > 0) {
 			uint64_t buckets = 16;
 			while (buckets < static_cast<uint64_t>(cur_rows + 1u) * 2u)
 				buckets <<= 1;
-			const uint64_t segs = static_cast<uint64_t>(std::max<uint32_t>(1u, cur_kw.segment_count)) +
-				(build->build_rows_use_keys ? 0u : static_cast<uint64_t>(std::max<uint32_t>(1u, cur_rw.segment_count)));
-			const uint64_t est_bytes = segs * build_arena->segment_size +
+			const uint64_t next_row_upper = static_cast<uint64_t>(kheap) +
+				static_cast<uint64_t>(rheap) +
+				static_cast<uint64_t>(build_arena->next_segment_id + 2u) * sizeof(uint32_t);
+			const uint64_t est_bytes = cur_build_seg_bytes + next_row_upper +
 				buckets * sizeof(pg_atomic_uint32) +
 				static_cast<uint64_t>(cur_rows + 1u) * per_row_dir_bytes;
 			if (est_bytes > chunk_budget || cur_rows >= 262144u)
@@ -1156,16 +1170,14 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
 		}
 		TupleDataCollection *dst_ktdc = nullptr;
 		uint8_t *dst_krow = nullptr;
-		const uint32_t kheap = RequiredHeapBytesForTdcRow(build_key_layout, krow);
 		append_one(cur_kw, join.right_key_layout_dp(), build_key_layout, build_key_seg_rows,
-			kheap, "hash join skew chunk build keys", &dst_ktdc, &dst_krow);
+			kheap, "hash join skew chunk build keys", cur_build_seg_bytes, &dst_ktdc, &dst_krow);
 		CopyTdcRow(build_key_layout, kr.tdc, krow, dst_ktdc, dst_krow);
 		if (!build->build_rows_use_keys) {
 			TupleDataCollection *dst_rtdc = nullptr;
 			uint8_t *dst_rrow = nullptr;
-			const uint32_t rheap = RequiredHeapBytesForTdcRow(build_row_layout, prow);
 			append_one(cur_rw, join.right_payload_layout_dp(), build_row_layout, build_row_seg_rows,
-				rheap, "hash join skew chunk build rows", &dst_rtdc, &dst_rrow);
+				rheap, "hash join skew chunk build rows", cur_build_seg_bytes, &dst_rtdc, &dst_rrow);
 			CopyTdcRow(build_row_layout, rr_reader.tdc, prow, dst_rtdc, dst_rrow);
 		}
 		++cur_rows;
@@ -1187,8 +1199,16 @@ void StartSkewedSubPartitionChunks(ExecCtx &ctx,
 		chunks.data(), chunks.size() * sizeof(SkewBuildChunkDesc));
 
 	if (probe_state_words > 0 && p->skew_chunk_count > 1) {
-		if (buffer::YaapBufferTryChargeExternalBytes(Budget(ctx), probe_state_bytes))
-			p->skew_state_charged_bytes = probe_state_bytes;
+		if (!buffer::YaapBufferTryChargeExternalBytes(Budget(ctx), probe_state_bytes)) {
+			while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
+			if (ctx.control != nullptr && DsaPointerIsValid(p->arena_dp)) {
+				while (buffer::YaapSharedSegmentArenaEvictPublished(
+					ctx.dsa, Budget(ctx), p->arena_dp,
+					&ctx.control->spill_fileset, ctx.mcxt, 1u) > 0) {}
+			}
+			RuntimeAcquireExternalBytes(ctx, probe_state_bytes, "hash join skew probe match bitmap");
+		}
+		p->skew_state_charged_bytes = probe_state_bytes;
 		p->skew_probe_state_dp = YaapDsaAllocate(ctx.dsa, probe_state_bytes);
 		p->skew_probe_state_words = probe_state_words;
 		auto *words = static_cast<pg_atomic_uint32 *>(dsa_get_address(ctx.dsa, p->skew_probe_state_dp));
@@ -1314,7 +1334,8 @@ void RepartitionAndPushSubItems(ExecCtx &ctx, ExecHashJoin &join,
 			auto *a = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, arena_dp);
 			const uint64_t need = (a != nullptr ? a->segment_size : 1024u * 1024u) +
 				sizeof(buffer::YaapSharedSegmentDesc) + 64u * 1024u;
-			if (buffer::YaapBufferResidentBytes(budget) + need > budget->hard_limit) {
+			if (buffer::YaapBufferResidentBytes(budget) + need >
+				buffer::YaapBufferEffectiveHardLimit(budget)) {
 				for (uint32_t k = 0; k < kRepartitionFanout; ++k)
 					seal_and_spill_writer(writers[k]);
 				while (join.EvictUnusedBuildSegment(ctx, buffer::YaapSegmentHandle{})) {}
@@ -1886,7 +1907,8 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 			pg_atomic_read_u32(&buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.active)->state) !=
 				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL);
 		while (needs_segment && HashJoinProbeShouldSpillTail(local.active_tails, tail_limit,
-			buffer::YaapBufferResidentBytes(Budget(ctx)), Budget(ctx)->hard_limit, allocation_headroom)) {
+			buffer::YaapBufferResidentBytes(Budget(ctx)),
+			buffer::YaapBufferEffectiveHardLimit(Budget(ctx)), allocation_headroom)) {
 			uint32_t oldest = UINT32_MAX;
 			for (uint32_t i = 0; i < local.writers.size(); ++i) {
 				const auto &candidate = local.writers[i];
@@ -1904,7 +1926,8 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 		}
 		if (needs_segment && ctx.control != nullptr) {
 			auto *budget = Budget(ctx);
-			if (buffer::YaapBufferResidentBytes(budget) + allocation_headroom > budget->hard_limit) {
+			if (buffer::YaapBufferResidentBytes(budget) + allocation_headroom >
+				buffer::YaapBufferEffectiveHardLimit(budget)) {
 				uint64_t freed = 0;
 				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
 					freed += buffer::YaapSharedSegmentArenaEvictPublished(

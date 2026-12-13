@@ -358,8 +358,37 @@ def main():
             "SELECT ('123.456789' || '')::numeric FROM num_tbl WHERE id = 1;",
         )
         assert_pg_rejected(
+            'S5_strict_numeric_division_arbitrary_scale_fallback',
+            "SELECT n2 / 3.00::numeric(10, 2) FROM num_tbl WHERE id = 1;",
+        )
+        assert_pg_rejected(
+            'S5_strict_numeric_avg_arbitrary_scale_fallback',
+            "SELECT AVG(n2) FROM num_tbl WHERE id <= 10;",
+        )
+        assert_pg_rejected(
+            'S5_strict_numeric_window_avg_arbitrary_scale_fallback',
+            "SELECT id, AVG(n2) OVER (ORDER BY id) FROM num_tbl WHERE id <= 5 ORDER BY id;",
+        )
+        assert_pg_rejected(
+            'S5_strict_numeric_mul_scale_over_18_fallback',
+            "SELECT (nwide::numeric(24, 12)) * (nwide::numeric(24, 12)) FROM num_tbl WHERE id = 1;",
+        )
+        assert_pg_rejected(
             'S6_strict_numeric_1e50_exact_pg_fallback',
             'SELECT SUM(val) FROM num_ovf;',
+        )
+        # Switching numeric_mode from 'bounded' to 'strict' invalidates cached prepared plans
+        # so EXECUTE replans cleanly onto PostgreSQL with exact precision instead of throwing.
+        mode_switch_out = checked_sql(
+            setup_prefix(workers=2, enabled=True, extra="SET pg_yaap.numeric_mode = 'bounded';\n")
+            + "PREPARE p_num_mode(int) AS SELECT nunc FROM num_tbl_noanalyze WHERE id = $1;\n"
+            + "EXECUTE p_num_mode(1);\n"
+            + "SET pg_yaap.numeric_mode = 'strict';\n"
+            + "EXECUTE p_num_mode(1);\n"
+            + "DEALLOCATE p_num_mode;\n"
+        ).strip().splitlines()
+        assert mode_switch_out == ['1.235', '1.2345'], (
+            f'Expected bounded 1.235 then strict 1.2345 across mode switch, got {mode_switch_out}'
         )
         # Under explicit 'bounded', unanalyzed bare numeric accelerates as DECIMAL(18, 3) with JIT/interpreter parity
         bounded_extra = "SET pg_yaap.numeric_mode = 'bounded';\n"

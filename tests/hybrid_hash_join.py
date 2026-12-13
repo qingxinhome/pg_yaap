@@ -190,6 +190,13 @@ def main():
              f'SELECT p.pid FROM {sp} p WHERE NOT EXISTS (SELECT 1 FROM {sb} b WHERE b.k = p.k AND b.bid > p.cutoff) ORDER BY p.pid;'),
         ):
             check_case(skew_tag, skew_q, 4, '64MB', skew_extra)
+        # Verify global_memory_limit < memory_limit clamps effective spill/eviction watermarks cleanly.
+        check_case(
+            'global-limit-clamps-local',
+            f'SELECT count(*), sum(p.pid + b.bid) FROM {sp} p JOIN {sb} b ON p.k = b.k WHERE b.bid <= p.cutoff;',
+            4, '256MB',
+            "SET pg_yaap.global_memory_limit='64MB'; SET pg_yaap.memory_soft_limit='1MB'; ",
+        )
         recovery = f'SELECT k,count(*),sum(id) FROM {a} GROUP BY k ORDER BY k;'
         slow = f'SELECT sum(a.id+b.id+c.id) FROM {a} a JOIN {b} b ON a.k=b.k JOIN {b} c ON b.k=c.k;'
         result = runtime.run(

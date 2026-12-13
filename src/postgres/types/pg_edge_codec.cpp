@@ -1798,7 +1798,7 @@ static inline NumericWideInt
 DecodeNumericScaledWidePayload(Datum datum, int8_t target_scale)
 {
 	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
-	struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl)
+	struct varlena *packed_vl = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
 		? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(datum); })
 		: raw_vl;
 	ScopedPallocPtr<struct varlena> guard(packed_vl, raw_vl);
@@ -1841,7 +1841,7 @@ static inline int64_t
 DecodeNumericScaled64Payload(Datum datum, int8_t target_scale)
 {
 	struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(datum));
-	struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl)
+	struct varlena *packed_vl = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
 		? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(datum); })
 		: raw_vl;
 	ScopedPallocPtr<struct varlena> guard(packed_vl, raw_vl);
@@ -2178,7 +2178,7 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 			struct varlena *raw_vl = reinterpret_cast<struct varlena *>(DatumGetPointer(value));
 			if (raw_vl == nullptr)
 				return fail("Unsupported query shape: null NUMERIC constant");
-			struct varlena *packed_vl = VARATT_IS_EXTENDED(raw_vl)
+			struct varlena *packed_vl = (VARATT_IS_EXTERNAL(raw_vl) || VARATT_IS_COMPRESSED(raw_vl))
 				? InvokePgKernelCall([&]() { return PG_DETOAST_DATUM_PACKED(value); })
 				: raw_vl;
 			Datum unpacked_datum = PointerGetDatum(packed_vl);

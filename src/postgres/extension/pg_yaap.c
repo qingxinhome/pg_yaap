@@ -4,6 +4,7 @@
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/transam.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_type_d.h"
 #include "commands/explain.h"
@@ -989,6 +990,7 @@ typedef struct YaapOltpRelPreds
 	AttrNumber	upper_const_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
 	int			num_upper_const;
 	AttrNumber	eq_join_atts[YAAP_OLTP_MAX_TRACKED_ATTS];
+	uint8		eq_join_partners[YAAP_OLTP_MAX_TRACKED_ATTS];
 	int			num_eq_join;
 } YaapOltpRelPreds;
 
@@ -1006,6 +1008,43 @@ pg_yaap_record_att(AttrNumber *atts, int *count, AttrNumber attno)
 	}
 	if (*count < YAAP_OLTP_MAX_TRACKED_ATTS)
 		atts[(*count)++] = attno;
+}
+
+static void
+pg_yaap_record_join_att(YaapOltpRelPreds *rp, AttrNumber attno, int partner_slot)
+{
+	int			i;
+	uint8		bit = (partner_slot >= 0 && partner_slot < 8) ? (uint8) (1u << partner_slot) : 0;
+
+	if (attno <= 0 || bit == 0)
+		return;
+	for (i = 0; i < rp->num_eq_join; i++)
+	{
+		if (rp->eq_join_atts[i] == attno)
+		{
+			rp->eq_join_partners[i] |= bit;
+			return;
+		}
+	}
+	if (rp->num_eq_join < YAAP_OLTP_MAX_TRACKED_ATTS)
+	{
+		rp->eq_join_atts[rp->num_eq_join] = attno;
+		rp->eq_join_partners[rp->num_eq_join] = bit;
+		rp->num_eq_join++;
+	}
+}
+
+static uint8
+pg_yaap_join_att_partners(const YaapOltpRelPreds *rp, AttrNumber attno)
+{
+	int			i;
+
+	for (i = 0; i < rp->num_eq_join; i++)
+	{
+		if (rp->eq_join_atts[i] == attno)
+			return rp->eq_join_partners[i];
+	}
+	return 0;
 }
 
 static bool
@@ -1147,12 +1186,8 @@ pg_yaap_collect_oltp_quals(const Node *qual, YaapOltpRelPreds *rels, int nrels)
 
 				if (lslot >= 0 && rslot >= 0)
 				{
-					pg_yaap_record_att(rels[lslot].eq_join_atts,
-									   &rels[lslot].num_eq_join,
-									   lvar->varattno);
-					pg_yaap_record_att(rels[rslot].eq_join_atts,
-									   &rels[rslot].num_eq_join,
-									   rvar->varattno);
+					pg_yaap_record_join_att(&rels[lslot], lvar->varattno, rslot);
+					pg_yaap_record_join_att(&rels[rslot], rvar->varattno, lslot);
 				}
 			}
 		}
@@ -1208,7 +1243,8 @@ pg_yaap_collect_flat_inner_rels(const Query *parse,
 								const Node *from_node,
 								YaapOltpRelPreds *rels,
 								int *nrels,
-								const Node **extra_join_qual)
+								const Node **join_quals,
+								int *num_join_quals)
 {
 	if (from_node == NULL)
 		return false;
@@ -1239,41 +1275,93 @@ pg_yaap_collect_flat_inner_rels(const Query *parse,
 
 		if (j->jointype != JOIN_INNER || j->isNatural)
 			return false;
-		if (!pg_yaap_collect_flat_inner_rels(parse, j->larg, rels, nrels, extra_join_qual))
+		if (!pg_yaap_collect_flat_inner_rels(parse, j->larg, rels, nrels, join_quals, num_join_quals))
 			return false;
-		if (!pg_yaap_collect_flat_inner_rels(parse, j->rarg, rels, nrels, extra_join_qual))
+		if (!pg_yaap_collect_flat_inner_rels(parse, j->rarg, rels, nrels, join_quals, num_join_quals))
 			return false;
 		if (j->quals != NULL)
-			pg_yaap_collect_oltp_quals(j->quals, rels, *nrels);
+		{
+			if (*num_join_quals >= YAAP_OLTP_MAX_JOIN_RELS)
+				return false;
+			join_quals[(*num_join_quals)++] = j->quals;
+		}
 		return true;
 	}
 
 	return false;
 }
 
+typedef struct YaapOltpRelIndexSummary
+{
+	bool		is_large;
+	bool		selective_driving;
+	int			num_unique_reqs;
+	uint8		unique_req_masks[YAAP_OLTP_MAX_TRACKED_ATTS];
+} YaapOltpRelIndexSummary;
+
+/*
+ * Check whether an index's nkeys columns can all be satisfied by eq_const_atts
+ * plus equality joins to a single bitmask of required partner tables. If an
+ * attribute is equated to multiple tables (a.k = b.k AND a.k = c.k), any one
+ * of those partners suffices; record up to YAAP_OLTP_MAX_TRACKED_ATTS disjunct
+ * requirement masks for this relation.
+ */
+static void
+pg_yaap_record_unique_req_masks(YaapOltpRelIndexSummary *sum,
+								const uint8 *key_partner_masks,
+								int num_join_keys,
+								int idx,
+								uint8 acc_mask)
+{
+	int			p;
+
+	if (sum->num_unique_reqs >= YAAP_OLTP_MAX_TRACKED_ATTS)
+		return;
+	if (idx == num_join_keys)
+	{
+		if (acc_mask != 0)
+		{
+			int			m;
+
+			for (m = 0; m < sum->num_unique_reqs; m++)
+			{
+				if (sum->unique_req_masks[m] == acc_mask)
+					return;
+			}
+			sum->unique_req_masks[sum->num_unique_reqs++] = acc_mask;
+		}
+		return;
+	}
+	for (p = 0; p < YAAP_OLTP_MAX_JOIN_RELS; p++)
+	{
+		if ((key_partner_masks[idx] & (1u << p)) != 0)
+			pg_yaap_record_unique_req_masks(sum,
+											key_partner_masks,
+											num_join_keys,
+											idx + 1,
+											(uint8) (acc_mask | (uint8) (1u << p)));
+	}
+}
+
 static void
 pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
-							bool *out_large,
-							bool *out_selective_driving,
-							bool *out_unique_join_lookup)
+							YaapOltpRelIndexSummary *out_sum)
 {
 	Relation	rel;
 	List	   *index_oids;
 	ListCell   *lc;
 
-	*out_large = false;
-	*out_selective_driving = false;
-	*out_unique_join_lookup = false;
+	memset(out_sum, 0, sizeof(*out_sum));
 
 	/*
 	 * The planner already holds AccessShareLock on every RTE_RELATION in the
 	 * query, so NoLock avoids redundant lock-table traffic. Inspect unique
-	 * join-lookup indexes even on small dimension/lookup tables (< 1000 pages)
-	 * so a selective indexed lookup on a large table joined against a small PK
-	 * lookup table is also recognized as an OLTP point join.
+	 * B-tree join-lookup indexes even on small dimension/lookup tables (< 1000
+	 * pages) so a selective indexed lookup on a large table joined against a
+	 * small PK lookup table is also recognized as an OLTP point join.
 	 */
 	rel = table_open(rp->relid, NoLock);
-	*out_large = (rel->rd_rel->relpages >= YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES);
+	out_sum->is_large = (rel->rd_rel->relpages >= YAAP_AUTO_ROUTING_MIN_INDEXED_OLTP_PAGES);
 
 	index_oids = RelationGetIndexList(rel);
 	foreach(lc, index_oids)
@@ -1286,9 +1374,11 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 		int			eq_const_prefix = 0;
 		bool		has_bounded_next = false;
 		bool		all_covered_by_join_or_const = true;
-		bool		uses_join_key = false;
+		uint8		join_key_partners[INDEX_MAX_KEYS];
+		int			num_join_keys = 0;
 
 		if (idx_form == NULL ||
+			idx_rel->rd_rel->relam != BTREE_AM_OID ||
 			!idx_form->indisvalid ||
 			!idx_form->indisready ||
 			!idx_form->indislive ||
@@ -1308,14 +1398,16 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 		for (k = 0; k < nkeys; k++)
 		{
 			AttrNumber	attno = idx_form->indkey.values[k];
+			bool		is_const_eq;
+			uint8		partners;
 
 			if (attno <= 0)
 			{
 				all_covered_by_join_or_const = false;
 				break;
 			}
-			if (k == eq_const_prefix &&
-				pg_yaap_has_att(rp->eq_const_atts, rp->num_eq_const, attno))
+			is_const_eq = pg_yaap_has_att(rp->eq_const_atts, rp->num_eq_const, attno);
+			if (k == eq_const_prefix && is_const_eq)
 			{
 				eq_const_prefix++;
 			}
@@ -1326,26 +1418,27 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 				has_bounded_next = true;
 			}
 
-			if (pg_yaap_has_att(rp->eq_join_atts, rp->num_eq_join, attno))
-				uses_join_key = true;
-			else if (!pg_yaap_has_att(rp->eq_const_atts, rp->num_eq_const, attno))
-				all_covered_by_join_or_const = false;
+			if (!is_const_eq)
+			{
+				partners = pg_yaap_join_att_partners(rp, attno);
+				if (partners != 0)
+					join_key_partners[num_join_keys++] = partners;
+				else
+					all_covered_by_join_or_const = false;
+			}
 		}
 
 		if ((idx_form->indisunique && eq_const_prefix == nkeys) ||
 			eq_const_prefix >= 3 ||
 			(eq_const_prefix >= 2 && (has_bounded_next || eq_const_prefix == nkeys)))
 		{
-			*out_selective_driving = true;
+			out_sum->selective_driving = true;
 		}
 
-		if (idx_form->indisunique && all_covered_by_join_or_const && uses_join_key)
-			*out_unique_join_lookup = true;
+		if (idx_form->indisunique && all_covered_by_join_or_const && num_join_keys > 0)
+			pg_yaap_record_unique_req_masks(out_sum, join_key_partners, num_join_keys, 0, 0);
 
 		relation_close(idx_rel, AccessShareLock);
-
-		if (*out_selective_driving && *out_unique_join_lookup)
-			break;
 	}
 
 	list_free(index_oids);
@@ -1354,23 +1447,23 @@ pg_yaap_inspect_rel_indexes(const YaapOltpRelPreds *rp,
 
 /*
  * Detect selective indexed OLTP queries on large tables (e.g. TPC-C Delivery,
- * Payment/OrderStatus customer-by-name, StockLevel) that have a flat 1- or
- * 2-table shape with an aggregate, ORDER BY, or 2-table inner join, where
- * PostgreSQL's B-tree index scan touches only tens of rows while YAAP's
+ * Payment/OrderStatus customer-by-name, StockLevel) that have a flat 1..4-table
+ * shape with an aggregate, ORDER BY, or inner join, where PostgreSQL's B-tree
+ * index scan + nested-loop unique lookups touch only tens of rows while YAAP's
  * full-table SeqScan would scan millions of rows.
  */
 static bool
 pg_yaap_is_selective_indexed_oltp_query(const Query *parse)
 {
 	YaapOltpRelPreds rels[YAAP_OLTP_MAX_JOIN_RELS];
+	YaapOltpRelIndexSummary sums[YAAP_OLTP_MAX_JOIN_RELS];
 	int			nrels = 0;
-	const Node *extra_join_qual = NULL;
+	const Node *join_quals[YAAP_OLTP_MAX_JOIN_RELS];
+	int			num_join_quals = 0;
 	ListCell   *lc;
-	bool		large[YAAP_OLTP_MAX_JOIN_RELS] = {false, false, false, false};
-	bool		driving[YAAP_OLTP_MAX_JOIN_RELS] = {false, false, false, false};
-	bool		unique_join[YAAP_OLTP_MAX_JOIN_RELS] = {false, false, false, false};
 	int			i;
 	bool		any_large = false;
+	uint8		all_mask;
 
 	if (parse == NULL ||
 		parse->commandType != CMD_SELECT ||
@@ -1394,7 +1487,8 @@ pg_yaap_is_selective_indexed_oltp_query(const Query *parse)
 											 (const Node *) lfirst(lc),
 											 rels,
 											 &nrels,
-											 &extra_join_qual))
+											 join_quals,
+											 &num_join_quals))
 			return false;
 	}
 
@@ -1402,46 +1496,83 @@ pg_yaap_is_selective_indexed_oltp_query(const Query *parse)
 		return false;
 
 	pg_yaap_collect_oltp_quals(parse->jointree->quals, rels, nrels);
-	if (extra_join_qual != NULL)
-		pg_yaap_collect_oltp_quals(extra_join_qual, rels, nrels);
+	for (i = 0; i < num_join_quals; i++)
+		pg_yaap_collect_oltp_quals(join_quals[i], rels, nrels);
 
 	if (nrels == 1)
 	{
 		if (rels[0].num_eq_const == 0)
 			return false;
-		pg_yaap_inspect_rel_indexes(&rels[0], &large[0], &driving[0], &unique_join[0]);
-		return large[0] && driving[0];
+		pg_yaap_inspect_rel_indexes(&rels[0], &sums[0]);
+		return sums[0].is_large && sums[0].selective_driving;
 	}
 
-	/* 2..4-table inner join: at least one large table, one selective driving
-	 * index, and every other table probed via a unique index on join/const keys. */
+	/*
+	 * 2..4-table inner join: require at least one large table, and at least
+	 * one selective driving relation from which all remaining relations are
+	 * topologically reachable via step-by-step unique B-tree index lookups.
+	 */
 	for (i = 0; i < nrels; i++)
 	{
 		if (rels[i].num_eq_join == 0)
 			return false;
-		pg_yaap_inspect_rel_indexes(&rels[i], &large[i], &driving[i], &unique_join[i]);
-		if (large[i])
+		pg_yaap_inspect_rel_indexes(&rels[i], &sums[i]);
+		if (sums[i].is_large)
 			any_large = true;
 	}
 	if (!any_large)
 		return false;
 
+	all_mask = (uint8) ((1u << nrels) - 1u);
 	for (i = 0; i < nrels; i++)
 	{
-		int			j;
-		bool		others_unique = true;
+		uint8		resolved;
+		bool		progressed = true;
 
-		if (!driving[i])
+		if (!sums[i].selective_driving)
 			continue;
-		for (j = 0; j < nrels; j++)
+		resolved = (uint8) (1u << i);
+		while (progressed && resolved != all_mask)
 		{
-			if (j != i && !unique_join[j])
+			int			j;
+
+			progressed = false;
+			for (j = 0; j < nrels; j++)
 			{
-				others_unique = false;
-				break;
+				int			m;
+
+				if ((resolved & (1u << j)) != 0)
+					continue;
+				if (sums[j].selective_driving)
+				{
+					/* Another table independently selective on constants alone
+					 * (still required to have num_eq_join > 0 above). */
+					for (m = 0; m < rels[j].num_eq_join; m++)
+					{
+						if ((rels[j].eq_join_partners[m] & resolved) != 0)
+						{
+							resolved |= (uint8) (1u << j);
+							progressed = true;
+							break;
+						}
+					}
+					if ((resolved & (1u << j)) != 0)
+						continue;
+				}
+				for (m = 0; m < sums[j].num_unique_reqs; m++)
+				{
+					uint8		req = sums[j].unique_req_masks[m];
+
+					if (req != 0 && (req & resolved) == req)
+					{
+						resolved |= (uint8) (1u << j);
+						progressed = true;
+						break;
+					}
+				}
 			}
 		}
-		if (others_unique)
+		if (resolved == all_mask)
 			return true;
 	}
 	return false;
