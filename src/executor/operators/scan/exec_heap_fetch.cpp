@@ -248,7 +248,10 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 	while (idx < n)
 	{
 		if (PipelineCancelRequestedEvery(ctx, idx))
-			break;
+		{
+			chunk.reset_lightweight();
+			return OperatorResultType::FINISHED;
+		}
 
 		uint16_t part_idx = 0;
 		BlockNumber blkno = InvalidBlockNumber;

@@ -1302,9 +1302,10 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 {
 	const T *__restrict d_vals = cv.template TryPayloadData<T>();
 	const uint16_t *__restrict d_sel = cv.dict_indices();
+	const uint16_t dsize = cv.dict_size();
 	const auto *d_vm = cv.try_validity();
-	const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(cv.dict_size()));
-	int64_t acc[64]{};
+	const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(dsize));
+	uint64_t acc[64]{};
 	if (!has_nulls)
 	{
 		if (!have_group_counts)
@@ -1316,19 +1317,27 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 		if (row_indices == nullptr)
 		{
 			for (uint16_t i = 0; i < count; ++i)
-				acc[canonical_row_indices[i]] += static_cast<int64_t>(d_vals[d_sel[i]]);
+			{
+				const uint16_t d = d_sel[i];
+				Assert(d < dsize);
+				acc[canonical_row_indices[i]] += static_cast<uint64_t>(static_cast<int64_t>(d_vals[d]));
+			}
 		}
 		else
 		{
 			for (uint16_t i = 0; i < count; ++i)
-				acc[canonical_row_indices[i]] += static_cast<int64_t>(d_vals[d_sel[row_indices[i]]]);
+			{
+				const uint16_t d = d_sel[row_indices[i]];
+				Assert(d < dsize);
+				acc[canonical_row_indices[i]] += static_cast<uint64_t>(static_cast<int64_t>(d_vals[d]));
+			}
 		}
 		for (uint32_t g = 0; g < distinct_count; ++g)
 		{
 			if (group_counts[g] != 0)
 			{
 				uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-				AddInt64At(rp, agg_off, acc[g]);
+				AddInt64At(rp, agg_off, static_cast<int64_t>(acc[g]));
 				AddInt64At(rp, agg_off + 8, group_counts[g]);
 			}
 		}
@@ -1339,10 +1348,11 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 	{
 		const uint16_t r = row_indices == nullptr ? i : row_indices[i];
 		const uint16_t d = d_sel[r];
+		Assert(d < dsize);
 		if (d_vm->row_is_null(d))
 			continue;
 		const uint32_t g = canonical_row_indices[i];
-		acc[g] += static_cast<int64_t>(d_vals[d]);
+		acc[g] += static_cast<uint64_t>(static_cast<int64_t>(d_vals[d]));
 		++cnt[g];
 	}
 	for (uint32_t g = 0; g < distinct_count; ++g)
@@ -1350,7 +1360,7 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 		if (cnt[g] != 0)
 		{
 			uint8_t *rp = tdc_base + static_cast<size_t>(g) * row_width;
-			AddInt64At(rp, agg_off, acc[g]);
+			AddInt64At(rp, agg_off, static_cast<int64_t>(acc[g]));
 			AddInt64At(rp, agg_off + 8, cnt[g]);
 		}
 	}
@@ -1375,8 +1385,9 @@ DenseSmallSumWideDict(uint8_t *tdc_base,
 		NumericWideInt>;
 	const T *__restrict d_vals = cv.template TryPayloadData<T>();
 	const uint16_t *__restrict d_sel = cv.dict_indices();
+	const uint16_t dsize = cv.dict_size();
 	const auto *d_vm = cv.try_validity();
-	const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(cv.dict_size()));
+	const bool has_nulls = (d_vm != nullptr && d_vm->has_any_null(dsize));
 	AccumType acc[64]{};
 	auto widen = [](T v) -> NumericWideInt {
 		if constexpr (std::is_same_v<T, NumericWideInt>)
@@ -1407,12 +1418,20 @@ DenseSmallSumWideDict(uint8_t *tdc_base,
 		if (row_indices == nullptr)
 		{
 			for (uint16_t i = 0; i < count; ++i)
-				add_to_group(canonical_row_indices[i], widen(d_vals[d_sel[i]]));
+			{
+				const uint16_t d = d_sel[i];
+				Assert(d < dsize);
+				add_to_group(canonical_row_indices[i], widen(d_vals[d]));
+			}
 		}
 		else
 		{
 			for (uint16_t i = 0; i < count; ++i)
-				add_to_group(canonical_row_indices[i], widen(d_vals[d_sel[row_indices[i]]]));
+			{
+				const uint16_t d = d_sel[row_indices[i]];
+				Assert(d < dsize);
+				add_to_group(canonical_row_indices[i], widen(d_vals[d]));
+			}
 		}
 		for (uint32_t g = 0; g < distinct_count; ++g)
 		{
@@ -1429,6 +1448,7 @@ DenseSmallSumWideDict(uint8_t *tdc_base,
 	{
 		const uint16_t r = row_indices == nullptr ? i : row_indices[i];
 		const uint16_t d = d_sel[r];
+		Assert(d < dsize);
 		if (d_vm->row_is_null(d))
 			continue;
 		const uint32_t g = canonical_row_indices[i];

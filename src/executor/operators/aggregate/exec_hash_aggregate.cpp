@@ -303,9 +303,9 @@ ReadPayloadSignedInt64(const ColumnVector &cv,
 static inline void
 AddInt64StateAt(uint8_t *row_ptr, uint32_t off, int64_t delta) noexcept
 {
-	int64_t v = 0;
+	uint64_t v = 0;
 	std::memcpy(&v, row_ptr + off, sizeof(v));
-	v += delta;
+	v += static_cast<uint64_t>(delta);
 	std::memcpy(row_ptr + off, &v, sizeof(v));
 }
 
@@ -321,6 +321,8 @@ TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
 
 	const uint16_t n = in.count;
 	const TdcAggregateDesc *aggs = layout->aggregates();
+	const void *validated_sel_hdr = nullptr;
+	uint16_t validated_dsize = 0;
 	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
 	{
 		if (!CanSingleStateFastAccumulate(aggs[a]))
@@ -330,11 +332,24 @@ TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
 			const ColumnVector *cv = in.try_col(aggs[a].src_col_idx);
 			if (cv == nullptr)
 				return false;
-			if (cv->is_dictionary() &&
-			    (cv->dict_size() == 0 ||
-			     cv->dict_size() > PIPELINE_DEFAULT_CHUNK_SIZE ||
-			     cv->dict_indices() == nullptr))
-				return false;
+			if (cv->is_dictionary())
+			{
+				const uint16_t dsize = cv->dict_size();
+				const uint16_t *__restrict sel = cv->dict_indices();
+				if (dsize == 0 || dsize > PIPELINE_DEFAULT_CHUNK_SIZE || sel == nullptr)
+					return false;
+				const void *sel_hdr = cv->sel_buf().header();
+				if (sel_hdr == nullptr || sel_hdr != validated_sel_hdr || dsize != validated_dsize)
+				{
+					for (uint16_t r = 0; r < n; ++r)
+					{
+						if (unlikely(sel[r] >= dsize))
+							return false;
+					}
+					validated_sel_hdr = sel_hdr;
+					validated_dsize = dsize;
+				}
+			}
 		}
 	}
 
@@ -367,8 +382,8 @@ TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
 					break;
 				case TdcAggKind::SUM_INT64:
 				{
-					const int64_t v = ReadConstantSignedInt64(cv, agg.input_phys);
-					AddInt64StateAt(row_ptr, agg.offset, v * cnt);
+					const uint64_t v = static_cast<uint64_t>(ReadConstantSignedInt64(cv, agg.input_phys));
+					AddInt64StateAt(row_ptr, agg.offset, static_cast<int64_t>(v * static_cast<uint64_t>(n)));
 					AddInt64StateAt(row_ptr, agg.offset + 8, cnt);
 					break;
 				}
@@ -425,8 +440,7 @@ TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
 				for (uint16_t r = 0; r < n; ++r)
 				{
 					const uint16_t idx = sel[r];
-					if (unlikely(idx >= dsize))
-						return false;
+					Assert(idx < dsize);
 					++freq[idx];
 				}
 				cached_sel_hdr = sel_hdr;
@@ -458,19 +472,20 @@ TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
 				}
 				case TdcAggKind::SUM_INT64:
 				{
-					int64_t sum64 = 0;
+					uint64_t sum64 = 0;
 					int64_t cnt = 0;
 					for (uint16_t d = 0; d < dsize; ++d)
 					{
 						const uint16_t f = freq[d];
 						if (f == 0 || (has_nulls && d_vm->row_is_null(d)))
 							continue;
-						sum64 += ReadPayloadSignedInt64(cv, d, agg.input_phys) * static_cast<int64_t>(f);
+						sum64 += static_cast<uint64_t>(ReadPayloadSignedInt64(cv, d, agg.input_phys)) *
+						         static_cast<uint64_t>(f);
 						cnt += static_cast<int64_t>(f);
 					}
 					if (cnt != 0)
 					{
-						AddInt64StateAt(row_ptr, agg.offset, sum64);
+						AddInt64StateAt(row_ptr, agg.offset, static_cast<int64_t>(sum64));
 						AddInt64StateAt(row_ptr, agg.offset + 8, cnt);
 					}
 					break;
@@ -572,18 +587,18 @@ TrySinkSingleStateEncodedFastPath(const TupleDataLayout *layout,
 			}
 			case TdcAggKind::SUM_INT64:
 			{
-				int64_t sum64 = 0;
+				uint64_t sum64 = 0;
 				int64_t cnt = 0;
 				for (uint16_t r = 0; r < n; ++r)
 				{
 					if (has_nulls && vm->row_is_null(r))
 						continue;
-					sum64 += ReadPayloadSignedInt64(cv, r, agg.input_phys);
+					sum64 += static_cast<uint64_t>(ReadPayloadSignedInt64(cv, r, agg.input_phys));
 					++cnt;
 				}
 				if (cnt != 0)
 				{
-					AddInt64StateAt(row_ptr, agg.offset, sum64);
+					AddInt64StateAt(row_ptr, agg.offset, static_cast<int64_t>(sum64));
 					AddInt64StateAt(row_ptr, agg.offset + 8, cnt);
 				}
 				break;
@@ -2252,18 +2267,11 @@ EncodeHashAggGroupPrefix8(const HashAggTopNFilterSpec &tf,
 }
 
 static inline void
-RecordInsertedHashAggTopNKey(const HashAggTopNFilterSpec &tf,
-                             HashAggGlobalSinkState &global,
-                             HashAggLocalSinkState &local,
-                             const PipelineChunk &in,
-                             uint16_t slot,
-                             uint16_t row_idx)
+PushHeapHashAggTopNPrefix(const HashAggTopNFilterSpec &tf,
+                          HashAggGlobalSinkState &global,
+                          HashAggLocalSinkState &local,
+                          uint64_t w0)
 {
-	if (tf.enabled == 0 || !local.topn_can_record ||
-	    tf.keep_rows == 0 || global.payload == nullptr)
-		return;
-
-	const uint64_t w0 = EncodeHashAggGroupPrefix8(tf, in, slot, row_idx);
 	auto &heap = local.topn_distinct_heap;
 	if (heap.size() < tf.keep_rows)
 	{
@@ -2304,6 +2312,55 @@ RecordInsertedHashAggTopNKey(const HashAggTopNFilterSpec &tf,
 		&global.payload->topn_bound_w0, heap[0], local.topn_cached_bound);
 }
 
+static inline void
+RecordCandidateHashAggTopNKey(const HashAggTopNFilterSpec &tf,
+                              HashAggGlobalSinkState &global,
+                              HashAggLocalSinkState &local,
+                              const PipelineChunk &in,
+                              uint16_t slot,
+                              uint16_t row_idx)
+{
+	if (tf.enabled == 0 || tf.keep_rows == 0 || global.payload == nullptr)
+		return;
+
+	const uint64_t w0 = EncodeHashAggGroupPrefix8(tf, in, slot, row_idx);
+	auto &heap = local.topn_distinct_heap;
+	if (heap.size() >= tf.keep_rows && w0 >= heap[0])
+		return;
+
+	if (!local.topn_seen_w0_seeded)
+	{
+		local.topn_seen_w0.reserve(tf.keep_rows);
+		for (uint64_t existing_w0 : heap)
+			local.topn_seen_w0.insert(existing_w0);
+		local.topn_seen_w0_seeded = true;
+	}
+	if (!local.topn_seen_w0.insert(w0).second)
+		return;
+
+	PushHeapHashAggTopNPrefix(tf, global, local, w0);
+}
+
+static inline void
+RecordInsertedHashAggTopNKey(const HashAggTopNFilterSpec &tf,
+                             HashAggGlobalSinkState &global,
+                             HashAggLocalSinkState &local,
+                             const PipelineChunk &in,
+                             uint16_t slot,
+                             uint16_t row_idx)
+{
+	if (tf.enabled == 0 || tf.keep_rows == 0 || global.payload == nullptr)
+		return;
+	if (!local.topn_can_record)
+	{
+		RecordCandidateHashAggTopNKey(tf, global, local, in, slot, row_idx);
+		return;
+	}
+
+	const uint64_t w0 = EncodeHashAggGroupPrefix8(tf, in, slot, row_idx);
+	PushHeapHashAggTopNPrefix(tf, global, local, w0);
+}
+
 static uint16_t
 ScreenHashAggChunkByTopNBound(const HashAggTopNFilterSpec &tf,
                               HashAggGlobalSinkState &global,
@@ -2323,6 +2380,108 @@ ScreenHashAggChunkByTopNBound(const HashAggTopNFilterSpec &tf,
 	const uint16_t slot = local.layout->columns[tf.group_col_idx].src_col_idx;
 	uint16_t kept_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 	uint16_t kept = 0;
+
+	const bool asc = (tf.asc != 0);
+	const bool nf = (tf.nulls_first != 0);
+	const bool has_null = (tf.has_null != 0);
+
+	if (!in.has_any_dictionary_on_slot(slot) && !in.is_constant(slot))
+	{
+		const auto *vm = in.try_validity(slot);
+		const bool col_has_nulls = (vm != nullptr && !vm->all_valid);
+		const uint64_t null_w0 = PrefixSortPlan::EncodeSingleScalarPrefix8(
+			tf.storage_phys, asc, nf, has_null, true, 0);
+		const bool keep_null = (null_w0 <= bound_w0);
+		auto screen_typed = [&](const auto *__restrict data, auto to_raw) {
+			if (data == nullptr)
+				return false;
+			if (!in.has_selection)
+			{
+				if (!col_has_nulls)
+				{
+					for (uint16_t r = 0; r < logical_n; ++r)
+					{
+						if (PrefixSortPlan::EncodeSingleScalarPrefix8(
+								tf.storage_phys, asc, nf, has_null, false, to_raw(data[r])) <= bound_w0)
+							kept_rows[kept++] = r;
+					}
+				}
+				else
+				{
+					for (uint16_t r = 0; r < logical_n; ++r)
+					{
+						const bool keep = vm->row_is_null(r)
+							? keep_null
+							: (PrefixSortPlan::EncodeSingleScalarPrefix8(
+								tf.storage_phys, asc, nf, has_null, false, to_raw(data[r])) <= bound_w0);
+						if (keep)
+							kept_rows[kept++] = r;
+					}
+				}
+			}
+			else
+			{
+				const uint16_t *__restrict sel = in.sel.data();
+				for (uint16_t s = 0; s < logical_n; ++s)
+				{
+					const uint16_t r = sel[s];
+					const bool keep = (col_has_nulls && vm->row_is_null(r))
+						? keep_null
+						: (PrefixSortPlan::EncodeSingleScalarPrefix8(
+							tf.storage_phys, asc, nf, has_null, false, to_raw(data[r])) <= bound_w0);
+					if (keep)
+						kept_rows[kept++] = r;
+				}
+			}
+			return true;
+		};
+
+		using yaap::core::PhysicalType;
+		bool handled = false;
+		switch (tf.storage_phys)
+		{
+			case PhysicalType::INT8:
+				handled = screen_typed(in.try_uint8_col(slot), [](uint8_t v) { return static_cast<uint64_t>(v); });
+				break;
+			case PhysicalType::INT16:
+				handled = screen_typed(in.try_int16_col(slot), [](int16_t v) { return static_cast<uint64_t>(static_cast<uint16_t>(v)); });
+				break;
+			case PhysicalType::INT32:
+				handled = screen_typed(in.try_int32_col(slot), [](int32_t v) { return static_cast<uint64_t>(static_cast<uint32_t>(v)); });
+				break;
+			case PhysicalType::UINT32:
+				handled = screen_typed(in.try_uint32_col(slot), [](uint32_t v) { return static_cast<uint64_t>(v); });
+				break;
+			case PhysicalType::INT64:
+				handled = screen_typed(in.try_int64_col(slot), [](int64_t v) { return static_cast<uint64_t>(v); });
+				break;
+			case PhysicalType::FLOAT32:
+				handled = screen_typed(in.try_float32_col(slot), [](float fv) {
+					uint32_t u32 = 0;
+					std::memcpy(&u32, &fv, sizeof(u32));
+					return static_cast<uint64_t>(u32);
+				});
+				break;
+			case PhysicalType::FLOAT64:
+				handled = screen_typed(in.try_double_col(slot), [](double dv) {
+					uint64_t u64 = 0;
+					std::memcpy(&u64, &dv, sizeof(u64));
+					return u64;
+				});
+				break;
+			default:
+				break;
+		}
+		if (handled)
+		{
+			if (kept == 0)
+				return 0;
+			if (kept < logical_n)
+				in.set_selection(kept_rows, kept);
+			return kept;
+		}
+	}
+
 	for (uint16_t s = 0; s < logical_n; ++s)
 	{
 		const uint16_t r = in.physical_row(s);
@@ -2621,6 +2780,11 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 				pg_atomic_write_u32(&btdc->row_count, row_count + take);
 				done += take;
 			}
+			if (topn_filter.enabled != 0)
+			{
+				for (uint16_t i = 0; i < probe_count; ++i)
+					RecordCandidateHashAggTopNKey(topn_filter, global, local, in, key_slot, part_rows[i]);
+			}
 			part.bypass_row_count += probe_count;
 			continue;
 		}
@@ -2663,6 +2827,11 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			}
 			if (miss_count > 0)
 			{
+				if (topn_filter.enabled != 0)
+				{
+					for (uint16_t i = 0; i < miss_count; ++i)
+						RecordCandidateHashAggTopNKey(topn_filter, global, local, in, key_slot, miss_rows[i]);
+				}
 				const uint32_t val_off = (local.layout->validity_width > 0)
 					? TupleDataLayoutValidityOffset(local.layout)
 					: 0u;
@@ -2740,7 +2909,7 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			probe_inputs.data(),
 			probe_count,
 			probe_results.data());
-		if (topn_filter.enabled != 0 && local.topn_can_record)
+		if (topn_filter.enabled != 0)
 		{
 			for (uint16_t i = 0; i < probe_count; ++i)
 			{
@@ -3066,7 +3235,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 					aht, ctx.dsa, part.segment_arena_dp,
 					state, &writer, &part.segment_row_count, local.layout, in, row_idx,
 					hashes[row_idx], &row_store, &row);
-				if (inserted && topn_filter_.enabled != 0 && local.topn_can_record &&
+				if (inserted && topn_filter_.enabled != 0 &&
 				    topn_filter_.group_col_idx < local.layout->column_count)
 				{
 					RecordInsertedHashAggTopNKey(
@@ -3139,6 +3308,13 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				pg_atomic_write_u32(&btdc->row_count, row_count + take);
 				done += take;
 			}
+			if (topn_filter_.enabled != 0 &&
+			    topn_filter_.group_col_idx < local.layout->column_count)
+			{
+				const uint16_t tf_slot = local.layout->columns[topn_filter_.group_col_idx].src_col_idx;
+				for (uint16_t i = 0; i < probe_count; ++i)
+					RecordCandidateHashAggTopNKey(topn_filter_, global, local, in, tf_slot, part_rows[i]);
+			}
 			part.bypass_row_count += probe_count;
 			continue;
 		}
@@ -3197,6 +3373,13 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 
 			if (miss_count > 0)
 			{
+				if (topn_filter_.enabled != 0 &&
+				    topn_filter_.group_col_idx < local.layout->column_count)
+				{
+					const uint16_t tf_slot = local.layout->columns[topn_filter_.group_col_idx].src_col_idx;
+					for (uint16_t i = 0; i < miss_count; ++i)
+						RecordCandidateHashAggTopNKey(topn_filter_, global, local, in, tf_slot, miss_rows[i]);
+				}
 				const bool has_aggs = local.layout->aggregate_count > 0;
 				const bool decimal_special_input = has_aggs && DecimalAggInputMayHaveSpecial(local.layout, in);
 				uint16_t done = 0;
@@ -3278,7 +3461,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			probe_inputs.data(),
 			probe_count,
 			probe_results.data());
-		if (topn_filter_.enabled != 0 && local.topn_can_record &&
+		if (topn_filter_.enabled != 0 &&
 		    topn_filter_.group_col_idx < local.layout->column_count)
 		{
 			const uint16_t tf_slot = local.layout->columns[topn_filter_.group_col_idx].src_col_idx;
@@ -3344,7 +3527,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 		}
 	}
 
-	MaybeEnableLocalAhtBypass(ctx, local, 131072u);
+	MaybeEnableLocalAhtBypass(ctx, local, 32768u);
 	MaybePromoteFrozenLocalAhtToBypass(ctx, local);
 
 	for (uint32_t part_idx = 0; part_idx < local.partition_count; ++part_idx)

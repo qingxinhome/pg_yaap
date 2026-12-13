@@ -473,6 +473,68 @@ def main():
             must_contain_explain=['TOP_N', 'HEAP_FETCH']
         )
 
+        # Review hardening tests:
+        # 1) Opt 1 PREWHERE on a table whose leading column is TEXT (non-fixed prefix)
+        checked_sql("""
+            CREATE TABLE prewhere_leading_text (
+                tag text,
+                status int4,
+                amount int4,
+                payload text
+            );
+            INSERT INTO prewhere_leading_text
+            SELECT
+                'row_' || g,
+                g % 10,
+                g % 1000,
+                CASE WHEN g % 37 = 0 THEN repeat('refund_hit_', 20) ELSE repeat('normal_', 20) END
+            FROM generate_series(1, 20000) g;
+            ANALYZE prewhere_leading_text;
+        """)
+        assert_parity(
+            'review_prewhere_leading_text_column',
+            """
+            SELECT count(*), sum(amount), count(tag)
+            FROM prewhere_leading_text
+            WHERE status = 3 AND amount > 200 AND payload ILIKE '%refund_hit%';
+            """
+        )
+
+        # 2) Opt 2/4 Constant-vector projection feeding single-state & grouped aggregates
+        assert_parity(
+            'review_constant_vector_projection_into_single_state_and_grouped_agg',
+            """
+            SELECT count(*), sum(c1), sum(c2), min(c1), max(c3), count(c_null)
+            FROM (
+                SELECT 7::int4 AS c1, (10 + 5)::int8 AS c2, 42::int4 AS c3, NULL::int4 AS c_null
+                FROM prewhere_leading_text
+                WHERE status < 5
+            ) s;
+            """
+        )
+
+        # 3) Opt 3 + Opt 5 interaction: reverse-ordered high-cardinality stream forcing freeze/bypass + continuous TopN tightening
+        checked_sql("""
+            CREATE TABLE agg_topn_reverse_highcard (
+                k int4,
+                v int4
+            );
+            INSERT INTO agg_topn_reverse_highcard
+            SELECT (100000 - (g / 2))::int4, (g % 17)::int4
+            FROM generate_series(1, 120000) g;
+            ANALYZE agg_topn_reverse_highcard;
+        """)
+        assert_parity(
+            'review_opt3_opt5_reverse_stream_continuous_tightening',
+            """
+            SELECT k, count(*), sum(v)
+            FROM agg_topn_reverse_highcard
+            GROUP BY k
+            ORDER BY k ASC
+            LIMIT 40;
+            """
+        )
+
         print('=== ALL CH OPTIMIZATIONS (OPTS 1-6) DIFFERENTIAL PARITY CHECKS PASSED ===')
     finally:
         checked_sql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')

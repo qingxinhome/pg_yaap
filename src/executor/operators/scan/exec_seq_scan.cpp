@@ -625,16 +625,15 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 	if (exprs.size() < 2)
 		return false;
 
-	int16_t fixed_prefix_natts = 0;
+	std::vector<uint16_t> preceding_varlenas(static_cast<size_t>(tupdesc->natts), 0);
+	uint16_t varlena_seen = 0;
 	for (int a = 0; a < tupdesc->natts; ++a)
 	{
+		preceding_varlenas[static_cast<size_t>(a)] = varlena_seen;
 		CompactAttribute *cattr = TupleDescCompactAttr(tupdesc, a);
 		if (cattr->attlen <= 0)
-			break;
-		fixed_prefix_natts = static_cast<int16_t>(a + 1);
+			++varlena_seen;
 	}
-	if (fixed_prefix_natts <= 0)
-		return false;
 
 	std::vector<int32_t> slot_to_input(kDataChunkMaxSlots, -1);
 	std::vector<uint8_t> input_is_cheap(n_inputs, 0);
@@ -664,7 +663,10 @@ TryBuildPrewhereSplit(const FilterInputDesc *inputs,
 			kind == PgDeformKind::kInt64 ||
 			kind == PgDeformKind::kFloat4 ||
 			kind == PgDeformKind::kFloat8;
-		if (is_fixed_scalar && leaf_attno <= fixed_prefix_natts)
+		/* Fixed-width scalars in the fixed prefix or preceded by only a few
+		 * varlena headers are still far cheaper to deform than varlena/NUMERIC
+		 * filter columns (and the 512-row adaptive gate collapses if unhelpful). */
+		if (is_fixed_scalar && preceding_varlenas[static_cast<size_t>(leaf_attno - 1)] <= 4u)
 			input_is_cheap[i] = 1;
 	}
 

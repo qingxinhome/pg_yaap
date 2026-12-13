@@ -193,8 +193,6 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 				eval_ctx, batch, prog, expr.first_step_idx, expr.n_steps);
 		}
 		scratch.ResetScratchEphemeralState();
-		if (chunk.has_any_constant())
-			chunk.materialize_constants();
 	}
 	catch (const CoreEvalError &e)
 	{
