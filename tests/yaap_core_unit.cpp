@@ -3207,8 +3207,7 @@ TestPhase1D_SimdSelectAndDispatch()
 {
 	/* Verify compile-time runtime-multiversion feature macro matches target platform */
 #if defined(__linux__) && defined(__x86_64__) && \
-    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || \
-     (defined(__clang__) && __clang_major__ >= 14)) && \
+    defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9 && \
     !defined(__AVX2__)
 	assert(kHasRuntimeSimdMultiversion);
 #else
