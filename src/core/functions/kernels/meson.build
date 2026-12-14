@@ -1,8 +1,19 @@
-yaap_core_sources += files(
-  'arithmetic_kernels.cpp',
-  'comparison_kernels.cpp',
+yaap_core_kernel_sources += files(
+  'arithmetic_int_kernels.cpp',
+  'arithmetic_float_kernels.cpp',
+  'arithmetic_decimal_kernels.cpp',
+  'comparison_int_small_kernels.cpp',
+  'comparison_int32_kernels.cpp',
+  'comparison_int64_kernels.cpp',
+  'comparison_float_kernels.cpp',
+  'comparison_scalar_select_kernels.cpp',
+  'comparison_decimal_string_kernels.cpp',
+  'comparison_in_kernels.cpp',
   'string_kernels.cpp',
   'datetime_kernels.cpp',
-  'cast_kernels.cpp',
+  'cast_int_kernels.cpp',
+  'cast_float_kernels.cpp',
+  'cast_decimal_kernels.cpp',
+  'cast_string_temporal_kernels.cpp',
   'control_kernels.cpp',
 )
