@@ -10,6 +10,24 @@ using namespace binder_detail;
 
 namespace {
 
+inline Oid
+SafeExprType(const ::Node *expr)
+{
+	return InvokePgKernelCall([expr]() { return exprType(expr); });
+}
+
+inline int32
+SafeExprTypmod(const ::Node *expr)
+{
+	return InvokePgKernelCall([expr]() { return exprTypmod(expr); });
+}
+
+inline Oid
+SafeExprCollation(const ::Node *expr)
+{
+	return InvokePgKernelCall([expr]() { return exprCollation(expr); });
+}
+
 inline std::string
 LookupOpNameStr(Oid opno)
 {
@@ -1344,7 +1362,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind substring prefix arguments");
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(func->funcresulttype),
-				exprTypmod(pg_expr),
+				SafeExprTypmod(pg_expr),
 				static_cast<uint32_t>(func->funccollid),
 				type_registry_).logical_type;
 			auto bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
@@ -1366,7 +1384,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				 func->funcid == F_NUMERIC_INT4 ||
 				 func->funcid == F_NUMERIC_INT8) &&
 				!c0->constisnull &&
-				exprTypmod(pg_expr) < VARHDRSZ &&
+				SafeExprTypmod(pg_expr) < VARHDRSZ &&
 				(c0->consttype == INT2OID || c0->consttype == INT4OID || c0->consttype == INT8OID))
 			{
 				const int64_t v = (c0->consttype == INT2OID)
@@ -1425,7 +1443,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		return FunctionBinder::BindFuncExpr(
 			static_cast<uint32_t>(func->funcid),
 			static_cast<uint32_t>(func->funcresulttype),
-			exprTypmod(pg_expr),
+			SafeExprTypmod(pg_expr),
 			static_cast<uint32_t>(func->funccollid),
 			static_cast<uint32_t>(func->inputcollid),
 			std::move(translated_args),
@@ -1531,7 +1549,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			op_name.c_str(),
 			static_cast<uint32_t>(op->opfuncid),
 			static_cast<uint32_t>(op->opresulttype),
-			exprTypmod(pg_expr),
+			SafeExprTypmod(pg_expr),
 			static_cast<uint32_t>(op->opcollid),
 			static_cast<uint32_t>(op->inputcollid),
 			std::move(args),
@@ -1609,11 +1627,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind NullIfExpr operands");
 
 		LogicalType ret_lt = TypeBinder::BindType(
-			static_cast<uint32_t>(exprType(pg_expr)),
-			exprTypmod(pg_expr),
-			static_cast<uint32_t>(exprCollation(pg_expr)),
+			static_cast<uint32_t>(SafeExprType(pg_expr)),
+			SafeExprTypmod(pg_expr),
+			static_cast<uint32_t>(SafeExprCollation(pg_expr)),
 			type_registry_).logical_type;
-		const bool reconcile_untyped = (exprTypmod(pg_expr) < VARHDRSZ);
+		const bool reconcile_untyped = (SafeExprTypmod(pg_expr) < VARHDRSZ);
 		if (ExpressionContainsSubquery(a.get()))
 		{
 			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
@@ -1859,7 +1877,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			!rhs->return_type.IsValid() || !rhs->return_type.IsPassThroughSafe())
 			throw yaap::UnsupportedQueryException("Unsupported ScalarArrayOpExpr operand type");
 
-		const Oid arr_oid = exprType(rhs_node);
+		const Oid arr_oid = SafeExprType(rhs_node);
 		const Oid elem_oid = InvokePgKernelCall([&]() { return get_element_type(arr_oid); });
 		if (!OidIsValid(elem_oid))
 			throw yaap::UnsupportedQueryException("Unsupported non-array ScalarArrayOpExpr RHS");
@@ -2282,9 +2300,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto inner = BindExpression(reinterpret_cast<::Node *>(coercion->arg));
 		if (!inner)
 			return nullptr;
-		const Oid src_oid = coercion->arg ? exprType(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
-		const int32 src_tm = coercion->arg ? exprTypmod(reinterpret_cast<::Node *>(coercion->arg)) : -1;
-		const Oid src_coll = coercion->arg ? exprCollation(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
+		const Oid src_oid = coercion->arg ? SafeExprType(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
+		const int32 src_tm = coercion->arg ? SafeExprTypmod(reinterpret_cast<::Node *>(coercion->arg)) : -1;
+		const Oid src_coll = coercion->arg ? SafeExprCollation(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
 		return FunctionBinder::BindCoerceViaIO(
 			std::move(inner),
 			static_cast<uint32_t>(src_oid), src_tm, static_cast<uint32_t>(src_coll),
@@ -2316,8 +2334,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (!inner)
 			return nullptr;
 		const LogicalType dst = TypeBinder::BindType(
-			static_cast<uint32_t>(exprType(pg_expr)),
-			exprTypmod(pg_expr),
+			static_cast<uint32_t>(SafeExprType(pg_expr)),
+			SafeExprTypmod(pg_expr),
 			static_cast<uint32_t>(collate->collOid),
 			type_registry_).logical_type;
 		if (inner->return_type.id == dst.id &&
@@ -2333,7 +2351,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CoalesceExpr))
 	{
 		CoalesceExpr *coalesce_expr = reinterpret_cast<CoalesceExpr *>(pg_expr);
-		const int32 coal_typmod = exprTypmod(pg_expr);
+		const int32 coal_typmod = SafeExprTypmod(pg_expr);
 		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(coalesce_expr->coalescetype),
 			coal_typmod,
@@ -2383,7 +2401,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, CaseExpr))
 	{
 		CaseExpr *case_expr = reinterpret_cast<CaseExpr *>(pg_expr);
-		const int32 case_typmod = exprTypmod(pg_expr);
+		const int32 case_typmod = SafeExprTypmod(pg_expr);
 		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(case_expr->casetype),
 			case_typmod,
@@ -2567,15 +2585,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				if (it == tle_by_sortref.end() || it->second == nullptr)
 					throw yaap::UnsupportedQueryException("Missing Aggref ORDER BY target entry");
 				bool asc = true;
-				const Oid key_type = InvokePgKernelCall([&]() {
-					return exprType(reinterpret_cast<const ::Node *>(it->second->expr));
-				});
+				const Oid key_type = SafeExprType(reinterpret_cast<const ::Node *>(it->second->expr));
 				if (!InvokePgKernelCall([&]() { return pg_yaap_compat_is_ordering_op_asc(key_type, sgc->sortop, &asc); }))
 					throw yaap::UnsupportedQueryException("Unsupported Aggref ORDER BY sort operator");
 				auto ok_expr = BindExpression(reinterpret_cast<::Node *>(it->second->expr));
 				if (!ok_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind Aggref ORDER BY expression");
-				Oid key_coll = exprCollation(reinterpret_cast<const ::Node *>(it->second->expr));
+				Oid key_coll = SafeExprCollation(reinterpret_cast<const ::Node *>(it->second->expr));
 				if (!OidIsValid(key_coll))
 					key_coll = DEFAULT_COLLATION_OID;
 				yaap::AggregateOrderKey key;
@@ -2729,9 +2745,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			sublink->subLinkType == ARRAY_SUBLINK)
 		{
 			sublink_lt = TypeBinder::BindType(
-				static_cast<uint32_t>(exprType(pg_expr)),
-				exprTypmod(pg_expr),
-				static_cast<uint32_t>(exprCollation(pg_expr)),
+				static_cast<uint32_t>(SafeExprType(pg_expr)),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(SafeExprCollation(pg_expr)),
 				type_registry_).logical_type;
 		}
 		auto subquery_expr = std::make_unique<yaap::BoundSubqueryExpression>(
@@ -2819,9 +2835,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				if (sublink->testexpr != nullptr)
 					throw yaap::UnsupportedQueryException("Unsupported ARRAY_SUBLINK with testexpr");
-				const Oid arr_oid = exprType(pg_expr);
-				const int32 arr_typmod = exprTypmod(pg_expr);
-				const Oid arr_coll = exprCollation(pg_expr);
+				const Oid arr_oid = SafeExprType(pg_expr);
+				const int32 arr_typmod = SafeExprTypmod(pg_expr);
+				const Oid arr_coll = SafeExprCollation(pg_expr);
 				const Oid elem_oid = InvokePgKernelCall([&]() { return get_element_type(arr_oid); });
 				if (!OidIsValid(elem_oid) || OidIsValid(InvokePgKernelCall([&]() { return get_element_type(elem_oid); })))
 					throw yaap::UnsupportedQueryException("Unsupported ARRAY_SUBLINK element type");
@@ -2887,7 +2903,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Unsupported empty MinMaxExpr");
 
 		const Oid eff_coll = OidIsValid(mm->inputcollid) ? mm->inputcollid : mm->minmaxcollid;
-		const int32 mm_typmod = exprTypmod(pg_expr);
+		const int32 mm_typmod = SafeExprTypmod(pg_expr);
 		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(mm->minmaxtype),
 			mm_typmod,

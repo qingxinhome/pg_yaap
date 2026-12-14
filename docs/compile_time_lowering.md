@@ -259,7 +259,7 @@ struct CompiledPlanHeader {
 ### 4-Layer Library & Exception Firewall Compliance
 
 - **`src/core/` (`libyaap_core.a`) & `src/optimizer/` (`libyaap_optimizer.a`)**: Remain 100% free of PostgreSQL headers, `Oid`, `Datum`, and `*OID` constants (`scripts/check_layer_deps.sh`).
-- **PG / C++ Exception Firewall**: All catalog accesses during compile-time lowering use `InvokePgKernelCall` + RAII guards (`ScopedRelation`, `ScopedPallocPtr`) inside `TryBuildOptimizerPlanCpp`, guaranteeing zero `siglongjmp` leaks across C++ frames.
+- **PG / C++ Exception Firewall**: Catalog accesses, parameter fetches, and constant folding across C++ frames use `InvokePgKernelCall` + RAII guards (`ScopedRelation`, `ScopedSysCacheTuple`, `ScopedPallocPtr`) or isolated pure-POD `PG_TRY` sandboxes, isolating PostgreSQL `ereport`/`siglongjmp` from non-trivial C++ destructors.
 
 ---
 
