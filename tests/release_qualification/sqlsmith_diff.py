@@ -83,9 +83,11 @@ FLOAT4OID = 700
 FLOAT8OID = 701
 
 MAX_COMPARE_ROWS = 50000
+FUZZ_DB_USER = "yaap_fuzz"
 
-# Additional constraints and indexes so vanilla SQLsmith generates UPSERTs,
-# MERGEs, and indexed OLTP lookups alongside analytical scans/joins.
+# Additional constraints, indexes, and dedicated non-superuser role so vanilla
+# SQLsmith generates UPSERTs, MERGEs, and indexed OLTP lookups while lacking
+# dangerous superuser-only admin/backup functions.
 SQLSMITH_EXTRA_SCHEMA_SQL = r"""
 ALTER TABLE rq.one_t ADD CONSTRAINT rq_one_t_pk PRIMARY KEY (id);
 ALTER TABLE rq.chunk_2047 ADD CONSTRAINT rq_chunk_2047_pk PRIMARY KEY (id);
@@ -112,6 +114,16 @@ CREATE INDEX rq_chunk_4097_grp_idx ON rq.chunk_4097 (grp);
 CREATE INDEX rq_orders_custkey_idx ON rq.orders (o_custkey);
 CREATE INDEX rq_lineitem_partkey_idx ON rq.lineitem (l_partkey);
 CREATE INDEX rq_lineitem_suppkey_idx ON rq.lineitem (l_suppkey);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'yaap_fuzz') THEN
+    CREATE ROLE yaap_fuzz LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+  END IF;
+END $$;
+GRANT USAGE ON SCHEMA rq TO yaap_fuzz;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA rq TO yaap_fuzz;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA rq TO yaap_fuzz;
 
 ANALYZE;
 """
@@ -149,9 +161,43 @@ VOLATILE_IDENTIFIERS = {
     "timeofday",
     "txid_current",
     "txid_current_if_assigned",
+    "txid_current_snapshot",
+    "txid_status",
     "pg_current_xact_id",
     "pg_current_xact_id_if_assigned",
+    "pg_current_snapshot",
+    "pg_snapshot_xmin",
+    "pg_snapshot_xmax",
+    "pg_xact_status",
     "pg_backend_pid",
+    "pg_my_temp_schema",
+    "pg_is_other_temp_schema",
+    "pg_log_standby_snapshot",
+    "pg_current_wal_lsn",
+    "pg_current_wal_insert_lsn",
+    "pg_current_wal_flush_lsn",
+    "pg_switch_wal",
+    "pg_backup_start",
+    "pg_backup_stop",
+    "pg_postmaster_start_time",
+    "pg_conf_load_time",
+    "inet_client_addr",
+    "inet_client_port",
+    "inet_server_addr",
+    "inet_server_port",
+    "pg_listening_channels",
+    "pg_notification_queue_usage",
+    "pg_safe_snapshot_blocking_pids",
+    "pg_blocking_pids",
+    "pg_trigger_depth",
+    "pg_control_system",
+    "pg_control_checkpoint",
+    "pg_control_recovery",
+    "pg_control_init",
+    "pg_ls_waldir",
+    "pg_ls_tmpdir",
+    "pg_ls_logdir",
+    "pg_ls_dir",
     "gen_random_uuid",
     "uuid_generate_v1",
     "uuid_generate_v4",
@@ -166,6 +212,8 @@ VOLATILE_IDENTIFIERS = {
     "pg_stat_user_tables",
     "pg_stat_all_tables",
 }
+
+VOLATILE_PREFIXES = ("pg_stat_", "pg_wal_", "pg_get_shmem")
 
 GUC_INTROSPECTION_IDENTIFIERS = {
     "pg_settings",
@@ -385,6 +433,7 @@ def _tokenize_sql(sql: str) -> list[tuple[str, str]]:
 class SqlProperties:
     stmt_kind: str = "other"
     has_tablesample: bool = False
+    has_non_repeatable_tablesample: bool = False
     has_volatile_hint: bool = False
     touches_guc_introspection: bool = False
     has_top_level_order_by: bool = False
@@ -438,7 +487,7 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
             unquoted = val[1:-1].replace('""', '"').lower()
             if unquoted in GUC_INTROSPECTION_IDENTIFIERS:
                 props.touches_guc_introspection = True
-            if unquoted in VOLATILE_IDENTIFIERS or unquoted.startswith("pg_stat_"):
+            if unquoted in VOLATILE_IDENTIFIERS or unquoted.startswith(VOLATILE_PREFIXES):
                 props.has_volatile_hint = True
             idx += 1
             continue
@@ -446,7 +495,21 @@ def analyze_sql_determinism(sql: str) -> SqlProperties:
         if kind == "WORD":
             if val == "tablesample":
                 props.has_tablesample = True
-            if val in VOLATILE_IDENTIFIERS or val.startswith("pg_stat_"):
+                scan = idx + 1
+                if scan < ntok and tokens[scan][0] == "WORD":
+                    scan += 1
+                if scan < ntok and tokens[scan] == ("PUNCT", "("):
+                    pdepth = 1
+                    scan += 1
+                    while scan < ntok and pdepth > 0:
+                        if tokens[scan] == ("PUNCT", "("):
+                            pdepth += 1
+                        elif tokens[scan] == ("PUNCT", ")"):
+                            pdepth -= 1
+                        scan += 1
+                if not (scan < ntok and tokens[scan] == ("WORD", "repeatable")):
+                    props.has_non_repeatable_tablesample = True
+            if val in VOLATILE_IDENTIFIERS or val.startswith(VOLATILE_PREFIXES):
                 props.has_volatile_hint = True
             if val in GUC_INTROSPECTION_IDENTIFIERS:
                 props.touches_guc_introspection = True
@@ -695,6 +758,28 @@ def _is_timeout_error(sqlstate: str, msg: str) -> bool:
     return "canceling statement due to statement timeout" in msg.lower()
 
 
+def _classify_psycopg_error(
+    is_interface_error: bool,
+    conn_closed: bool,
+    sqlstate: str,
+    msg: str,
+) -> tuple[bool, bool, bool]:
+    """Return (crashed, timed_out, admin_terminated) for a psycopg2 error.
+
+    Do not treat psycopg2.OperationalError itself as a crash: standard PG errors
+    such as 55000 (recovery/lastval state) and 57014 (statement timeout) also
+    inherit from OperationalError.
+    """
+    timed_out = _is_timeout_error(sqlstate, msg)
+    admin_terminated = sqlstate == "57P01" and "administrator command" in msg.lower()
+    crashed = (
+        (not timed_out)
+        and (not admin_terminated)
+        and (conn_closed or is_interface_error or _looks_like_crash(msg))
+    )
+    return crashed, timed_out, admin_terminated
+
+
 class PsycopgSession:
     """Persistent psycopg2 session returning raw PostgreSQL text + exact OIDs."""
 
@@ -718,7 +803,6 @@ class PsycopgSession:
             psycopg2.extensions.register_type(raw_caster, conn)
 
         with conn.cursor() as cur:
-            cur.execute("SET lc_messages = 'C'")
             cur.execute("SET datestyle = 'ISO, MDY'")
             cur.execute("SET intervalstyle = 'postgres'")
             cur.execute("SET TimeZone = 'UTC'")
@@ -779,13 +863,17 @@ class PsycopgSession:
             elapsed = (time.monotonic() - t0) * 1000.0
             msg = str(exc).strip()
             sqlstate = getattr(exc, "pgcode", None) or _extract_sqlstate(msg)
-            crashed = (
-                isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
-                or (self.conn is None or bool(self.conn.closed))
-                or _looks_like_crash(msg)
+            conn_closed = (self.conn is None) or bool(self.conn.closed)
+            is_interface_error = isinstance(exc, psycopg2.InterfaceError)
+            crashed, timed_out, admin_terminated = _classify_psycopg_error(
+                is_interface_error=is_interface_error,
+                conn_closed=conn_closed,
+                sqlstate=sqlstate,
+                msg=msg,
             )
-            timed_out = _is_timeout_error(sqlstate, msg)
-            if self.conn is not None and not self.conn.closed:
+            if admin_terminated:
+                self.close()
+            elif self.conn is not None and not self.conn.closed:
                 try:
                     self.conn.rollback()
                 except Exception:
@@ -803,9 +891,15 @@ class PsycopgSession:
 class PsqlSession:
     """Subprocess psql fallback when psycopg2 is unavailable."""
 
-    def __init__(self, cluster: DisposablePGCluster, session_gucs: dict[str, str]) -> None:
+    def __init__(
+        self,
+        cluster: DisposablePGCluster,
+        session_gucs: dict[str, str],
+        user: str = FUZZ_DB_USER,
+    ) -> None:
         self.cluster = cluster
         self.session_gucs = dict(session_gucs)
+        self.user = user
 
     def connect(self) -> None:
         pass
@@ -827,7 +921,7 @@ class PsqlSession:
             "\\pset tuples_only on",
             "\\pset format unaligned",
             "\\pset footer off",
-            "SET lc_messages = 'C';",
+            "SET datestyle = 'ISO, MDY';",
             "SET datestyle = 'ISO, MDY';",
             "SET intervalstyle = 'postgres';",
             "SET TimeZone = 'UTC';",
@@ -848,7 +942,7 @@ class PsqlSession:
             ]
         )
         script = "\n".join(lines) + "\n"
-        cmd = self.cluster.psql_base_cmd() + ["-q"]
+        cmd = self.cluster.psql_base_cmd(user=self.user) + ["-q"]
         t0 = time.monotonic()
         try:
             proc = subprocess.run(
@@ -1529,6 +1623,7 @@ class SqlsmithHarness:
         seed: int = 0,
         out_dir: Optional[Path] = None,
         max_crashes: int = 200,
+        fuzz_user: str = FUZZ_DB_USER,
     ) -> None:
         self.cluster = cluster
         self.pg_bin = pg_bin
@@ -1540,6 +1635,7 @@ class SqlsmithHarness:
         self.seed = seed
         self.out_dir = out_dir
         self.max_crashes = max_crashes
+        self.fuzz_user = fuzz_user
         self.seen_cores: set[Path] = set()
         if core_dir and core_dir.is_dir():
             self.seen_cores = {p for p in core_dir.iterdir() if p.is_file()}
@@ -1556,8 +1652,8 @@ class SqlsmithHarness:
 
     def _make_session(self, gucs: dict[str, str]):
         if HAS_PSYCOPG2:
-            return PsycopgSession(self.cluster.pg_conninfo(), gucs)
-        return PsqlSession(self.cluster, gucs)
+            return PsycopgSession(self.cluster.pg_conninfo(user=self.fuzz_user), gucs)
+        return PsqlSession(self.cluster, gucs, user=self.fuzz_user)
 
     def close(self) -> None:
         self.pg_session.close()
@@ -1723,15 +1819,23 @@ class SqlsmithHarness:
             if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
 
-            # Data-dependent runtime error (22xxx) on unordered LIMIT can legitimately differ
+            # Data-dependent runtime error (22xxx) on unordered LIMIT or non-repeatable
+            # TABLESAMPLE can legitimately differ depending on which subset of rows is scanned.
             has_unordered_limit = props.has_inner_unordered_limit or (
                 (props.top_level_limit is not None or props.has_top_level_limit_expr)
                 and not props.has_top_level_order_by
             )
-            if has_unordered_limit and (pg_res.ok != yaap_res.ok):
+            if (has_unordered_limit or props.has_non_repeatable_tablesample) and (pg_res.ok != yaap_res.ok):
                 err_state = pg_res.sqlstate if not pg_res.ok else yaap_res.sqlstate
                 if err_state.startswith("22"):
-                    return EvalOutcome(category=STATUS_SKIP_UNORDERED_LIMIT, actual_path=actual_path)
+                    return EvalOutcome(
+                        category=(
+                            STATUS_SKIP_NON_DETERMINISTIC
+                            if props.has_non_repeatable_tablesample
+                            else STATUS_SKIP_UNORDERED_LIMIT
+                        ),
+                        actual_path=actual_path,
+                    )
 
             return EvalOutcome(
                 category=BUG_ERROR_MISMATCH,
@@ -1752,6 +1856,8 @@ class SqlsmithHarness:
         if pg_res.truncated or yaap_res.truncated:
             if pg_res.truncated and yaap_res.truncated:
                 return EvalOutcome(category=STATUS_PASS_LARGE_TRUNCATED, actual_path=actual_path)
+            if props.has_non_repeatable_tablesample or props.has_volatile_hint:
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
             if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
             return EvalOutcome(
@@ -1775,6 +1881,8 @@ class SqlsmithHarness:
         ):
             if pg_res.rowcount == yaap_res.rowcount:
                 return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
+            if props.has_non_repeatable_tablesample or props.has_volatile_hint:
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
             if not self._recheck_pg_deterministic(sql, pg_res, ordered=False):
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
             return EvalOutcome(
@@ -1795,6 +1903,8 @@ class SqlsmithHarness:
         )
         if props.has_top_level_order_by:
             if not eq_unordered:
+                if props.has_non_repeatable_tablesample or props.has_volatile_hint:
+                    return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
                 if not self._recheck_pg_deterministic(sql, pg_res, ordered=False):
                     return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
                 return EvalOutcome(
@@ -1820,7 +1930,10 @@ class SqlsmithHarness:
         if eq_unordered:
             return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
 
-        # Unordered mismatch -> check unordered LIMIT rules before reporting bug
+        # Unordered mismatch -> skip non-repeatable sampling, session-volatile funcs,
+        # or unordered LIMIT subset differences before running deterministic check.
+        if props.has_non_repeatable_tablesample or props.has_volatile_hint:
+            return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
         if props.has_inner_unordered_limit or props.has_top_level_limit_expr:
             return EvalOutcome(category=STATUS_SKIP_UNORDERED_LIMIT, actual_path=actual_path)
         if props.top_level_limit is not None:
@@ -2069,7 +2182,7 @@ def _run_sqlsmith_stream(
     restart_idx = 0
     empty_runs = 0
     q_idx = 0
-    conninfo = cluster.pg_conninfo()
+    conninfo = cluster.pg_conninfo(user=FUZZ_DB_USER)
 
     while time.monotonic() < deadline and (max_queries <= 0 or q_idx < max_queries):
         cur_seed = base_seed + restart_idx
@@ -2201,7 +2314,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         pg_bin=pg_bin,
         yaap_lib=yaap_lib,
         shared_preload=True,
-        extra_pg_opts=["-c max_locks_per_transaction=256"],
+        extra_pg_opts=["-c max_locks_per_transaction=256", "-c lc_messages='C'"],
         prefix=f"pg_yaap_smith_{args.shard}_",
     ) as cluster:
         init_res = cluster.exec_sql(CORPUS_SCHEMA_SQL + "\n" + SQLSMITH_EXTRA_SCHEMA_SQL, timeout=60.0)

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -20,9 +21,14 @@ import report_sqlsmith_issues as rsi  # noqa: E402
 from tests.release_qualification.sqlsmith_diff import (  # noqa: E402
     BUG_CRASH,
     BUG_ERROR_MISMATCH,
+    BUG_INTERNAL_ERROR,
     BUG_WRONG_RESULT,
     FLOAT8OID,
     NUMERICOID,
+    STATUS_SKIP_NON_DETERMINISTIC,
+    SessionResult,
+    SqlsmithHarness,
+    _classify_psycopg_error,
     analyze_sql_determinism,
     compare_sqlsmith_results,
     compute_bug_fingerprint,
@@ -80,12 +86,139 @@ class TestDeterminismAnalyzer(unittest.TestCase):
 
         p5 = analyze_sql_determinism("SELECT id FROM rq.chunk_2048 TABLESAMPLE bernoulli(10)")
         self.assertTrue(p5.has_tablesample)
+        self.assertTrue(p5.has_non_repeatable_tablesample)
+
+        p5_rep = analyze_sql_determinism("SELECT id FROM rq.chunk_2048 TABLESAMPLE system(10) REPEATABLE(42)")
+        self.assertTrue(p5_rep.has_tablesample)
+        self.assertFalse(p5_rep.has_non_repeatable_tablesample)
+
+        for v_sql in (
+            "UPDATE rq.orders SET o_shippriority = pg_catalog.pg_backend_pid() RETURNING o_shippriority",
+            "SELECT pg_catalog.pg_my_temp_schema()",
+            "SELECT pg_catalog.pg_log_standby_snapshot()",
+        ):
+            pv = analyze_sql_determinism(v_sql)
+            self.assertTrue(pv.has_volatile_hint, msg=v_sql)
 
         p6 = analyze_sql_determinism("SELECT name, setting FROM pg_settings WHERE name = 'pg_yaap.enabled'")
         self.assertTrue(p6.touches_guc_introspection)
 
         p7 = analyze_sql_determinism("MERGE INTO rq.one_t t USING rq.chunk_2048 s ON t.id = s.id WHEN MATCHED THEN DELETE")
         self.assertEqual(p7.stmt_kind, "merge")
+
+
+class TestFalsePositiveGuards(unittest.TestCase):
+    def test_classify_psycopg_error(self) -> None:
+        # Normal OperationalError SQL errors (e.g. 55000 recovery/lastval) must NOT look like crashes
+        crashed, timed_out, admin_term = _classify_psycopg_error(
+            is_interface_error=False,
+            conn_closed=False,
+            sqlstate="55000",
+            msg="ERROR:  recovery is not in progress",
+        )
+        self.assertFalse(crashed)
+        self.assertFalse(timed_out)
+        self.assertFalse(admin_term)
+
+        # Statement timeout (57014)
+        crashed, timed_out, admin_term = _classify_psycopg_error(
+            is_interface_error=False,
+            conn_closed=False,
+            sqlstate="57014",
+            msg="ERROR:  canceling statement due to statement timeout",
+        )
+        self.assertFalse(crashed)
+        self.assertTrue(timed_out)
+        self.assertFalse(admin_term)
+
+        # Self-termination via pg_terminate_backend (57P01) closes connection without crashing server
+        crashed, timed_out, admin_term = _classify_psycopg_error(
+            is_interface_error=False,
+            conn_closed=True,
+            sqlstate="57P01",
+            msg="FATAL:  terminating connection due to administrator command",
+        )
+        self.assertFalse(crashed)
+        self.assertFalse(timed_out)
+        self.assertTrue(admin_term)
+
+        # Unexpected connection drop is a real backend crash
+        crashed, timed_out, admin_term = _classify_psycopg_error(
+            is_interface_error=False,
+            conn_closed=True,
+            sqlstate="",
+            msg="server closed the connection unexpectedly",
+        )
+        self.assertTrue(crashed)
+
+    def _make_mock_harness(self, pg_res: SessionResult, yaap_res: SessionResult, explain_res: SessionResult) -> SqlsmithHarness:
+        class FakeCluster:
+            @staticmethod
+            def is_alive() -> bool:
+                return True
+
+        class FakeSession:
+            def __init__(self, exec_res: SessionResult, exp_res: Optional[SessionResult] = None) -> None:
+                self.exec_res = exec_res
+                self.exp_res = exp_res
+
+            def execute(self, _sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+                if explain and self.exp_res is not None:
+                    return self.exp_res
+                return self.exec_res
+
+        h = SqlsmithHarness.__new__(SqlsmithHarness)
+        h.cluster = FakeCluster()
+        h.pg_session = FakeSession(pg_res)
+        h.yaap_session = FakeSession(yaap_res, explain_res)
+        h.timeout_ms = 5000
+        h.numeric_mode = "strict"
+        return h
+
+    def test_skips_non_repeatable_tablesample_and_volatile_content_diffs(self) -> None:
+        exp = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+
+        sql_ts = "SELECT id FROM rq.chunk_4097 TABLESAMPLE system(2.3)"
+        h1 = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=True, rows=[("1",), ("2",)]),
+            explain_res=exp,
+        )
+        out1 = h1.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
+        self.assertEqual(out1.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out1.bug_status)
+
+        sql_pid = "UPDATE rq.orders SET o_shippriority = pg_catalog.pg_backend_pid() RETURNING o_shippriority"
+        h2 = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[("32908",)]),
+            yaap_res=SessionResult(ok=True, rows=[("32909",)]),
+            explain_res=SessionResult(ok=True, rows=[("Update on orders",)]),
+        )
+        out2 = h2.evaluate_statement(sql_pid, analyze_sql_determinism(sql_pid), recover_on_crash=False)
+        self.assertEqual(out2.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out2.bug_status)
+
+    def test_still_reports_internal_and_compile_errors_on_tablesample(self) -> None:
+        exp = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+        sql_ts = "SELECT NULL FROM rq.chunk_4097 TABLESAMPLE system(2.3) WHERE NULL !~~ to_char(val, version())"
+
+        # XX000 internal error must still be flagged
+        h_xx = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="MASK_BOOL_STEP requires UINT8 operand"),
+            explain_res=exp,
+        )
+        out_xx = h_xx.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
+        self.assertEqual(out_xx.bug_status, BUG_INTERNAL_ERROR)
+
+        # 42601 compile/format error mismatch must still be flagged
+        h_err = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="42601", error_msg='cannot use "S" twice'),
+            explain_res=exp,
+        )
+        out_err = h_err.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
+        self.assertEqual(out_err.bug_status, BUG_ERROR_MISMATCH)
 
 
 class TestResultComparator(unittest.TestCase):
