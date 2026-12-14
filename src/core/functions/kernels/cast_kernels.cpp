@@ -193,7 +193,7 @@ RescaleWideChecked(NumericWideInt v, int8_t from_scale, int8_t to_scale)
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric scale overflow");
 	const NumericWideInt factor = Pow10WideInt(delta);
 	NumericWideInt res = 0;
-	if (__builtin_mul_overflow(v, factor, &res))
+	if (WideIntMulOverflow(v, factor, &res))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow");
 	CheckDecimalFitsBank128(res);
 	return res;

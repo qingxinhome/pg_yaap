@@ -272,6 +272,68 @@ WideIntMul(NumericWideInt left, NumericWideInt right) noexcept
 	return left * right;
 }
 
+/*
+ * Portable overflow-checked 128-bit multiplication helpers that avoid Clang's
+ * __builtin_mul_overflow(__int128) emission of compiler-rt's __muloti4 (which
+ * is missing from libgcc on Linux).
+ */
+inline bool
+WideUIntMulOverflow(unsigned __int128 a, unsigned __int128 b, unsigned __int128 *out) noexcept
+{
+	const uint64_t a_lo = static_cast<uint64_t>(a);
+	const uint64_t a_hi = static_cast<uint64_t>(a >> 64);
+	const uint64_t b_lo = static_cast<uint64_t>(b);
+	const uint64_t b_hi = static_cast<uint64_t>(b >> 64);
+	if (a_hi != 0 && b_hi != 0)
+		return true;
+	const unsigned __int128 lo_lo = static_cast<unsigned __int128>(a_lo) * b_lo;
+	const unsigned __int128 cross =
+		static_cast<unsigned __int128>(a_hi) * b_lo +
+		static_cast<unsigned __int128>(b_hi) * a_lo;
+	if ((cross >> 64) != 0)
+		return true;
+	const unsigned __int128 sum = lo_lo + (cross << 64);
+	if (out != nullptr)
+		*out = sum;
+	return sum < lo_lo;
+}
+
+inline bool
+WideIntMulOverflow(NumericWideInt a, NumericWideInt b, NumericWideInt *out) noexcept
+{
+	if (a == 0 || b == 0)
+	{
+		if (out != nullptr)
+			*out = 0;
+		return false;
+	}
+	const bool neg = (a < 0) != (b < 0);
+	const unsigned __int128 ua = a < 0
+		? (static_cast<unsigned __int128>(-(a + static_cast<NumericWideInt>(1))) + 1u)
+		: static_cast<unsigned __int128>(a);
+	const unsigned __int128 ub = b < 0
+		? (static_cast<unsigned __int128>(-(b + static_cast<NumericWideInt>(1))) + 1u)
+		: static_cast<unsigned __int128>(b);
+	unsigned __int128 prod = 0;
+	if (WideUIntMulOverflow(ua, ub, &prod))
+		return true;
+	constexpr unsigned __int128 kMaxPos = (~static_cast<unsigned __int128>(0)) >> 1;
+	constexpr unsigned __int128 kMaxNeg = static_cast<unsigned __int128>(1) << 127;
+	if (neg)
+	{
+		if (prod > kMaxNeg)
+			return true;
+		if (out != nullptr)
+			*out = static_cast<NumericWideInt>(static_cast<unsigned __int128>(0) - prod);
+		return false;
+	}
+	if (prod > kMaxPos)
+		return true;
+	if (out != nullptr)
+		*out = static_cast<NumericWideInt>(prod);
+	return false;
+}
+
 namespace detail {
 struct Pow10WideTable {
 	NumericWideInt values[39]{};
@@ -334,7 +396,7 @@ CompareScaledDecimalWidePrecomputed(NumericWideInt lv,
 		if (lv == 0)
 			return (WideIntFromInt64(0) > rv) - (WideIntFromInt64(0) < rv);
 		NumericWideInt lv_scaled = 0;
-		if (l_rescale > 38 || __builtin_mul_overflow(lv, l_factor, &lv_scaled))
+		if (l_rescale > 38 || WideIntMulOverflow(lv, l_factor, &lv_scaled))
 			return (lv > 0) ? 1 : -1;
 		return (lv_scaled > rv) - (lv_scaled < rv);
 	}
@@ -343,7 +405,7 @@ CompareScaledDecimalWidePrecomputed(NumericWideInt lv,
 		if (rv == 0)
 			return (lv > WideIntFromInt64(0)) - (lv < WideIntFromInt64(0));
 		NumericWideInt rv_scaled = 0;
-		if (r_rescale > 38 || __builtin_mul_overflow(rv, r_factor, &rv_scaled))
+		if (r_rescale > 38 || WideIntMulOverflow(rv, r_factor, &rv_scaled))
 			return (rv > 0) ? -1 : 1;
 		return (lv > rv_scaled) - (lv < rv_scaled);
 	}

@@ -45,7 +45,7 @@ RescaleWideIntUp(NumericWideInt value, int delta_scale)
 	if (delta_scale > 38)
 		throw std::overflow_error("rescale delta exceeds supported range");
 	NumericWideInt res = 0;
-	if (__builtin_mul_overflow(value, Pow10WideUnchecked(delta_scale), &res) ||
+	if (WideIntMulOverflow(value, Pow10WideUnchecked(delta_scale), &res) ||
 		!DecimalFitsBank128(res))
 		throw std::overflow_error("decimal rescale overflow");
 	return res;
