@@ -1,0 +1,154 @@
+name: Bug report
+description: Report a wrong result, backend crash, internal error (XX000), or PostgreSQL semantic mismatch
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **pg_yaap**! Please provide a minimal, self-contained SQL reproducer whenever possible so we can verify against vanilla PostgreSQL 18+.
+
+        - Check [`docs/configuration.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/configuration.md) for `pg_yaap.routing_mode` and `pg_yaap.numeric_mode` (`strict` vs `bounded`) semantics.
+        - Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/yuuch/pg_yaap/security/advisories/new).
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Bug category
+      options:
+        - Wrong result vs PostgreSQL
+        - Backend crash / segfault / assertion failure
+        - Internal error (XX000)
+        - Error mismatch vs PostgreSQL
+        - Memory limit / spilling issue
+        - Unexpected fallback or routing issue
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug, including what PostgreSQL produces (`SET pg_yaap.enabled = off`) vs what `pg_yaap` produces (`SET pg_yaap.enabled = on`).
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: |
+        Please provide a minimal self-contained SQL reproducer (without `psql` prompts) that can be run directly:
+        - Non-default `SET` / `pg_yaap.*` GUCs (if any)
+        - `CREATE TABLE` DDL + minimal sample data (`INSERT` / `generate_series`) + `ANALYZE`
+        - The query that triggers the issue
+      placeholder: |
+        ```sql
+        CREATE TABLE t (id int, val numeric(18, 2));
+        INSERT INTO t SELECT g, g * 1.5 FROM generate_series(1, 1000) g;
+        ANALYZE t;
+
+        SET pg_yaap.enabled = off;
+        SELECT ... FROM t;
+
+        SET pg_yaap.enabled = on;
+        SELECT ... FROM t;
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: explain_and_logs
+    attributes:
+      label: EXPLAIN output, error message, and/or stacktrace
+      description: |
+        Include `EXPLAIN (VERBOSE) <query>` with `pg_yaap.enabled = on` (to confirm whether `Planner: YAAP optimizer` claimed the query), the exact error message / SQLSTATE, and PostgreSQL log tail or `gdb` backtrace for crashes.
+      render: text
+    validations:
+      required: false
+
+  - type: dropdown
+    id: reproduces_on_main
+    attributes:
+      label: Does it reproduce on the latest `main` or latest Docker image?
+      options:
+        - "Yes"
+        - "No"
+        - "Not tested"
+      default: 2
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: "### Environment"
+
+  - type: input
+    id: yaap_version
+    attributes:
+      label: pg_yaap version / commit SHA
+      description: Output of `git rev-parse --short HEAD`, release tag, or Docker image digest.
+      placeholder: e.g., main (c53a46c) or ghcr.io/yuuch/pg_yaap:latest
+    validations:
+      required: true
+
+  - type: input
+    id: pg_version
+    attributes:
+      label: PostgreSQL version
+      description: Output of `SELECT version();` (note whether upstream vanilla PGDG / Homebrew / source build).
+      placeholder: e.g., PostgreSQL 18.3 on x86_64-pc-linux-gnu (PGDG)
+    validations:
+      required: true
+
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS & CPU architecture
+      placeholder: e.g., Ubuntu 24.04 (x86_64), macOS 15 (arm64), Docker
+    validations:
+      required: true
+
+  - type: dropdown
+    id: build_mode
+    attributes:
+      label: Build & LLVM JIT mode
+      options:
+        - Release + LLVM JIT enabled
+        - Release (no LLVM / -Djit=disabled)
+        - Debug + Assertions
+        - Docker image
+        - Unknown
+      default: 0
+    validations:
+      required: true
+
+  - type: textarea
+    id: gucs
+    attributes:
+      label: Non-default pg_yaap.* and PostgreSQL settings
+      description: Output of `SELECT name, setting FROM pg_settings WHERE name LIKE 'pg_yaap.%' AND setting <> boot_val;` (plus `shared_buffers`, `max_parallel_workers`, etc. if relevant).
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: related
+    attributes:
+      label: Related issues, PRs, or additional context
+      description: Optional links to related issues/PRs or dataset details.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I searched existing open/closed issues to avoid duplicates.
+          required: false
+        - label: I confirmed this occurs on unmodified vanilla PostgreSQL 18+.
+          required: false
+        - label: I included the SQL/schema and environment details needed to reproduce (or explained why data cannot be shared).
+          required: false

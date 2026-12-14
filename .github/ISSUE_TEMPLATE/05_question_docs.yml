@@ -1,0 +1,34 @@
+name: Question or documentation
+description: Ask a usage/configuration question or report missing/unclear documentation
+title: "[Question/Docs]: "
+labels: ["question"]
+body:
+  - type: dropdown
+    id: topic
+    attributes:
+      label: Topic
+      options:
+        - Usage / configuration question
+        - Query routing / fallback behavior
+        - Documentation bug or improvement
+        - Benchmark methodology question
+        - Other
+      default: 0
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Question or documentation issue
+      description: Describe what you want to know or which doc page/section is unclear or outdated.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context (optional)
+      description: Relevant doc link, `EXPLAIN` output, or configuration snippet.
+    validations:
+      required: false

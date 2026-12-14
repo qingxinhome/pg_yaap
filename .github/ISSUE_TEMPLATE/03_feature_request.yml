@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest a new SQL capability, optimizer rule, vectorized operator, or GUC enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the analytical workload or PostgreSQL feature you want `pg_yaap` to support or accelerate.
+        (Note: `pg_yaap` targets unmodified vanilla PostgreSQL 18+ as a loadable extension.)
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: Describe the real-world scenario or query pattern that benefits from this feature.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_solution
+    attributes:
+      label: Proposed behavior / SQL example
+      description: Describe what you would like `pg_yaap` to support or how it should behave (including example SQL or `EXPLAIN` expectations if applicable).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds considered
+      description: Any SQL rewrites, GUC settings, or PostgreSQL fallback behaviors you currently use.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Links to PostgreSQL docs, related issues/PRs, or benchmark references.
+    validations:
+      required: false

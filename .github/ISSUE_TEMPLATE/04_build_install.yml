@@ -1,0 +1,65 @@
+name: Build or installation issue
+description: Report a problem compiling, installing, or loading pg_yaap / yaap_llvmjit on PostgreSQL 18+
+title: "[Build]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [`docs/quick-start.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/quick-start.md), [`docs/docker.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/docker.md), and [`docs/offline-linux-build.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/offline-linux-build.md) before filing.
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Build / installation method
+      options:
+        - Meson source build (with LLVM JIT)
+        - Meson source build (-Djit=disabled)
+        - Docker image
+        - Offline Linux build
+        - Other
+      default: 0
+    validations:
+      required: true
+
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS & CPU architecture
+      placeholder: e.g., Ubuntu 24.04 x86_64, Rocky Linux 9 aarch64, macOS 15 arm64
+    validations:
+      required: true
+
+  - type: input
+    id: pg_info
+    attributes:
+      label: PostgreSQL version & package source
+      description: Output of `pg_config --version` and how PG was installed (PGDG apt/yum, Homebrew, from source).
+      placeholder: e.g., PostgreSQL 18.3 (PGDG apt)
+    validations:
+      required: true
+
+  - type: input
+    id: toolchain
+    attributes:
+      label: Compiler, Meson, and LLVM versions
+      placeholder: e.g., clang++ 19.1.7, meson 1.7.0, llvm-config-19
+    validations:
+      required: true
+
+  - type: textarea
+    id: commands_and_error
+    attributes:
+      label: Exact commands and full error output
+      description: Paste the `meson setup` / `ninja` / `LOAD 'pg_yaap'` commands and complete compiler/linker/runtime error messages.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Output of `pg_config` or `meson.log` excerpts if helpful.
+    validations:
+      required: false

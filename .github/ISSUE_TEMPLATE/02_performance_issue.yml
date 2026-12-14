@@ -1,0 +1,83 @@
+name: Performance issue
+description: Report a query running slower than expected, excessive memory/spilling, or unexpected PG fallback
+title: "[Perf]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please include `EXPLAIN (ANALYZE)` output and hardware/GUC settings so we can diagnose planning, parallelism, spilling, or fallback bottlenecks.
+        See [`docs/configuration.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/configuration.md) and [`docs/execution_trace.md`](https://github.com/yuuch/pg_yaap/blob/main/docs/execution_trace.md) for tuning and Perfetto trace profiling.
+
+  - type: textarea
+    id: situation
+    attributes:
+      label: Describe the performance issue
+      description: What is slower than expected? Include measured latency with `pg_yaap.enabled = on` vs `pg_yaap.enabled = off` (or vs an earlier commit / another engine) and your performance expectation.
+    validations:
+      required: true
+
+  - type: textarea
+    id: workload
+    attributes:
+      label: Schema, data scale, and query
+      description: Provide `CREATE TABLE` DDL, row counts / relation sizes (`pg_size_pretty(pg_total_relation_size(...))`), indexes, and the SQL query (remember to run `ANALYZE` first).
+    validations:
+      required: true
+
+  - type: textarea
+    id: explain
+    attributes:
+      label: EXPLAIN / EXPLAIN (ANALYZE) output
+      description: |
+        Include `EXPLAIN (ANALYZE)` with `pg_yaap.enabled = on` (confirming whether `Planner: YAAP optimizer` claimed the query) and `pg_yaap.enabled = off`. Optionally include `pg_yaap.trace_mode = 'basic'` or `'detail'` findings.
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: cache_state
+    attributes:
+      label: Cache state
+      options:
+        - Warm cache
+        - Cold cache
+        - Both warm and cold measured
+        - Unknown
+      default: 0
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: pg_yaap commit / version & PostgreSQL version
+      placeholder: e.g., pg_yaap main (c53a46c), PostgreSQL 18.3 (Release + LLVM JIT)
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & OS
+      description: CPU model/cores, RAM, storage type (NVMe/EBS/HDD), OS & architecture.
+      placeholder: e.g., 16 vCPU AMD EPYC, 64 GiB RAM, NVMe, Ubuntu 24.04 x86_64
+    validations:
+      required: true
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Relevant pg_yaap.* and PostgreSQL GUCs
+      description: Include `pg_yaap.routing_mode`, `pg_yaap.numeric_mode`, `pg_yaap.parallel_max_workers`, `pg_yaap.leader_participation`, `pg_yaap.memory_limit`, `pg_yaap.jit`, `shared_buffers`, `max_parallel_workers`, `io_method`, etc.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Any regression commit/PR links, perf profiles, or trace summaries.
+    validations:
+      required: false

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Quick Start & Installation Guide
+    url: https://github.com/yuuch/pg_yaap/blob/main/docs/quick-start.md
+    about: Build, install, Docker quick start, and loading pg_yaap on vanilla PostgreSQL 18+
+  - name: Configuration & GUC Reference
+    url: https://github.com/yuuch/pg_yaap/blob/main/docs/configuration.md
+    about: Complete reference for pg_yaap.* GUCs (routing_mode, numeric_mode, memory limits, tracing)
+  - name: Benchmarks & Reproduction Guide
+    url: https://github.com/yuuch/pg_yaap/blob/main/docs/benchmarks/README.md
+    about: TPC-H / TPC-DS benchmark methodology and reproduction scripts
