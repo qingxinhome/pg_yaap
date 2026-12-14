@@ -4,8 +4,10 @@ extern "C" {
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "fmgr.h"
+#include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "nodes/primnodes.h"
+#include "utils/acl.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
 }
@@ -370,6 +372,9 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	MemoryContext volatile old_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
+		AclResult aclresult = object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE);
+		if (aclresult != ACLCHECK_OK)
+			aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
 		fmgr_info_cxt(fn_oid, flinfo_ptr, target_mcxt);
 		if (OidIsValid(static_cast<Oid>(payload_.return_codec.pg_type_oid)))
 		{
@@ -716,6 +721,9 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	MemoryContext volatile old_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
+		AclResult aclresult = object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE);
+		if (aclresult != ACLCHECK_OK)
+			aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
 		fmgr_info_cxt(fn_oid, flinfo_ptr, target_mcxt);
 		get_typlenbyvalalign(
 			static_cast<Oid>(payload_.elem_type_oid),

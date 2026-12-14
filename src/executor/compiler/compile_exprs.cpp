@@ -666,19 +666,11 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			out.kind = TdcAggKind::VAR_POP;
 		out.input_numeric_scale = (compiled.type.id == LogicalTypeId::DECIMAL)
 			? compiled.type.scale : int16_t{0};
-		if (out.kind == TdcAggKind::AVG_NUMERIC)
-		{
-			const bool is_dec_in = (compiled.type.id == yaap::core::LogicalTypeId::DECIMAL);
-			out.numeric_scale = static_cast<int16_t>(yaap::core::ComputeAvgDecimalScale(
-				is_dec_in ? static_cast<int>(compiled.type.precision) : 0,
-				static_cast<int>(out.input_numeric_scale),
-				is_dec_in));
-		}
-		else
-		{
-			out.numeric_scale = static_cast<int16_t>(
-				std::min<int>(18, static_cast<int>(out.input_numeric_scale) + kAvgNumericExtraScale));
-		}
+		const bool is_dec_in = (compiled.type.id == yaap::core::LogicalTypeId::DECIMAL);
+		out.numeric_scale = static_cast<int16_t>(yaap::core::ComputeAvgDecimalScale(
+			is_dec_in ? static_cast<int>(compiled.type.precision) : 0,
+			static_cast<int>(out.input_numeric_scale),
+			is_dec_in));
 		out.out_type = LogicalType::Decimal(38, static_cast<int8_t>(out.numeric_scale));
 		out.output_phys = PhysicalType::INT128;
 		return true;

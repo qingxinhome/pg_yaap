@@ -79,6 +79,14 @@ ColumnVector::PrepareForReuse() noexcept
 	if (data_buf_ && !data_buf_.IsUnique())
 		data_buf_.Reset();
 
+	if (ptype_ != PhysicalType::INVALID &&
+		(!data_buf_ ||
+		 data_buf_->capacity_bytes < VectorBufferPool::RequiredPrimaryBytes(ptype_, capacity_)))
+	{
+		ptype_ = PhysicalType::INVALID;
+		data_buf_.Reset();
+	}
+
 	if (validity_buf_)
 	{
 		if (validity_buf_.IsUnique())

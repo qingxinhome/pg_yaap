@@ -1190,8 +1190,12 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				else
 				{
 					arena.ClearConstant(step.out.slot);
-					if (!arena.Col(step.out.slot).is_active())
-						arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
+					{
+						auto &col = arena.Col(step.out.slot);
+						if (!col.is_active() || !col.is_flat() ||
+							col.ptype() != step.out.BankType() || !col.data_buf())
+							col.InitializeFlat(step.out.BankType(), false);
+					}
 					EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 					batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
 				}
@@ -1213,8 +1217,12 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					else
 					{
 						arena.ClearConstant(step.out.slot);
-						if (!arena.Col(step.out.slot).is_active())
-							arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
+						{
+							auto &col = arena.Col(step.out.slot);
+							if (!col.is_active() || !col.is_flat() ||
+								col.ptype() != step.out.BankType() || !col.data_buf())
+								col.InitializeFlat(step.out.BankType(), false);
+						}
 						EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
 					}
@@ -1397,8 +1405,12 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				frame->taken_count = 0;
 
 				arena.ClearConstant(step.out.slot);
-				if (!arena.Col(step.out.slot).is_active())
-					arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
+				{
+					auto &col = arena.Col(step.out.slot);
+					if (!col.is_active() || !col.is_flat() ||
+						col.ptype() != step.out.BankType() || !col.data_buf())
+						col.InitializeFlat(step.out.BankType(), false);
+				}
 				EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 				/* Every row starts out NULL; each commit merges what its branch may hold. */
 				arena.SetDecimalMayHaveSpecial(step.out.slot, false);
