@@ -1901,7 +1901,7 @@ private:
 					const int delta = static_cast<int>(common_scale - c_scale);
 					const NumericWideInt factor = Pow10WideSmall(delta);
 					NumericWideInt scaled{};
-					if (__builtin_mul_overflow(wide, factor, &scaled))
+					if (WideIntMulOverflow(wide, factor, &scaled))
 						return false;
 					wide = scaled;
 				}

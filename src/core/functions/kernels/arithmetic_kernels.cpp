@@ -829,7 +829,7 @@ struct DecimalFlatReader {
  */
 #define YAAP_DEC_ADD_CHECKED(a, b, out) (__builtin_add_overflow((a), (b), &(out)))
 #define YAAP_DEC_SUB_CHECKED(a, b, out) (__builtin_sub_overflow((a), (b), &(out)))
-#define YAAP_DEC_MUL_CHECKED(a, b, out) (__builtin_mul_overflow((a), (b), &(out)))
+#define YAAP_DEC_MUL_CHECKED(a, b, out) (WideIntMulOverflow((a), (b), &(out)))
 
 /*
  * Quotient and remainder of (value * 10^exp) / divisor, truncated toward zero,
@@ -868,7 +868,7 @@ DecimalScaledDiv(NumericWideInt value, int exp, NumericWideInt divisor)
 
 	/* value * 10^exp in the unsigned range, one bit more than the bank. */
 	unsigned __int128 scaled = 0;
-	if (!__builtin_mul_overflow(mag, static_cast<unsigned __int128>(Pow10WideInt(exp)), &scaled))
+	if (!WideUIntMulOverflow(mag, static_cast<unsigned __int128>(Pow10WideInt(exp)), &scaled))
 	{
 		const unsigned __int128 q = scaled / d;
 		if (q > kBankMax)
@@ -919,7 +919,7 @@ DecimalScaledDiv(NumericWideInt value, int exp, NumericWideInt divisor)
 	const int high = exp - low;
 	const DecimalDivQR head = DecimalScaledDiv(value, low, divisor);
 	NumericWideInt q = WideIntFromInt64(0);
-	if (__builtin_mul_overflow(head.q, Pow10WideInt(high), &q))
+	if (WideIntMulOverflow(head.q, Pow10WideInt(high), &q))
 		ThrowDecOverflow128();
 	const DecimalDivQR tail = DecimalScaledDiv(head.r, high, divisor);
 	if (__builtin_add_overflow(q, tail.q, &q) || q > kDecimalInfinity)

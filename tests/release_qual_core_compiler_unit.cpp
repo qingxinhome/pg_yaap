@@ -1049,6 +1049,72 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 		       last_fn->children[0]->type == yaap::ExpressionType::BOUND_FUNCTION);
 	}
 
+	/* 1b. Among multiple potentially throwing predicates (e.g. checked INT32 mul chains),
+	 *     cheaper throwing predicates must still be ordered before heavier ones (matching
+	 *     PostgreSQL's order_qual_clauses) while staying after any non-throwing guard. */
+	{
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 2002u, "tab2");
+		g->output_names = {"col0", "col1", "col2"};
+		g->output_types = {
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+		};
+		g->projected_columns = {
+			yaap::ProjectionIndex{0},
+			yaap::ProjectionIndex{1},
+			yaap::ProjectionIndex{2},
+		};
+
+		auto make_mul = [&](std::unique_ptr<yaap::Expression> a, std::unique_ptr<yaap::Expression> b) {
+			auto fn = std::make_unique<yaap::BoundFunctionExpression>("*");
+			fn->return_type = LogicalType::Integer();
+			fn->bound_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kMulI32Checked, "mul",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+			fn->children.push_back(std::move(a));
+			fn->children.push_back(std::move(b));
+			return fn;
+		};
+		auto col_ref = [&](size_t idx, const char *name) {
+			return std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{idx}},
+				"tab2", name, LogicalType::Integer());
+		};
+
+		/* Heavy throwing conjunct: (col1 * col1 * col2 * col0 * col0) IS NOT NULL */
+		auto heavy_chain = make_mul(
+			make_mul(make_mul(make_mul(col_ref(1, "col1"), col_ref(1, "col1")), col_ref(2, "col2")),
+					 col_ref(0, "col0")),
+			col_ref(0, "col0"));
+		auto heavy_not_null = std::make_unique<yaap::BoundFunctionExpression>("is_not_null");
+		heavy_not_null->return_type = LogicalType::Boolean();
+		heavy_not_null->children.push_back(std::move(heavy_chain));
+
+		/* Cheaper throwing conjunct: col0 < 35 * col2 */
+		auto cheap_mul = make_mul(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(35, "35")),
+			col_ref(2, "col2"));
+		auto cheap_cmp = yaap::MakeBoundComparison("<", col_ref(0, "col0"), std::move(cheap_mul));
+
+		assert(yaap::EstimateConjunctEvalCost(cheap_cmp.get()) <
+		       yaap::EstimateConjunctEvalCost(heavy_not_null.get()));
+
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		flt->expressions.push_back(std::move(heavy_not_null));
+		flt->expressions.push_back(std::move(cheap_cmp));
+		flt->children.push_back(std::move(g));
+
+		yaap::FilterPushdown fp;
+		yaap::ScanFilterFolding sff;
+		auto out = sff.Optimize(fp.Optimize(std::move(flt)));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		const auto *og = static_cast<const yaap::LogicalGet *>(out.get());
+		assert(og->filters.size() == 2);
+		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[0].get())->function_name == "<");
+		assert(static_cast<const yaap::BoundFunctionExpression *>(og->filters[1].get())->function_name == "is_not_null");
+	}
+
 	/* 2. Dictionary-domain Lazy Column Replication across COPY_SLOT, lower(), btrim(), length(),
 	 *    and checked arithmetic — verifying:
 	 *    (a) Output stays VecEncodingKind::DICTIONARY sharing the exact selection buffer,

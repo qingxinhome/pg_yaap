@@ -2517,19 +2517,17 @@ void OrderFilterConjunctsInPlan(LogicalOperator* op) {
         ranked.reserve(exprs.size());
         for (auto& e : exprs) {
             const bool may_throw = ExprMayThrow(e.get());
-            const uint32_t cost = may_throw ? 0u : EstimateConjunctEvalCost(e.get());
+            const uint32_t cost = EstimateConjunctEvalCost(e.get());
             ranked.push_back(RankedConjunct{std::move(e), may_throw, cost});
         }
         /* Keep all potentially throwing predicates after non-throwing predicates
-         * and preserve relative order among throwing predicates so conjunct
-         * reordering can never introduce spurious division-by-zero/cast/overflow errors. */
+         * so non-throwing guards always execute first, and order predicates within
+         * each group by estimated evaluation cost (matching PostgreSQL's
+         * order_qual_clauses) while preserving relative order on ties. */
         std::stable_sort(ranked.begin(), ranked.end(),
                          [](const RankedConjunct& a, const RankedConjunct& b) {
                              if (a.may_throw != b.may_throw) {
                                  return !a.may_throw;
-                             }
-                             if (a.may_throw) {
-                                 return false;
                              }
                              return a.cost < b.cost;
                          });

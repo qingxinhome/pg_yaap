@@ -373,7 +373,7 @@ struct DecimalSumStateOps {
 
 		const unsigned __int128 ufactor = static_cast<unsigned __int128>(ufactor_u64);
 		unsigned __int128 whole_scaled = 0;
-		if (__builtin_mul_overflow(q_whole, ufactor, &whole_scaled))
+		if (WideUIntMulOverflow(q_whole, ufactor, &whole_scaled))
 			return false;
 		const unsigned __int128 num = static_cast<unsigned __int128>(rem) * ufactor;
 		unsigned __int128 frac = num / ucnt;
