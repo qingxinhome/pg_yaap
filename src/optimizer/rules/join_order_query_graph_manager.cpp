@@ -9,6 +9,7 @@ JoinOrderQueryGraphManager::JoinOrderQueryGraphManager(uint64_t subset_mask)
 void JoinOrderQueryGraphManager::Build(const std::vector<JoinOrderJoinRelation>& relations,
                                        const std::vector<JoinOrderJoinCondition>& conditions) {
 	filter_infos_.clear();
+	query_graph_.Clear();
 	size_t filter_index = 0;
 	for (const auto& condition : conditions) {
 		auto condition_mask = condition.relation_mask & subset_mask_;
@@ -55,7 +56,9 @@ void JoinOrderQueryGraphManager::Build(const std::vector<JoinOrderJoinRelation>&
 		}
 
 		if (derived_sides && left != 0 && right != 0 &&
-			__builtin_popcountll(left) == 1 && __builtin_popcountll(right) == 1) {
+			((__builtin_popcountll(left) == 1 && __builtin_popcountll(right) == 1) ||
+			 condition.preserve_join_sides ||
+			 IsSemiOrAntiJoinType(condition.join_type))) {
 			emit_filter(left, right, false, true);
 			continue;
 		}

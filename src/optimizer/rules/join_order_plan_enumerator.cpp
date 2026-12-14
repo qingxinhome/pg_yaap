@@ -32,6 +32,45 @@ size_t ConnectionFilterCount(const std::vector<const JoinOrderNeighborInfo*>& co
     return count;
 }
 
+std::vector<const JoinOrderNeighborInfo*> FilterConnectionsForPair(
+    uint64_t cand_left,
+    uint64_t cand_right,
+    const std::vector<const JoinOrderNeighborInfo*>& raw) {
+    std::vector<const JoinOrderNeighborInfo*> valid;
+    valid.reserve(raw.size());
+    for (const auto* info : raw) {
+        if (!info || info->filters.empty()) {
+            continue;
+        }
+        bool has_non_residual = false;
+        bool semi_ok = true;
+        for (const auto* filter : info->filters) {
+            if (!filter) {
+                continue;
+            }
+            if (!filter->from_residual_predicate) {
+                has_non_residual = true;
+            }
+            if (IsSemiOrAntiJoinType(filter->join_type)) {
+                const bool forward_ok =
+                    IsMaskSubset(filter->left_set.mask, cand_left) &&
+                    cand_right == filter->right_set.mask;
+                const bool reverse_ok =
+                    cand_left == filter->right_set.mask &&
+                    IsMaskSubset(filter->left_set.mask, cand_right);
+                if (!(forward_ok || reverse_ok)) {
+                    semi_ok = false;
+                    break;
+                }
+            }
+        }
+        if (has_non_residual && semi_ok) {
+            valid.push_back(info);
+        }
+    }
+    return valid;
+}
+
 } // namespace
 
 JoinOrderPlanEnumerator::JoinOrderPlanEnumerator(JoinOrderOptimizer& optimizer,
@@ -57,7 +96,7 @@ std::unique_ptr<LogicalOperator> JoinOrderPlanEnumerator::Solve() {
     }
 
     InitializeLeafPlans();
-    constexpr size_t kExactDpMaxRelations = 12;
+    constexpr size_t kExactDpMaxRelations = 24;
     if (component_relation_count_ <= kExactDpMaxRelations) {
         if (!SolveJoinOrderExactly()) {
             plans_.clear();
@@ -139,6 +178,13 @@ void JoinOrderPlanEnumerator::TryEmitPair(uint64_t left, uint64_t right) {
     if (left == 0 || right == 0 || (left & right) != 0) {
         return;
     }
+    if (in_exact_dp_) {
+        constexpr size_t kMaxExactDpPairs = 10000;
+        if (++exact_pairs_evaluated_ > kMaxExactDpPairs) {
+            exact_budget_exceeded_ = true;
+            return;
+        }
+    }
     auto left_state = plans_.find(left);
     auto right_state = plans_.find(right);
     if (left_state == plans_.end() || right_state == plans_.end()) {
@@ -146,7 +192,8 @@ void JoinOrderPlanEnumerator::TryEmitPair(uint64_t left, uint64_t right) {
     }
     auto& left_set = query_graph_manager_.GetSetManager().GetJoinRelation(left);
     auto& right_set = query_graph_manager_.GetSetManager().GetJoinRelation(right);
-    auto connections = query_graph_manager_.GetQueryGraphEdges().GetConnections(left_set, right_set);
+    auto raw_connections = query_graph_manager_.GetQueryGraphEdges().GetConnections(left_set, right_set);
+    auto connections = FilterConnectionsForPair(left, right, raw_connections);
     if (connections.empty()) {
         return;
     }
@@ -216,7 +263,8 @@ void JoinOrderPlanEnumerator::TryEmitPair(uint64_t left, uint64_t right) {
 
     int primary_join_type = PrimaryJoinType(connections);
     if (IsSemiOrAntiJoinType(primary_join_type)) {
-        auto reverse_connections = query_graph_manager_.GetQueryGraphEdges().GetConnections(right_set, left_set);
+        auto raw_reverse = query_graph_manager_.GetQueryGraphEdges().GetConnections(right_set, left_set);
+        auto reverse_connections = FilterConnectionsForPair(right, left, raw_reverse);
         if (!reverse_connections.empty()) {
             try_record(right, left, reverse_connections);
         }
@@ -224,6 +272,9 @@ void JoinOrderPlanEnumerator::TryEmitPair(uint64_t left, uint64_t right) {
 }
 
 bool JoinOrderPlanEnumerator::EnumerateCmp(uint64_t left, uint64_t right, uint64_t exclusion) {
+    if (exact_budget_exceeded_) {
+        return false;
+    }
     auto& right_set = query_graph_manager_.GetSetManager().GetJoinRelation(right);
     auto neighbors = query_graph_manager_.GetQueryGraphEdges().GetNeighbors(right_set, exclusion);
     if (neighbors.empty()) {
@@ -244,6 +295,9 @@ bool JoinOrderPlanEnumerator::EnumerateCmp(uint64_t left, uint64_t right, uint64
         if (combined_state != plans_.end() &&
             !query_graph_manager_.GetQueryGraphEdges().GetConnections(left_set, combined_set).empty()) {
             TryEmitPair(left, combined);
+            if (exact_budget_exceeded_) {
+                return false;
+            }
         }
         union_sets.push_back(combined);
     }
@@ -258,6 +312,9 @@ bool JoinOrderPlanEnumerator::EnumerateCmp(uint64_t left, uint64_t right, uint64
 }
 
 bool JoinOrderPlanEnumerator::EmitCSG(uint64_t node) {
+    if (exact_budget_exceeded_) {
+        return false;
+    }
     if (static_cast<size_t>(__builtin_popcountll(node)) == component_relation_count_) {
         return true;
     }
@@ -279,6 +336,9 @@ bool JoinOrderPlanEnumerator::EmitCSG(uint64_t node) {
         auto& neighbor_set = query_graph_manager_.GetSetManager().GetJoinRelation(neighbor_relation);
         if (!query_graph_manager_.GetQueryGraphEdges().GetConnections(node_set, neighbor_set).empty()) {
             TryEmitPair(node, neighbor_relation);
+            if (exact_budget_exceeded_) {
+                return false;
+            }
         }
         if (!EnumerateCmp(node, neighbor_relation, next_exclusion)) {
             return false;
@@ -289,6 +349,9 @@ bool JoinOrderPlanEnumerator::EmitCSG(uint64_t node) {
 }
 
 bool JoinOrderPlanEnumerator::EnumerateCSGRecursive(uint64_t node, uint64_t exclusion) {
+    if (exact_budget_exceeded_) {
+        return false;
+    }
     auto& node_set = query_graph_manager_.GetSetManager().GetJoinRelation(node);
     auto neighbors = query_graph_manager_.GetQueryGraphEdges().GetNeighbors(node_set, exclusion);
     if (neighbors.empty()) {
@@ -322,6 +385,9 @@ bool JoinOrderPlanEnumerator::EnumerateCSGRecursive(uint64_t node, uint64_t excl
 }
 
 bool JoinOrderPlanEnumerator::SolveJoinOrderExactly() {
+    exact_pairs_evaluated_ = 0;
+    exact_budget_exceeded_ = false;
+    in_exact_dp_ = true;
     query_graph_manager_.Build(relations_, conditions_);
     for (size_t idx = relations_.size(); idx > 0; --idx) {
         uint64_t seed = uint64_t{1} << (idx - 1);
@@ -329,17 +395,21 @@ bool JoinOrderPlanEnumerator::SolveJoinOrderExactly() {
             continue;
         }
         if (!EmitCSG(seed)) {
+            in_exact_dp_ = false;
             return false;
         }
         uint64_t exclusion = LowerRelationsMask(idx);
         if (!EnumerateCSGRecursive(seed, exclusion)) {
+            in_exact_dp_ = false;
             return false;
         }
     }
-    return true;
+    in_exact_dp_ = false;
+    return !exact_budget_exceeded_ && plans_.find(subset_mask_) != plans_.end();
 }
 
 bool JoinOrderPlanEnumerator::SolveJoinOrderApproximately() {
+    in_exact_dp_ = false;
     query_graph_manager_.Build(relations_, conditions_);
     std::vector<uint64_t> active;
     active.reserve(component_relation_count_);
@@ -395,7 +465,80 @@ bool JoinOrderPlanEnumerator::SolveJoinOrderApproximately() {
             }
         }
         if (!found) {
-            return false;
+            /* Hyperedge outer-side unlocking: when a SEMI/ANTI or multi-relation
+             * hyperedge requires two disconnected outer relations (e.g. `{A}` and
+             * `{C}` in `FROM a, c WHERE EXISTS (SELECT 1 FROM b WHERE b.a=a.a AND b.c=c.c)`),
+             * combine the lowest-cost non-semi-inner pair via cross product so the
+             * hyperedge becomes satisfiable on the next step. */
+            uint64_t semi_inner_masks = 0;
+            for (const auto& fptr : query_graph_manager_.GetFilterInfos()) {
+                if (fptr && IsSemiOrAntiJoinType(fptr->join_type)) {
+                    semi_inner_masks |= fptr->right_set.mask;
+                }
+            }
+            bool unlocked = false;
+            bool best_shares_hyperedge = false;
+            for (size_t i = 0; i < active.size(); ++i) {
+                if ((active[i] & semi_inner_masks) != 0) {
+                    continue;
+                }
+                for (size_t j = i + 1; j < active.size(); ++j) {
+                    if ((active[j] & semi_inner_masks) != 0) {
+                        continue;
+                    }
+                    bool shares_hyperedge = false;
+                    for (const auto& fptr : query_graph_manager_.GetFilterInfos()) {
+                        if (!fptr) {
+                            continue;
+                        }
+                        if ((fptr->left_set.mask & active[i]) != 0 &&
+                            (fptr->left_set.mask & active[j]) != 0) {
+                            shares_hyperedge = true;
+                            break;
+                        }
+                    }
+                    auto li = plans_.find(active[i]);
+                    auto lj = plans_.find(active[j]);
+                    if (li == plans_.end() || lj == plans_.end()) {
+                        continue;
+                    }
+                    const double lc = static_cast<double>(li->second->cardinality);
+                    const double rc = static_cast<double>(lj->second->cardinality);
+                    const double cp_cost = li->second->cost + lj->second->cost + lc * rc;
+                    if (!unlocked ||
+                        (shares_hyperedge && !best_shares_hyperedge) ||
+                        (shares_hyperedge == best_shares_hyperedge && cp_cost < best_cost)) {
+                        unlocked = true;
+                        best_shares_hyperedge = shares_hyperedge;
+                        best_i = i;
+                        best_j = j;
+                        best_cost = cp_cost;
+                        best_union = active[i] | active[j];
+                    }
+                }
+            }
+            if (!unlocked) {
+                return false;
+            }
+            auto li = plans_.find(active[best_i]);
+            auto lj = plans_.find(active[best_j]);
+            const size_t lcard = li->second->cardinality;
+            const size_t rcard = lj->second->cardinality;
+            const size_t cp_card = (lcard == 0 || rcard == 0)
+                ? 0
+                : (lcard > (SIZE_MAX / 4) / rcard ? (SIZE_MAX / 4) : lcard * rcard);
+            auto& set_i = query_graph_manager_.GetSetManager().GetJoinRelation(active[best_i]);
+            auto& set_j = query_graph_manager_.GetSetManager().GetJoinRelation(active[best_j]);
+            auto& union_set = query_graph_manager_.GetSetManager().Union(set_i, set_j);
+            auto cp_node = std::make_unique<JoinOrderDPJoinNode>(
+                union_set, nullptr, set_i, set_j, best_cost);
+            cp_node->cardinality = cp_card;
+            plans_[best_union] = std::move(cp_node);
+            RelationStatisticsHelper stats_helper(optimizer_.stats_provider());
+            auto lstats = optimizer_.GetDPStats(active[best_i], plans_, relations_);
+            auto rstats = optimizer_.GetDPStats(active[best_j], plans_, relations_);
+            optimizer_.dp_stats_[best_union] =
+                stats_helper.CombineReorderableStats(lstats, rstats, cp_card);
         }
         active[best_i] = best_union;
         active.erase(active.begin() + static_cast<std::ptrdiff_t>(best_j));

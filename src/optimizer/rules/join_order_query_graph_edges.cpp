@@ -46,8 +46,11 @@ void JoinOrderQueryGraphEdges::CreateEdge(JoinOrderRelationSet& left,
 std::vector<size_t> JoinOrderQueryGraphEdges::GetNeighbors(const JoinOrderRelationSet& node, uint64_t exclusion) const {
     uint64_t result = 0;
     EnumerateNeighbors(node, [&](const JoinOrderNeighborInfo& info) {
+        if ((info.neighbor.mask & exclusion) != 0) {
+            return false;
+        }
         auto neighbor_idx = LowestRelationIndex(info.neighbor.mask);
-        if ((exclusion & (uint64_t{1} << neighbor_idx)) == 0) {
+        if (neighbor_idx < 64) {
             result |= uint64_t{1} << neighbor_idx;
         }
         return false;

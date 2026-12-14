@@ -22,6 +22,7 @@ struct JoinOrderNeighborInfo {
 
 class JoinOrderQueryGraphEdges {
 public:
+    void Clear() { root_ = QueryEdge{}; }
     void CreateEdge(JoinOrderRelationSet& left, JoinOrderRelationSet& right, const JoinOrderFilterInfo* filter_info);
     std::vector<size_t> GetNeighbors(const JoinOrderRelationSet& node, uint64_t exclusion) const;
     std::vector<const JoinOrderNeighborInfo*> GetConnections(const JoinOrderRelationSet& node,

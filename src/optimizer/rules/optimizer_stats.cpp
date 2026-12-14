@@ -1982,13 +1982,29 @@ size_t RelationStatisticsHelper::EstimateSemiOrAntiJoinCardinality(
     if (left_stats.cardinality == 0) {
         return 0;
     }
+    if (right_stats.cardinality == 0) {
+        return anti ? left_stats.cardinality : 0;
+    }
+
+    std::vector<Expression*> flat_conditions;
+    flat_conditions.reserve(join_conditions.size());
+    for (auto* cond : join_conditions) {
+        FlattenAndConditions(cond, flat_conditions);
+    }
 
     double matched_fraction = -1.0;
     bool used_stats = false;
-    for (auto* condition : join_conditions) {
+    size_t non_equi_count = 0;
+    for (auto* condition : flat_conditions) {
+        if (!condition) {
+            continue;
+        }
         ColumnBinding left_binding;
         ColumnBinding right_binding;
         if (!TryExtractEqualityColumns(condition, left_binding, right_binding)) {
+            if (!IsEqualityConditionExpr(condition)) {
+                ++non_equi_count;
+            }
             continue;
         }
 
@@ -2023,11 +2039,15 @@ size_t RelationStatisticsHelper::EstimateSemiOrAntiJoinCardinality(
         used_stats = true;
     }
 
-    if (!used_stats) {
-        if (join_conditions.empty()) {
+    if (used_stats) {
+        for (size_t i = 0; i < non_equi_count; ++i) {
+            matched_fraction *= DEFAULT_SELECTIVITY;
+        }
+    } else {
+        if (flat_conditions.empty()) {
             matched_fraction = DEFAULT_SELECTIVITY;
         } else {
-            auto joined = EstimateJoinCardinality(left_stats, right_stats, join_conditions);
+            auto joined = EstimateJoinCardinality(left_stats, right_stats, flat_conditions);
             matched_fraction = std::min(
                 1.0,
                 static_cast<double>(joined) / static_cast<double>(std::max<size_t>(1, left_stats.cardinality)));

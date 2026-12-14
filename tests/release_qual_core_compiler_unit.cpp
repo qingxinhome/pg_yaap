@@ -1389,6 +1389,314 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 }
 
 static void
+TestKernelReviewOptimizerFixes()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	class AsymmetricStats final : public yaap::StatsProvider {
+	public:
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+		{
+			size_t card = 1000;
+			if (get.table_name == "big_a")
+				card = 100000;
+			else if (get.table_name == "tiny_b")
+				card = 10;
+			else if (get.table_name == "mid_c")
+				card = 500;
+			out.cardinality = card;
+			out.stats_initialized = true;
+			out.table_name = get.table_name;
+			for (size_t i = 0; i < get.output_names.size(); ++i)
+			{
+				yaap::ColumnStats cs{};
+				cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
+				cs.base_cardinality = card;
+				cs.base_table_index = get.table_index.index;
+				cs.has_stats = true;
+				cs.has_catalog_stats = true;
+				cs.distinct.distinct_count = std::min<size_t>(card, 80);
+				cs.base_distinct_count = cs.distinct.distinct_count;
+				out.column_distinct_count.push_back(cs.distinct);
+				out.column_names.push_back(get.output_names[i]);
+				out.column_stats[yaap::MakeColumnBindingKey(cs.binding)] = cs;
+			}
+			return true;
+		}
+		double EstimateComparisonSelectivity(
+			const yaap::ColumnStats &, const yaap::BoundConstantExpression *, const std::string &) const override
+		{
+			return 0.1;
+		}
+		double EstimateCombinedSelectivity(
+			const yaap::ColumnStats &, const std::vector<yaap::ColumnFilterConstraint> &) const override
+		{
+			return -1.0;
+		}
+	};
+
+	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 5000u + tid, name);
+		for (size_t c = 0; c < ncols; ++c)
+		{
+			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
+			g->output_types.push_back(yaap::ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(yaap::ProjectionIndex{c});
+		}
+		return g;
+	};
+
+	auto make_native_cmp = [&](const char *op,
+							   CmpKind kind,
+							   size_t l_tid, size_t l_col, const char *l_tname,
+							   size_t r_tid, size_t r_col, const char *r_tname) {
+		bool found = false;
+		BoundFunction bf = freg.ResolveOverload(
+			op,
+			{LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(),
+			KernelBindData::Cmp(kind),
+			&found);
+		assert(found && bf.IsValid());
+		auto fn = std::make_unique<yaap::BoundFunctionExpression>(op, std::move(bf), LogicalType::Boolean());
+		fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{l_tid}, yaap::ProjectionIndex{l_col}},
+			l_tname, "c", LogicalType::Integer()));
+		fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{r_tid}, yaap::ProjectionIndex{r_col}},
+			r_tname, "c", LogicalType::Integer()));
+		return fn;
+	};
+
+	/* 1. Reversed SEMI/ANTI (`|tiny_b| = 10 < |big_a| = 100000`) with reversed operand order
+	 *    (`b.k = a.k AND b.d > a.d` and `a.k = b.k AND a.d < b.d`) + non-invertible `like`:
+	 *    - Outer child (`children[0]`) MUST remain `big_a` (table 1), inner (`children[1]`) `tiny_b` (table 2)
+	 *    - `b.d > a.d` oriented to `(a, b)` MUST flip to `a.d < b.d` with `CmpKind::LT`
+	 *    - `a.d < b.d` MUST remain `a.d < b.d` with `CmpKind::LT`
+	 *    - Non-invertible `like(b.s, a.s)` MUST NOT swap operands! */
+	{
+		auto a = make_int_get(1, "big_a", 2);
+		auto b = make_int_get(2, "tiny_b", 2);
+		auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+		semi->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 2, 0, "tiny_b", 1, 0, "big_a"));
+		semi->conditions.push_back(make_native_cmp(">", CmpKind::GT, 2, 1, "tiny_b", 1, 1, "big_a"));
+
+		BoundFunction bf_like = freg.ResolveOverload(
+			"like", {LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Boolean());
+		assert(bf_like.IsValid());
+		auto like_fn = std::make_unique<yaap::BoundFunctionExpression>("like", bf_like, LogicalType::Boolean());
+		like_fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{1}},
+			"tiny_b", "s", LogicalType::Varchar()));
+		like_fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+			"big_a", "s", LogicalType::Varchar()));
+		semi->conditions.push_back(std::move(like_fn));
+
+		semi->children.push_back(std::move(a));
+		semi->children.push_back(std::move(b));
+
+		AsymmetricStats stats;
+		yaap::CardinalityEstimator ce(&stats);
+		auto plan = ce.Optimize(std::move(semi));
+		yaap::JoinOrderOptimizer joo(&stats);
+		plan = joo.Optimize(std::move(plan));
+		assert(plan != nullptr && plan->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *out_semi = static_cast<const yaap::LogicalComparisonJoin *>(plan.get());
+		assert(out_semi->join_type == yaap::JOIN_SEMI);
+		assert(out_semi->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(out_semi->children[1]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(static_cast<const yaap::LogicalGet *>(out_semi->children[0].get())->table_index.index == 1);
+		assert(static_cast<const yaap::LogicalGet *>(out_semi->children[1].get())->table_index.index == 2);
+		assert(out_semi->conditions.size() == 3);
+
+		bool saw_flipped_lt = false;
+		bool saw_preserved_like = false;
+		for (const auto &cond : out_semi->conditions)
+		{
+			assert(cond->type == yaap::ExpressionType::BOUND_FUNCTION);
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(cond.get());
+			const auto *lref = static_cast<const yaap::BoundColumnRefExpression *>(fn->children[0].get());
+			const auto *rref = static_cast<const yaap::BoundColumnRefExpression *>(fn->children[1].get());
+			if (fn->function_name == "<")
+			{
+				assert(lref->binding.table_index.index == 1 && rref->binding.table_index.index == 2);
+				assert(fn->bound_fn.bind_data.kind == BindDataKind::CMP &&
+				       fn->bound_fn.bind_data.AsCmpKind() == CmpKind::LT);
+				saw_flipped_lt = true;
+			}
+			else if (fn->function_name == "like")
+			{
+				/* Non-invertible `like(tiny_b, big_a)` must keep its exact operand order! */
+				assert(lref->binding.table_index.index == 2 && rref->binding.table_index.index == 1);
+				saw_preserved_like = true;
+			}
+			else if (fn->function_name == "=")
+			{
+				assert(lref->binding.table_index.index == 1 && rref->binding.table_index.index == 2);
+			}
+		}
+		assert(saw_flipped_lt && saw_preserved_like);
+	}
+
+	/* 2. Multi-outer-table SEMI hyperedge (both connected `A ⋈ C` and disconnected `A x C`):
+	 *    `EXISTS (SELECT 1 FROM tiny_b WHERE big_a.c0 = tiny_b.c0 AND mid_c.c0 = tiny_b.c1)`
+	 *    must preserve all SEMI predicates on `JOIN_SEMI` without dropping or leaking inner refs. */
+	for (bool connect_ac : {true, false})
+	{
+		auto a = make_int_get(1, "big_a", 2);
+		auto c = make_int_get(3, "mid_c", 2);
+		std::unique_ptr<yaap::LogicalOperator> outer;
+		if (connect_ac)
+		{
+			auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			ij->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 1, "big_a", 3, 1, "mid_c"));
+			ij->children.push_back(std::move(a));
+			ij->children.push_back(std::move(c));
+			outer = std::move(ij);
+		}
+		else
+		{
+			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+			cp->children.push_back(std::move(a));
+			cp->children.push_back(std::move(c));
+			outer = std::move(cp);
+		}
+		auto b = make_int_get(2, "tiny_b", 2);
+		auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+		semi->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 0, "big_a", 2, 0, "tiny_b"));
+		semi->conditions.push_back(make_native_cmp("<=", CmpKind::LE, 3, 0, "mid_c", 2, 1, "tiny_b"));
+		semi->children.push_back(std::move(outer));
+		semi->children.push_back(std::move(b));
+
+		AsymmetricStats stats;
+		yaap::CardinalityEstimator ce(&stats);
+		auto plan = ce.Optimize(std::move(semi));
+		yaap::JoinOrderOptimizer joo(&stats);
+		plan = joo.Optimize(std::move(plan));
+		assert(plan != nullptr);
+		assert(plan->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *top_semi = static_cast<const yaap::LogicalComparisonJoin *>(plan.get());
+		assert(top_semi->join_type == yaap::JOIN_SEMI);
+		assert(top_semi->conditions.size() == 2);
+		assert(top_semi->children[1]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(static_cast<const yaap::LogicalGet *>(top_semi->children[1].get())->table_index.index == 2);
+	}
+
+	/* 3. Exact DPhyp > 12 relations (16-table chain join <= kExactDpMaxRelations = 24) */
+	{
+		constexpr size_t kNumTables = 16;
+		std::unique_ptr<yaap::LogicalOperator> cur = make_int_get(1, "t1", 2);
+		for (size_t i = 2; i <= kNumTables; ++i)
+		{
+			const std::string tname = "t" + std::to_string(i);
+			auto nxt = make_int_get(i, tname.c_str(), 2);
+			auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			ij->conditions.push_back(make_native_cmp("=", CmpKind::EQ, i - 1, 1, "prev", i, 0, tname.c_str()));
+			ij->children.push_back(std::move(cur));
+			ij->children.push_back(std::move(nxt));
+			cur = std::move(ij);
+		}
+		AsymmetricStats stats;
+		yaap::CardinalityEstimator ce(&stats);
+		cur = ce.Optimize(std::move(cur));
+		yaap::JoinOrderOptimizer joo(&stats);
+		cur = joo.Optimize(std::move(cur));
+		assert(cur != nullptr);
+
+		size_t leaf_gets = 0;
+		std::vector<const yaap::LogicalOperator *> st{cur.get()};
+		while (!st.empty())
+		{
+			const auto *n = st.back();
+			st.pop_back();
+			if (n->type == yaap::LogicalOperatorType::LOGICAL_GET)
+				++leaf_gets;
+			for (const auto &ch : n->children)
+				st.push_back(ch.get());
+		}
+		assert(leaf_gets == kNumTables);
+	}
+
+	/* 4. Unified SEMI vs ANTI cardinality across CardinalityEstimator and JoinOrderOptimizer */
+	{
+		auto build_sa = [&](int jtype) {
+			auto a = make_int_get(1, "big_a", 1);
+			auto b = make_int_get(2, "tiny_b", 1);
+			auto j = std::make_unique<yaap::LogicalComparisonJoin>(jtype);
+			j->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 0, "big_a", 2, 0, "tiny_b"));
+			j->children.push_back(std::move(a));
+			j->children.push_back(std::move(b));
+			return j;
+		};
+		AsymmetricStats stats;
+		yaap::CardinalityEstimator ce(&stats);
+		yaap::JoinOrderOptimizer joo(&stats);
+
+		auto semi_ce = ce.Optimize(build_sa(yaap::JOIN_SEMI));
+		const size_t semi_ce_card = semi_ce->estimated_cardinality;
+		auto semi_joo = joo.Optimize(std::move(semi_ce));
+		assert(semi_joo->estimated_cardinality == semi_ce_card);
+
+		auto anti_ce = ce.Optimize(build_sa(yaap::JOIN_ANTI));
+		const size_t anti_ce_card = anti_ce->estimated_cardinality;
+		auto anti_joo = joo.Optimize(std::move(anti_ce));
+		assert(anti_joo->estimated_cardinality == anti_ce_card);
+		assert(semi_ce_card + anti_ce_card == 100000);
+	}
+
+	/* 5. CSE deterministic guard: non-deterministic functions (e.g. random()) must NOT be deduplicated into a CTE */
+	{
+		auto build_self_join_with_filter = [&](bool is_deterministic) {
+			BoundFunction volatile_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kAddI32Checked, "custom_fn",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+			volatile_fn.properties.deterministic = is_deterministic;
+
+			auto make_branch = [&](size_t tid, size_t agg_g, size_t agg_a) {
+				auto g = make_int_get(tid, "big_a", 2);
+				g->relid = 5001u;
+				g->estimated_cardinality = 50000;
+				auto call = std::make_unique<yaap::BoundFunctionExpression>(
+					"custom_fn", volatile_fn, LogicalType::Integer());
+				call->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{tid}, yaap::ProjectionIndex{0}},
+					"big_a", "c0", LogicalType::Integer()));
+				call->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+					Value::Integer(1, "1")));
+				g->filters.push_back(yaap::MakeBoundComparison(
+					">", std::move(call),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(10, "10"))));
+
+				auto agg = std::make_unique<yaap::LogicalAggregate>(
+					yaap::TableIndex{agg_g}, yaap::TableIndex{agg_a});
+				agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{tid}, yaap::ProjectionIndex{1}},
+					"big_a", "c1", LogicalType::Integer()));
+				agg->estimated_cardinality = 100;
+				agg->children.push_back(std::move(g));
+				return agg;
+			};
+
+			auto left = make_branch(1, 10, 11);
+			auto right = make_branch(2, 20, 21);
+			auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			ij->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 10, 0, "g1", 20, 0, "g2"));
+			ij->children.push_back(std::move(left));
+			ij->children.push_back(std::move(right));
+			return ij;
+		};
+
+		yaap::CommonSubplanElimination cse;
+		auto det_out = cse.Optimize(build_self_join_with_filter(/*is_deterministic=*/true));
+		assert(det_out != nullptr && det_out->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+
+		auto nondet_out = cse.Optimize(build_self_join_with_filter(/*is_deterministic=*/false));
+		assert(nondet_out != nullptr && nondet_out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+	}
+}
+
+static void
 TestCrossScaleDecimalComparisonNoOverflowAndSliceCapacity()
 {
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
@@ -1663,6 +1971,7 @@ main()
 	TestOptimizerRewriteInvariants();
 	TestAggregateCombinePartitionInvariance();
 	TestClickHousePrewhereAndDictionaryDomainOptimizations();
+	TestKernelReviewOptimizerFixes();
 	TestCrossScaleDecimalComparisonNoOverflowAndSliceCapacity();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
