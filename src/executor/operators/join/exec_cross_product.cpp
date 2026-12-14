@@ -3,6 +3,7 @@
 
 extern "C" {
 #include "postgres.h"
+#include "miscadmin.h"
 #include "utils/elog.h"
 }
 
@@ -114,46 +115,104 @@ InitCrossProductGlobalSegment(ExecCtx &ctx, CrossProductSharedPayload *payload,
 }
 
 static void
-EnsureCrossProductSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
-								  buffer::YaapSharedSegmentDesc *segment)
+AcquireCrossProductSegmentRead(ExecCtx &ctx,
+							   const CrossProductSharedPayload *payload,
+							   buffer::YaapSharedSegmentDesc *segment,
+							   buffer::YaapSharedSegmentReadLease *lease)
 {
-	if (segment == nullptr)
+	if (payload == nullptr || segment == nullptr || lease == nullptr ||
+		!DsaPointerIsValid(payload->segment_arena_dp))
 		ereport(ERROR, (errmsg("pg_yaap: cross product segment is missing")));
+	const dsa_pointer arena_dp = payload->segment_arena_dp;
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 		segment->generation};
-	if (pg_atomic_read_u32(&segment->state) ==
-		static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
+	auto *budget = ResolveBufferState(ctx);
+	for (uint32_t attempt = 0; attempt < 20000; ++attempt)
 	{
-		if (ctx.control == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: cross product spill control missing")));
-		buffer::YaapSpillStore spill(ctx.mcxt);
-		spill.AttachSharedFileSet(&ctx.control->spill_fileset,
-			segment->spill_extent.file_name);
-		if (!buffer::YaapSharedSegmentReload(ctx.dsa, ResolveBufferState(ctx), handle,
-			arena_dp, &spill, segment->spill_extent))
+		if (buffer::YaapSharedSegmentAcquireRead(ctx.dsa, arena_dp, handle, lease))
+			return;
+		const uint32_t state = pg_atomic_read_u32(&segment->state);
+		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
-			for (uint32_t retry = 0; retry < 1000; ++retry)
+			if (ctx.control == nullptr)
+				ereport(ERROR, (errmsg("pg_yaap: cross product spill control missing")));
+			buffer::YaapSpillStore spill(ctx.mcxt);
+			spill.AttachSharedFileSet(&ctx.control->spill_fileset,
+				segment->spill_extent.file_name);
+			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle,
+				arena_dp, &spill, segment->spill_extent, lease))
+				return;
+			if (budget != nullptr && ctx.control != nullptr)
 			{
-				const uint32_t state = pg_atomic_read_u32(&segment->state);
-				if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
-					break;
-				if (state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING) &&
-					state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-					ereport(ERROR, (errmsg("pg_yaap: cross product segment reload entered invalid state")));
-				pg_usleep(100L);
+				bool freed = false;
+				if (DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, budget,
+						ctx.control->shared_segment_arena_root) > 0)
+					freed = true;
+				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, budget,
+						ctx.control->large_shared_segment_arena_root) > 0)
+					freed = true;
+				if (!freed)
+				{
+					for (dsa_pointer sdp = payload->segment_first_desc_dp; DsaPointerIsValid(sdp);)
+					{
+						auto *other = static_cast<buffer::YaapSharedSegmentDesc *>(
+							dsa_get_address(ctx.dsa, sdp));
+						if (other == nullptr)
+							break;
+						const dsa_pointer next_seg = other->chain_next_dp;
+						if (other != segment &&
+							pg_atomic_read_u32(&other->state) ==
+								static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
+							pg_atomic_read_u32(&other->readers) == 0)
+						{
+							buffer::YaapSpillStore evict_spill(ctx.mcxt);
+							evict_spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
+							const buffer::YaapSegmentHandle oh{
+								other->arena_id, other->segment_id, other->generation};
+							buffer::YaapSpillExtent ext{};
+							if (buffer::YaapSharedSegmentSpill(ctx.dsa, budget, oh,
+								arena_dp, &evict_spill, &ext))
+							{
+								freed = true;
+								break;
+							}
+						}
+						sdp = next_seg;
+					}
+				}
+				if (!freed && DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
+						ctx.control->large_shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
+					freed = true;
+				if (!freed && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
+					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
+						ctx.control->shared_segment_arena_root,
+						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
+					freed = true;
+				if (freed)
+					continue;
 			}
 		}
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
+		else if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 		{
 			buffer::YaapSharedSegmentSeal(segment);
 			buffer::YaapSharedSegmentPublish(segment);
+			continue;
 		}
+		else if (state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
+				 state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::CONSUMING) &&
+				 state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING) &&
+				 state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING))
+		{
+			ereport(ERROR, (errmsg("pg_yaap: cross product segment in unexpected state %u", state)));
+		}
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(100L);
 	}
-	if (pg_atomic_read_u32(&segment->state) !=
-		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
-		!DsaPointerIsValid(segment->payload_dp))
-		ereport(ERROR, (errmsg("pg_yaap: cross product segment is not readable")));
+	ereport(ERROR, (errmsg("pg_yaap: cross product segment read lease failed")));
 }
 
 static CrossProductLocalBuildRegistryEntry *
@@ -775,30 +834,44 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					dsa_get_address(ctx.dsa, op_state.segment_desc_dp));
 				if (segment == nullptr)
 					elog(ERROR, "pg_yaap: cross product probe segment missing");
-				EnsureCrossProductSegmentResident(ctx, payload->segment_arena_dp, segment);
-				auto *segment_tdc = static_cast<TupleDataCollection *>(
-					dsa_get_address(ctx.dsa, segment->payload_dp));
+				buffer::YaapSharedSegmentReadLease lease{};
+				AcquireCrossProductSegmentRead(ctx, payload, segment, &lease);
+				auto *segment_tdc = const_cast<TupleDataCollection *>(
+					static_cast<const TupleDataCollection *>(lease.data));
 				const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
 				if (op_state.segment_row_idx >= row_count)
 				{
+					buffer::YaapSharedSegmentReleaseRead(ctx.dsa, payload->segment_arena_dp, &lease);
 					op_state.segment_desc_dp = segment->chain_next_dp;
 					op_state.segment_row_idx = 0;
 					continue;
 				}
-				const buffer::YaapSegmentHandle handle{segment->arena_id,
-					segment->segment_id, segment->generation};
-				buffer::YaapSharedSegmentReadLease lease;
-				if (!buffer::YaapSharedSegmentAcquireRead(ctx.dsa,
-					payload->segment_arena_dp, handle, &lease))
-					elog(ERROR, "pg_yaap: cross product segment read lease failed");
-				const uint8_t *build_row = TupleDataCollectionGetRowConst(segment_tdc,
-					op_state.segment_row_idx++);
-				const uint16_t probe_idx = op_state.probe_row_idx;
-				CopyRowsByResolvedMappingBatch(in, &probe_idx, &segment_tdc,
-					&build_row, op_state.output_state.resolved_output_columns.data(),
-					op_state.output_state.output_column_count, out, out.count, 1);
+				uint16_t batch_count = 0;
+				uint16_t matched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const uint8_t *matched_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const TupleDataCollection *matched_build_row_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				while (op_state.segment_row_idx < row_count &&
+					   out.count + batch_count < PIPELINE_DEFAULT_CHUNK_SIZE)
+				{
+					matched_probe_rows[batch_count] = op_state.probe_row_idx;
+					matched_build_rows[batch_count] =
+						TupleDataCollectionGetRowConst(segment_tdc, op_state.segment_row_idx++);
+					matched_build_row_tdcs[batch_count] = segment_tdc;
+					++batch_count;
+				}
+				if (batch_count > 0)
+				{
+					CopyRowsByResolvedMappingBatch(in, matched_probe_rows, matched_build_row_tdcs,
+						matched_build_rows, op_state.output_state.resolved_output_columns.data(),
+						op_state.output_state.output_column_count, out, out.count, batch_count);
+					out.count += batch_count;
+				}
 				buffer::YaapSharedSegmentReleaseRead(ctx.dsa, payload->segment_arena_dp, &lease);
-				++out.count;
+				if (op_state.segment_row_idx >= row_count)
+				{
+					op_state.segment_desc_dp = segment->chain_next_dp;
+					op_state.segment_row_idx = 0;
+				}
 			}
 			if (!DsaPointerIsValid(op_state.segment_desc_dp))
 			{

@@ -2305,6 +2305,103 @@ CREATE DOMAIN rv_d_num AS numeric;
 
 
 
+def test_fuzz_mask_spill_null_fixes():
+    # Bug 1: MASK_BOOL_STEP requires UINT8 operand when host scalar function
+    # writes all-NULL (or 0 active rows) under short-circuit OR/AND.
+    assert_parity(
+        'fuzz_mask_bool_step_null_or_current_user_regex',
+        'SELECT NULL AS c1 WHERE NULL OR pg_catalog."current_user"() ~ NULL;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'fuzz_mask_bool_step_null_or_jsonb_build_object',
+        'SELECT NULL AS c0 WHERE NULL OR NULL <= pg_catalog.jsonb_build_object();',
+        expect_yaap=True,
+    )
+
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE fuzz_b1_rt (a int, pat text, jb jsonb);
+INSERT INTO fuzz_b1_rt VALUES (1, NULL, NULL), (2, NULL, NULL), (3, NULL, NULL);
+ANALYZE fuzz_b1_rt;
+""")
+    assert_parity(
+        'fuzz_mask_bool_step_runtime_all_null_or_false',
+        'SELECT a FROM fuzz_b1_rt WHERE (a = 999) OR (pg_catalog."current_user"() ~ pat) ORDER BY a;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'fuzz_mask_bool_step_runtime_all_null_or_partial',
+        'SELECT a FROM fuzz_b1_rt WHERE (a = 2) OR (pg_catalog."current_user"() ~ pat) ORDER BY a;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'fuzz_mask_bool_step_runtime_all_null_and',
+        'SELECT a FROM fuzz_b1_rt WHERE (a = 2) AND (pg_catalog."current_user"() ~ pat) ORDER BY a;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'fuzz_mask_bool_step_runtime_all_null_jsonb_or',
+        'SELECT a FROM fuzz_b1_rt WHERE (a = 999) OR (jb <= pg_catalog.jsonb_build_object()) ORDER BY a;',
+        expect_yaap=True,
+    )
+
+    # Bug 2: Parallel cross product segment spill/reload under tight memory limits.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE fuzz_cp_probe (a int, pad text);
+ALTER TABLE fuzz_cp_probe ALTER COLUMN pad SET STORAGE EXTERNAL;
+INSERT INTO fuzz_cp_probe SELECT g, repeat('x', 500) FROM generate_series(1, 2000) g;
+CREATE TABLE fuzz_cp_build (b int, pad text);
+ALTER TABLE fuzz_cp_build ALTER COLUMN pad SET STORAGE EXTERNAL;
+INSERT INTO fuzz_cp_build SELECT g, repeat('y', 500) FROM generate_series(1, 1500) g;
+ANALYZE fuzz_cp_probe;
+ANALYZE fuzz_cp_build;
+""")
+    assert_parity(
+        'fuzz_cross_product_tight_spill_parallel',
+        'SELECT count(length(fuzz_cp_build.pad) + fuzz_cp_probe.a) '
+        'FROM (SELECT a FROM fuzz_cp_probe WHERE a % 20 = 0) fuzz_cp_probe '
+        'CROSS JOIN fuzz_cp_build;',
+        expect_yaap=True,
+        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        workers_list=(1, 4),
+    )
+
+    # Bug 3: Constant-NULL folding of strict operators with STABLE arguments
+    # (e.g. to_char(val, version())) must match PostgreSQL without evaluating RHS.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE fuzz_b3 (val int);
+INSERT INTO fuzz_b3 VALUES (1), (2), (3);
+ANALYZE fuzz_b3;
+""")
+    assert_parity(
+        'fuzz_strict_null_fold_stable_to_char_where',
+        'SELECT NULL AS c0 FROM fuzz_b3 AS sample_0 '
+        'WHERE NULL !~~ pg_catalog.to_char(sample_0.val, pg_catalog.version());',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'fuzz_strict_null_fold_stable_to_char_select',
+        'SELECT NULL !~~ pg_catalog.to_char(sample_0.val, pg_catalog.version()) AS c0 '
+        'FROM fuzz_b3 AS sample_0;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'fuzz_strict_null_fold_stable_to_char_orderby',
+        'SELECT val FROM fuzz_b3 AS sample_0 '
+        'ORDER BY (NULL !~~ pg_catalog.to_char(sample_0.val, pg_catalog.version())), val;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'fuzz_strict_null_fold_preserves_empty_scalar_array_op',
+        'SELECT NULL = ANY(ARRAY[]::int[]) AS empty_any, NULL = ALL(ARRAY[]::int[]) AS empty_all;',
+        expect_yaap=True,
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -2339,6 +2436,7 @@ def main():
         test_bug29()
         test_bug30()
         test_review_findings()
+        test_fuzz_mask_spill_null_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

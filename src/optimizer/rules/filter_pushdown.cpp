@@ -637,6 +637,19 @@ bool TryGetBoolConstantValue(const Expression* expr, bool& out) {
     return false;
 }
 
+bool IsNonVolatileFunction(const BoundFunctionExpression* fn) {
+    if (!fn || !fn->bound_fn.IsValid()) {
+        return true;
+    }
+    /* Match PostgreSQL's eval_const_expressions: IMMUTABLE and STABLE
+     * functions are non-volatile and safe to fold/short-circuit under strict
+     * NULL arguments or constant boolean short-circuits. In pg_yaap, VOLATILE
+     * functions are rejected at bind time, while STABLE functions are marked
+     * deterministic=false with kFuncEnvDepSessionGuc. */
+    return fn->bound_fn.properties.deterministic ||
+           (fn->bound_fn.properties.env_deps & core::kFuncEnvDepSessionGuc) != 0;
+}
+
 bool IsPureFoldableExpr(const Expression* expr) {
     if (!expr) {
         return true;
@@ -670,7 +683,7 @@ bool IsPureFoldableExpr(const Expression* expr) {
             if (fn->winref != 0 || fn->filter_expr != nullptr) {
                 return false;
             }
-            if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic) {
+            if (!IsNonVolatileFunction(fn)) {
                 return false;
             }
             for (const auto& ch : fn->children) {
@@ -728,13 +741,13 @@ bool IsStrictFoldableFunction(const BoundFunctionExpression* fn) {
         return false;
     }
     if (IsStrictComparisonName(fn->function_name)) {
-        return !fn->bound_fn.IsValid() || fn->bound_fn.properties.deterministic;
+        return IsNonVolatileFunction(fn);
     }
     if (!fn->return_type.IsValid()) {
         return false;
     }
     if (fn->bound_fn.IsValid()) {
-        if (!fn->bound_fn.properties.deterministic || !fn->bound_fn.properties.default_null_behavior) {
+        if (!IsNonVolatileFunction(fn) || !fn->bound_fn.properties.default_null_behavior) {
             return false;
         }
         if (fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
@@ -1024,6 +1037,29 @@ void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
             }
             for (auto& e : agg->expressions) {
                 FoldConstantNullExpr(e);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_ORDER: {
+            auto* ord = static_cast<LogicalOrder*>(op);
+            for (auto& node : ord->orders) {
+                FoldConstantNullExpr(node.expression);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            auto* win = static_cast<LogicalWindow*>(op);
+            for (auto& e : win->partitions) {
+                FoldConstantNullExpr(e);
+            }
+            for (auto& node : win->orders) {
+                FoldConstantNullExpr(node.expression);
+            }
+            for (auto& wexpr : win->window_exprs) {
+                for (auto& arg : wexpr.args) {
+                    FoldConstantNullExpr(arg);
+                }
+                FoldConstantNullExpr(wexpr.filter_expr);
             }
             break;
         }

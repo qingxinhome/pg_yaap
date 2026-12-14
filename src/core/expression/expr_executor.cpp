@@ -1649,15 +1649,13 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 						}
 					}
 				}
-				else
+				else if (frame.remaining_count > 0)
 				{
 					if (arena.HasDictionary(cand_op.slot))
 						arena.MaterializeDictionary(cand_op.slot, batch.physical_count);
 					const EvalValidityMask *c_v = arena.TryValiditySlot(cand_op.slot);
 					const bool c_all_valid = (c_v == nullptr || c_v->is_all_valid());
 					const uint8_t *c_vals = arena.TryUInt8Slot(cand_op.slot);
-					if (c_vals == nullptr)
-						throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_BOOL_STEP requires UINT8 operand");
 					const uint8_t done_val = is_or ? uint8_t{1} : uint8_t{0};
 					uint16_t new_rem = 0;
 					for (uint16_t i = 0; i < frame.remaining_count; ++i)
@@ -1668,14 +1666,19 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 							dst_v->set_null(row);
 							frame.remaining[new_rem++] = row;
 						}
-						else if (is_or ? (c_vals[row] != 0) : (c_vals[row] == 0))
-						{
-							dst[row] = done_val;
-							dst_v->set_valid(row);
-						}
 						else
 						{
-							frame.remaining[new_rem++] = row;
+							if (c_vals == nullptr)
+								throw CoreEvalError(CoreErrorCode::INTERNAL, "MASK_BOOL_STEP requires UINT8 operand");
+							if (is_or ? (c_vals[row] != 0) : (c_vals[row] == 0))
+							{
+								dst[row] = done_val;
+								dst_v->set_valid(row);
+							}
+							else
+							{
+								frame.remaining[new_rem++] = row;
+							}
 						}
 					}
 					frame.remaining_count = new_rem;

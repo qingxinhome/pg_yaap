@@ -483,6 +483,10 @@ PgScalarFunction::Execute(EvalCtx &ctx,
 	}
 
 	arena->ClearConstant(step.out.slot);
+	arena->Col(step.out.slot).EnsureWritableFlatBytes(
+		step.out.BankType(),
+		ctx.partial_selection ? batch.physical_count : 0,
+		false);
 
 	/* 2. Unary dictionary peeling for immutable functions */
 	if (CanUseUnaryDictPeeling(ctx, batch, *arena, step, program, payload_))
@@ -766,10 +770,15 @@ PgScalarArrayOpFunction::Execute(EvalCtx &ctx,
 	const uint16_t *active_rows = nullptr;
 	uint16_t active_count = 0;
 	ResolveActiveRows(ctx, batch, active_rows, active_count);
+
+	arena->ClearConstant(step.out.slot);
+	arena->Col(step.out.slot).EnsureWritableFlatBytes(
+		PhysicalType::INT8,
+		ctx.partial_selection ? batch.physical_count : 0,
+		false);
 	if (active_count == 0)
 		return;
 
-	arena->ClearConstant(step.out.slot);
 	auto *out_validity = arena->EnsureValiditySlot(step.out.slot);
 	uint8_t *out_p = arena->EnsureUInt8Slot(step.out.slot);
 
