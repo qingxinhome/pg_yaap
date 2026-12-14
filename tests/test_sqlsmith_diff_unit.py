@@ -198,11 +198,11 @@ class TestFalsePositiveGuards(unittest.TestCase):
         self.assertEqual(out2.category, STATUS_SKIP_NON_DETERMINISTIC)
         self.assertIsNone(out2.bug_status)
 
-    def test_still_reports_internal_and_compile_errors_on_tablesample(self) -> None:
+    def test_still_reports_internal_errors_and_skips_tablesample_single_sided_errors(self) -> None:
         exp = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
         sql_ts = "SELECT NULL FROM rq.chunk_4097 TABLESAMPLE system(2.3) WHERE NULL !~~ to_char(val, version())"
 
-        # XX000 internal error must still be flagged
+        # XX000 internal error must still be flagged even on non-repeatable TABLESAMPLE
         h_xx = self._make_mock_harness(
             pg_res=SessionResult(ok=True, rows=[]),
             yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="MASK_BOOL_STEP requires UINT8 operand"),
@@ -211,14 +211,38 @@ class TestFalsePositiveGuards(unittest.TestCase):
         out_xx = h_xx.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
         self.assertEqual(out_xx.bug_status, BUG_INTERNAL_ERROR)
 
-        # 42601 compile/format error mismatch must still be flagged
-        h_err = self._make_mock_harness(
-            pg_res=SessionResult(ok=True, rows=[]),
-            yaap_res=SessionResult(ok=False, sqlstate="42601", error_msg='cannot use "S" twice'),
-            explain_res=exp,
-        )
-        out_err = h_err.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
-        self.assertEqual(out_err.bug_status, BUG_ERROR_MISMATCH)
+        # Single-sided non-XX runtime errors (55000, 42501, 42601) on non-repeatable
+        # TABLESAMPLE are skipped because one engine may sample 0 rows while the other >= 1.
+        for code, pg_ok, yaap_ok in (
+            ("55000", False, True),
+            ("42501", True, False),
+            ("42601", True, False),
+        ):
+            pg_res = SessionResult(ok=True, rows=[]) if pg_ok else SessionResult(ok=False, sqlstate=code, error_msg="err")
+            yaap_res = (
+                SessionResult(ok=True, rows=[])
+                if yaap_ok
+                else SessionResult(ok=False, sqlstate=code, error_msg="err")
+            )
+            h_skip = self._make_mock_harness(pg_res=pg_res, yaap_res=yaap_res, explain_res=exp)
+            out_skip = h_skip.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
+            self.assertEqual(out_skip.category, STATUS_SKIP_NON_DETERMINISTIC)
+            self.assertIsNone(out_skip.bug_status)
+
+        # Without non-repeatable TABLESAMPLE (normal scan or REPEATABLE), single-sided
+        # 42601 error mismatch must still be reported as BUG_ERROR_MISMATCH.
+        for sql_det in (
+            "SELECT to_char(val, 'SSS') FROM rq.chunk_4097",
+            "SELECT to_char(val, 'SSS') FROM rq.chunk_4097 TABLESAMPLE system(10) REPEATABLE(7)",
+        ):
+            h_err = self._make_mock_harness(
+                pg_res=SessionResult(ok=True, rows=[]),
+                yaap_res=SessionResult(ok=False, sqlstate="42601", error_msg='cannot use "S" twice'),
+                explain_res=exp,
+            )
+            out_err = h_err.evaluate_statement(sql_det, analyze_sql_determinism(sql_det), recover_on_crash=False)
+            self.assertEqual(out_err.category, BUG_ERROR_MISMATCH)
+            self.assertEqual(out_err.bug_status, BUG_ERROR_MISMATCH)
 
 
 class TestResultComparator(unittest.TestCase):

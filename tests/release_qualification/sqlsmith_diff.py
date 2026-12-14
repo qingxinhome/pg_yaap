@@ -1816,24 +1816,26 @@ class SqlsmithHarness:
                 if same_state:
                     return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
 
+            # Non-repeatable TABLESAMPLE can sample 0 rows on one engine and >=1 rows
+            # on the other, causing single-sided per-row runtime errors (22xxx, 55000,
+            # 42501, 42601, etc.). CRASH and XX* internal errors are already caught above.
+            if props.has_non_repeatable_tablesample and (pg_res.ok != yaap_res.ok):
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+
             if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
 
-            # Data-dependent runtime error (22xxx) on unordered LIMIT or non-repeatable
-            # TABLESAMPLE can legitimately differ depending on which subset of rows is scanned.
+            # Data-dependent runtime error (22xxx) on unordered LIMIT
+            # can legitimately differ depending on which subset of rows is scanned.
             has_unordered_limit = props.has_inner_unordered_limit or (
                 (props.top_level_limit is not None or props.has_top_level_limit_expr)
                 and not props.has_top_level_order_by
             )
-            if (has_unordered_limit or props.has_non_repeatable_tablesample) and (pg_res.ok != yaap_res.ok):
+            if has_unordered_limit and (pg_res.ok != yaap_res.ok):
                 err_state = pg_res.sqlstate if not pg_res.ok else yaap_res.sqlstate
                 if err_state.startswith("22"):
                     return EvalOutcome(
-                        category=(
-                            STATUS_SKIP_NON_DETERMINISTIC
-                            if props.has_non_repeatable_tablesample
-                            else STATUS_SKIP_UNORDERED_LIMIT
-                        ),
+                        category=STATUS_SKIP_UNORDERED_LIMIT,
                         actual_path=actual_path,
                     )
 
