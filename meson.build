@@ -1,7 +1,7 @@
 project(
   'pg_yaap',
   ['c', 'cpp'],
-  version: '1.0',
+  version: '0.0.4',
   default_options: [
     'cpp_std=c++17',
     'warning_level=2',

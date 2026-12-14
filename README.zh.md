@@ -190,8 +190,9 @@ TPC-H SF10 使用分别调优的热缓存配置；相同 PostgreSQL 服务端设
 
 ### 数值与执行说明
 
-- **定界 `NUMERIC` 精度：** 支持 `precision <= 38` 且 `0 <= scale <= 18` 的 `NUMERIC(p, s)`，并支持 PostgreSQL 的 `NaN`、`Infinity` 与 `-Infinity`。未指定精度的 `NUMERIC` 默认按 `(18, 3)` 处理；`precision <= 18` 在热路径使用定标 `int64`（算术溢出时自动升级至 128 位），`SUM`/`AVG` 使用 128 位累加器，更宽的小数（精度 19–38）使用 128 位存储（仅解释执行，不启用 LLVM deform JIT）。与 PostgreSQL 任意精度 `NUMERIC` 相比，细微舍入与溢出行为差异属于预期设计。
-- **并行与串行阶段：** 会话 `TEMP TABLE` 会自动以单进程 leader-only 模式执行（PostgreSQL 并行 worker 无法访问会话级临时表缓冲区）。部分最终阶段（如最终 `ORDER BY`）存在串行步骤。
+- **定界 `NUMERIC` 精度与 `pg_yaap.numeric_mode`：** 支持 `precision <= 38` 且 `0 <= scale <= 18` 的 `NUMERIC(p, s)`，并支持 PostgreSQL 的 `NaN`、`Infinity` 与 `-Infinity`。默认模式 `pg_yaap.numeric_mode = 'strict'` 下，未指定精度的无约束 `NUMERIC` 以及可能出现固定小数位截断或溢出的表达式会保留给原生 PostgreSQL 执行；显式设置 `pg_yaap.numeric_mode = 'bounded'` 后，无约束 `NUMERIC` 才按默认 `(18, 3)` 接入并允许有界舍入。`precision <= 18` 在热路径使用定标 `int64`（算术溢出时自动升级至 128 位），`SUM`/`AVG` 使用 128 位累加器，更宽的小数（精度 19–38）使用 128 位存储（仅解释执行，不启用 LLVM deform JIT）。
+- **并行与串行阶段：** 会话 `TEMP TABLE` 会自动以单进程 leader-only 模式执行（PostgreSQL 并行 worker 无法访问会话级临时表缓冲区）。无 `PARTITION BY` 的窗口函数在单分区上单线程执行，部分最终阶段（如最终 `ORDER BY`）也存在串行步骤。
+- **Join 枚举、游标与内存记账边界：** 代价化 Join 排序在关系数 `<= 24` 且连通子图对预算 `<= 10,000` 内使用精确 `DPhyp`，超出预算时自动回退至贪心枚举。前向游标（`DECLARE ... CURSOR` / `FETCH n`）在首次有界拉取时会将完整结果集物化至 `Tuplestore`（超出 `work_mem` 落盘），而非按批增量流式计算。`pg_yaap.memory_limit` 与 `pg_yaap.global_memory_limit` 仅约束共享算子 breaker 载荷；进程私有 `MemoryContext` 与可选 LLVM JIT 状态（由 8 MiB 共享 `.o` 缓存环与 64 项 L1 缓存独立限额）不计入该预算。
 - **`WITH RECURSIVE` 边界：** 支持 `UNION` 与 `UNION ALL` 递归 CTE；带 `SEARCH`/`CYCLE` 子句的递归 CTE 及引用外层 `LATERAL` 列的相关递归 CTE 交由原生 PostgreSQL 执行。
 - **覆盖范围说明：** SQL 能力面向分析型查询，并不完整覆盖所有 PostgreSQL 扩展特性、冷门数据类型和用户定义函数；目标负载的 MVCC 快照、并发写入、权限与 worker 生命周期仍需实际评估。
 
@@ -204,11 +205,11 @@ TPC-H SF10 使用分别调优的热缓存配置；相同 PostgreSQL 服务端设
 - **非堆表与 MVCC 系统列：** 非堆表存储引擎（Table AM）、外部表（FDW）、未填充的物化视图、序列，以及 MVCC 系统列（`xmin`、`xmax`、`cmin`、`cmax`）。
 - **函数与表值函数（SRF）：** `VOLATILE` 与 `PARALLEL UNSAFE` / `PARALLEL RESTRICTED` 函数；通用集合返回函数（`SRF`、`FROM func(...)`、`LATERAL unnest(...)`）。
 - **特殊游标选项：** `SCROLL`、`NO SCROLL`、`INSENSITIVE`、`ASENSITIVE`、`WITH HOLD`、`BINARY`、`FAST_PLAN`，以及 `BACKWARD` / `REWIND` / `MARK-RESTORE` 扫描模式。
-- **超界类型与排序规则：** 任意精度 `NUMERIC`（`precision > 38`、`scale > 18` 或负 scale）、带约束的域类型（`CoerceToDomain`）、嵌套二维 `ARRAY_AGG`，以及基于非确定性 ICU 排序规则的哈希、分组、去重、Join 与排序。
+- **超界类型、超大规模非内连接图与排序规则：** 任意精度 `NUMERIC`（`precision > 38`、`scale > 18` 或负 scale，以及默认 `pg_yaap.numeric_mode = 'strict'` 下的无约束 `NUMERIC`）、带约束的域类型（`CoerceToDomain`）、嵌套二维 `ARRAY_AGG`、超过 63 个关系且包含非 `INNER` Join 的可重排连接图，以及基于非确定性 ICU 排序规则的哈希、分组、去重、Join 与排序。
 
 ### 查询接入与错误处理
 
-不在接入范围内的查询会在接入**之前**保留给原生 PostgreSQL；查询一旦被 YAAP 接管，运行时错误会直接上报，不会静默回退到 PostgreSQL 重新执行。如需在会话或单条查询中显式绕过 YAAP，可执行 `SET pg_yaap.enabled = off;`。
+不在接入范围内的查询会在接入**之前**保留给原生 PostgreSQL；查询一旦被 YAAP 接管，运行时错误会直接上报，不会静默回退到 PostgreSQL 重新执行。作为实验阶段软件，查询被接入并执行完成本身并不保证在所有边界场景下均与 PostgreSQL 结果集完全等价，差分与随机化正确性验证仍在持续推进（见[未来方向](#未来方向)）。如需在当前会话后续规划及缓存预编译计划执行中绕过 YAAP（已打开的游标 Portal 仍按打开时绑定的计划执行完毕），可执行 `SET pg_yaap.enabled = off;`。
 
 ## 未来方向
 

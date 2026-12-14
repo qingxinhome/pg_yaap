@@ -28,6 +28,7 @@ bool pg_yaap_trace_execution_path = false;
 int pg_yaap_jit_mode = YAAP_JIT_AUTO;
 char *pg_yaap_jit_provider = NULL;
 static bool pg_yaap_jit_gucs_initialized = false;
+static bool pg_yaap_gucs_registered = false;
 int pg_yaap_parallel_max_workers = 4;
 int pg_yaap_trace_mode = YAAP_TRACE_OFF;
 int pg_yaap_trace_buffer_mb = 1;
@@ -72,7 +73,7 @@ static void
 pg_yaap_assign_enabled(bool newval, void *extra)
 {
 	(void) extra;
-	if (newval != pg_yaap_enabled && IsTransactionState())
+	if (pg_yaap_gucs_registered && newval != pg_yaap_enabled)
 		ResetPlanCache();
 }
 
@@ -80,7 +81,7 @@ static void
 pg_yaap_assign_routing_mode(int newval, void *extra)
 {
 	(void) extra;
-	if (newval != pg_yaap_routing_mode && IsTransactionState())
+	if (pg_yaap_gucs_registered && newval != pg_yaap_routing_mode)
 		ResetPlanCache();
 }
 
@@ -88,7 +89,7 @@ static void
 pg_yaap_assign_numeric_mode(int newval, void *extra)
 {
 	(void) extra;
-	if (newval != pg_yaap_numeric_mode && IsTransactionState())
+	if (pg_yaap_gucs_registered && newval != pg_yaap_numeric_mode)
 		ResetPlanCache();
 }
 
@@ -304,7 +305,7 @@ void
 pg_yaap_register_gucs(void)
 {
 	DefineCustomBoolVariable("pg_yaap.enabled",
-							 "Enable the pg_yaap planner/executor hooks.",
+							 "Enable pg_yaap planning, EXPLAIN, and cached-plan admission for new query executions (already-open cursor portals keep their bound plan).",
 							 NULL,
 							 &pg_yaap_enabled,
 							 true,
@@ -496,4 +497,6 @@ pg_yaap_register_gucs(void)
 							 NULL,
 							 pg_yaap_assign_numeric_mode,
 							 NULL);
+
+	pg_yaap_gucs_registered = true;
 }
