@@ -184,6 +184,7 @@ uint64_t ExtractExpressionRelationMask(Expression* expression,
         case ExpressionType::OPAQUE:
             return 0;
     }
+    return 0;
 }
 
 bool TryExtractJoinRelationSides(Expression* expression,
@@ -260,6 +261,7 @@ bool TryExtractJoinRelationSides(Expression* expression,
         case ExpressionType::OPAQUE:
             return false;
     }
+    return false;
 }
 
 } // namespace yaap

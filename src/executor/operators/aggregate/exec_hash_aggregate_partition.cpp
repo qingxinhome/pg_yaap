@@ -65,6 +65,7 @@ PrepareSegmentForRead(ExecCtx &ctx, HashAggPartition &part)
 static void
 MaybeSpillLocalPartition(ExecCtx &ctx, HashAggPartition &part, uint32_t partition_id)
 {
+	(void) partition_id;
 	if (!part.segment_backed)
 		return;
 	auto *state = ResolveBufferState(ctx);
@@ -424,37 +425,37 @@ EvictIdleGlobalHashAggSegments(ExecCtx &ctx,
 			break;
 		if (p == exclude_part_id && exclude_seg == nullptr)
 			continue;
-		HashAggPartition &other = partitions[p];
-		if (only_combine_done && !LWLockConditionalAcquire(&other.mutex, LW_EXCLUSIVE))
+		HashAggPartition *volatile other = &partitions[p];
+		if (only_combine_done && !LWLockConditionalAcquire(&other->mutex, LW_EXCLUSIVE))
 			continue;
 		if (!only_combine_done && p != exclude_part_id &&
-			!LWLockConditionalAcquire(&other.mutex, LW_EXCLUSIVE))
+			!LWLockConditionalAcquire(&other->mutex, LW_EXCLUSIVE))
 			continue;
-		const bool locked_other = (only_combine_done || p != exclude_part_id);
+		const volatile bool locked_other = (only_combine_done || p != exclude_part_id);
 		PG_TRY();
 		{
 			yaap::postgres::InvokeWithCppToPgBridge([&]() {
-				if (!only_combine_done || (other.combine_done && !other.all_spilled))
+				if (!only_combine_done || (other->combine_done && !other->all_spilled))
 				{
-					if (other.segment_backed)
+					if (other->segment_backed)
 					{
-						if (SpillHashAggGlobalPartition(ctx, other, p, target_resident, exclude_seg))
+						if (SpillHashAggGlobalPartition(ctx, *other, p, target_resident, exclude_seg))
 							evicted_any = true;
 					}
 					else if (only_combine_done)
-						SpillHashAggFlatPartition(ctx, other, p, true, target_resident);
+						SpillHashAggFlatPartition(ctx, *other, p, true, target_resident);
 				}
 			});
 		}
 		PG_CATCH();
 		{
 			if (locked_other)
-				LWLockRelease(&other.mutex);
+				LWLockRelease(&other->mutex);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
 		if (locked_other)
-			LWLockRelease(&other.mutex);
+			LWLockRelease(&other->mutex);
 	}
 	return evicted_any;
 }
@@ -467,7 +468,7 @@ EvictCompletedGlobalHashAggPartitions(ExecCtx &ctx, HashAggGlobalSinkState &glob
 	auto *buffer_state = ResolveBufferState(ctx);
 	if (buffer_state == nullptr || ctx.control == nullptr || global.partitions == nullptr)
 		return;
-	const uint64_t target = (target_resident == UINT64_MAX)
+	const volatile uint64_t target = (target_resident == UINT64_MAX)
 		? HashAggCombineResidentTarget(buffer_state)
 		: target_resident;
 	if (ctx.control != nullptr)
@@ -2131,7 +2132,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
 	auto &global = static_cast<HashAggGlobalSinkState &>(input.global_state);
 	const bool has_distinct = HasAnyDistinctAgg(global.layout);
-	const bool is_distinct = IsSingleCountDistinctFastPath(global.layout);
+	const volatile bool is_distinct = IsSingleCountDistinctFastPath(global.layout);
 	if (has_distinct && !is_distinct)
 		return SinkCombineResultType::FINISHED;
 
@@ -2140,11 +2141,12 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (input.local_state == nullptr)
 			elog(ERROR, "pg_yaap: hash aggregate combine local state missing");
 		auto &local = static_cast<HashAggLocalSinkState &>(*input.local_state);
-		for (uint32_t idx = 0; idx < local.partition_count; ++idx)
+		for (volatile uint32_t idx = 0; idx < local.partition_count; ++idx)
 		{
-			if (PipelineCancelRequestedEvery(ctx, idx))
+			const uint32_t cur_idx = idx;
+			if (PipelineCancelRequestedEvery(ctx, cur_idx))
 				return SinkCombineResultType::FINISHED;
-			const uint32_t global_idx = idx & global.payload->partition_mask;
+			const uint32_t global_idx = cur_idx & global.payload->partition_mask;
 			auto &part = global.partitions[global_idx];
 			/* Allocation, spill I/O and ERROR are legal under LWLock, never
 			 * under a spinlock.  This path can overlap worker combines. */
@@ -2154,14 +2156,14 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				yaap::postgres::InvokeWithCppToPgBridge([&]() {
 					if (is_distinct)
 					{
-						HashAggPartition &lp = local.local_partitions[idx];
+						HashAggPartition &lp = local.local_partitions[cur_idx];
 						const auto *tdc = ResolveTdc(ctx.dsa, lp.tdc_dp);
 						if (tdc != nullptr)
 							CombineDistinctTdcIntoGlobal(ctx, global, global_idx, tdc);
 						ReleasePartitionBacking(ctx, lp);
 					}
 					else
-						CombineLocalPartition(ctx, global, part, local.local_partitions[idx], idx);
+						CombineLocalPartition(ctx, global, part, local.local_partitions[cur_idx], cur_idx);
 				});
 			}
 			PG_CATCH();
@@ -2186,7 +2188,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	if (registry == nullptr)
 		elog(ERROR, "pg_yaap: hash aggregate local registry missing");
 	HashAggPartition &global_part = global.partitions[input.partition_id];
-	bool cancelled = false;
+	volatile bool cancelled = false;
 	::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global_part.mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_AGGREGATE_PARTITION);
 	PG_TRY();
 	{

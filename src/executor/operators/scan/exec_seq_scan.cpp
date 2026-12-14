@@ -923,7 +923,7 @@ LoadNextSeqScanPage(SeqScanLocalState& local, ExecCtx& ctx)
 				hashinput[0] = scan->rs_cblock;
 				hashinput[2] = local.sample_seed;
 				int kept = 0;
-				for (int idx = 0; idx < scan->rs_ntuples; ++idx)
+				for (uint32 idx = 0; idx < scan->rs_ntuples; ++idx)
 				{
 					const OffsetNumber offnum = scan->rs_vistuples[idx];
 					hashinput[1] = offnum;

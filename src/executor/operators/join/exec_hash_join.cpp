@@ -2084,8 +2084,8 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	/* A flat single-partition COMBINE can be claimed by any executor.
 	 * Rebuild its producer view from DSA handles, not process-private RUN state. */
 	HashJoinLocalSinkState published;
-	LocalSinkState *local_state = input.local_state;
-	if (local_state == nullptr)
+	LocalSinkState *volatile local_state_ptr = input.local_state;
+	if (local_state_ptr == nullptr)
 	{
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
@@ -2100,9 +2100,10 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		published.build_rows = ResolveTdc(ctx.dsa, published.build_rows_dp);
 		published.build_key_layout = global.build_key_layout;
 		published.build_layout = global.build_layout;
-		local_state = &published;
+		local_state_ptr = &published;
 	}
-	auto &local = static_cast<HashJoinLocalSinkState &>(*local_state);
+	HashJoinLocalSinkState *volatile local_ptr = static_cast<HashJoinLocalSinkState *>(local_state_ptr);
+	auto &local = *local_ptr;
 	if (local.build_keys == nullptr || local.build_rows == nullptr)
 		elog(ERROR, "pg_yaap: hash join combine local build rows missing");
 	if (global.payload->direct_segmented_build)
@@ -2403,12 +2404,12 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 	const uint32_t completed = pg_atomic_add_fetch_u32(&payload->finalize_partitions_done, 1);
 	if (completed == payload->build_partition_count && !payload->partition_probe_mode)
 	{
-		uint64_t total_rows = 0;
+		uint64_t combined_total_rows = 0;
 		for (uint32_t i = 0; i < payload->build_partition_count; ++i)
-			total_rows += partitions[i].row_count;
-		if (total_rows > UINT32_MAX)
+			combined_total_rows += partitions[i].row_count;
+		if (combined_total_rows > UINT32_MAX)
 			elog(ERROR, "pg_yaap: partitioned segmented hash join row count overflow");
-		payload->segmented_row_count = static_cast<uint32_t>(total_rows);
+		payload->segmented_row_count = static_cast<uint32_t>(combined_total_rows);
 		payload->combined = true;
 		payload->segmented_build = true;
 		FinalizeAllRuntimeFilters(global);

@@ -45,7 +45,7 @@ HavingClauseBlocksWhereTransfer(::Node *node, ::Query *query)
 	{
 		const auto *var = reinterpret_cast<const ::Var *>(node);
 		if (var->varlevelsup == 0 && var->varno > 0 &&
-			var->varno <= static_cast<Index>(list_length(query->rtable)))
+			var->varno <= list_length(query->rtable))
 		{
 			auto *rte = static_cast<::RangeTblEntry *>(list_nth(query->rtable, var->varno - 1));
 			if (::Node *gexpr = pg_yaap_compat_rte_group_expr(rte, var->varattno))

@@ -213,7 +213,6 @@ RescaleWideChecked(NumericWideInt v, int8_t from_scale, int8_t to_scale)
  * Scalar Cast Ops for UnaryExecute / UnaryExecuteChecked
  * ========================================================================= */
 struct IdentityIntOp {
-	static constexpr bool kCanThrow = false;
 	template <typename T>
 	static inline T Apply(T v) noexcept { return v; }
 };

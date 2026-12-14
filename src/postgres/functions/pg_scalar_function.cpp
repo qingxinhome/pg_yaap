@@ -359,11 +359,11 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	: HostScalarFunction(properties),
 	  payload_(payload)
 {
-	MemoryContext target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
+	MemoryContext volatile target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
 	Oid fn_oid = static_cast<Oid>(payload_.func_oid);
 	FmgrInfo *volatile flinfo_ptr = &flinfo_;
 	volatile bool pg_err = false;
-	int err_sqlstate = 0;
+	volatile int err_sqlstate = 0;
 	char err_msg[512];
 	err_msg[0] = '\0';
 
@@ -698,14 +698,14 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	: HostScalarFunction(properties),
 	  payload_(payload)
 {
-	MemoryContext target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
+	MemoryContext volatile target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
 	Oid fn_oid = static_cast<Oid>(payload_.op_func_oid);
 	FmgrInfo *volatile flinfo_ptr = &flinfo_;
 	int16 *volatile typlen_ptr = &typlen_;
 	bool *volatile typbyval_ptr = &typbyval_;
 	char *volatile typalign_ptr = &typalign_;
 	volatile bool pg_err = false;
-	int err_sqlstate = 0;
+	volatile int err_sqlstate = 0;
 	char err_msg[512];
 	err_msg[0] = '\0';
 

@@ -53,7 +53,7 @@ HashStringBytes(const StringRefT &ref, const char *ptr, uint8_t col_flags = 0)
 		? TrimTrailingSpacesLen(ptr, ref.len)
 		: ref.len;
 	const uint64_t len_tag = static_cast<uint64_t>(eff_len) * UINT64CONST(0x9e3779b97f4a7c15);
-	if (eff_len == 0)
+	if (eff_len == 0 || ptr == nullptr)
 		return Mix64(0);
 	if (eff_len <= 8)
 	{

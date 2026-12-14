@@ -2251,6 +2251,57 @@ ANALYZE rv_q09_empty;
         expect_yaap=True,
     )
 
+    # JOIN_SINGLE base + right branch 2-way fusion (`FROM (SELECT agg ...)` + `SELECT (SELECT agg ...)`)
+    q09_base_plus_right_sql = (
+        'SELECT s1.c1, (SELECT AVG(ext_price) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 21 AND 40) '
+        'FROM (SELECT COUNT(*) AS c1 FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 1 AND 20) s1;'
+    )
+    assert_parity('rv_q09_base_plus_right_fusion', q09_base_plus_right_sql, expect_yaap=True)
+    q09_bpr_plan = checked_sql(setup_prefix(workers=4) + 'EXPLAIN (COSTS OFF) ' + q09_base_plus_right_sql)
+    if q09_bpr_plan.count('rv_q09_sales') != 1:
+        raise AssertionError(f'Expected fused single scan for base+right scalar aggs, got:\n{q09_bpr_plan}')
+
+    # Partitioned table Pass 0 scalar aggregate fusion preserves partition pruning across compound OR disjuncts
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE rv_q09_part (
+  dt int NOT NULL,
+  qty int,
+  price numeric(7, 2)
+) PARTITION BY RANGE (dt);
+CREATE TABLE rv_q09_part_p1 PARTITION OF rv_q09_part FOR VALUES FROM (1) TO (10);
+CREATE TABLE rv_q09_part_p2 PARTITION OF rv_q09_part FOR VALUES FROM (10) TO (20);
+CREATE TABLE rv_q09_part_p3 PARTITION OF rv_q09_part FOR VALUES FROM (20) TO (30);
+CREATE TABLE rv_q09_part_p4 PARTITION OF rv_q09_part FOR VALUES FROM (30) TO (40);
+INSERT INTO rv_q09_part VALUES
+  (2, 5, 10.50), (5, 12, 20.00),
+  (14, 8, 30.00),
+  (22, 15, 40.00), (25, 3, 50.00),
+  (35, 9, 60.00);
+ANALYZE rv_q09_part;
+CREATE DOMAIN rv_d_num AS numeric;
+""")
+    q09_part_sql = (
+        'SELECT '
+        '  (SELECT COUNT(*) FROM rv_q09_part WHERE dt = 2 AND qty >= 5), '
+        '  ROUND((SELECT AVG(price) FROM rv_q09_part WHERE dt BETWEEN 21 AND 26 AND qty >= 10), 4) '
+        'FROM rv_q09_reason WHERE r_sk = 1;'
+    )
+    assert_parity('rv_q09_partitioned_compound_or_pruning', q09_part_sql, expect_yaap=True)
+    q09_part_plan = checked_sql(setup_prefix(workers=4) + 'EXPLAIN (COSTS OFF) ' + q09_part_sql)
+    if 'parts=2' not in q09_part_plan:
+        raise AssertionError(
+            f'Expected PrunePartitionedTableScan to prune 4 partitions down to parts=2, got:\n{q09_part_plan}'
+        )
+
+    # Constant NUMERIC expression over unconstrained domain (`CoerceToDomain`) exceeding 128-bit falls back cleanly
+    assert_parity(
+        'rv_const_domain_numeric_overflow_fallback',
+        "SELECT ('1e30'::rv_d_num * '1e20'::rv_d_num) FROM rv_q09_reason WHERE r_sk = 1;",
+        expect_yaap=False,
+    )
+
+
 
 
 

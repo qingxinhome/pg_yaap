@@ -146,7 +146,7 @@ TryBuildJoinFilterProgram(const std::vector<Expression *> &residuals,
 		uint8_t flags = col_is_dec
 			? static_cast<uint8_t>(pg_yaap::pipeline::kFilterInputFlagTargetDecimal |
 								   pg_yaap::pipeline::kFilterInputFlagSourceDecimal)
-			: pg_yaap::pipeline::kFilterInputFlagNone;
+			: static_cast<uint8_t>(pg_yaap::pipeline::kFilterInputFlagNone);
 		if (col_is_char1)
 			flags |= pg_yaap::pipeline::kFilterInputFlagSourceSingleByteChar;
 

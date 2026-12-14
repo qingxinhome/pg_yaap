@@ -4,11 +4,14 @@ project(
   version: '1.0',
   default_options: [
     'cpp_std=c++17',
-    'warning_level=1',
+    'warning_level=2',
+    'werror=true',
   ],
 )
 
 fs = import('fs')
+cc = meson.get_compiler('c')
+cxx = meson.get_compiler('cpp')
 
 pg_config = find_program(get_option('pg_config'), required: true)
 grep = find_program('grep', required: true)
@@ -131,11 +134,105 @@ pg_yaap_inc = include_directories(
 
 subdir('src')
 
+c_only_pg_flags = [
+  '-Wmissing-prototypes',
+  '-Wdeclaration-after-statement',
+  '-Wmissing-variable-declarations',
+  '-Wstrict-prototypes',
+  '-Wold-style-definition',
+  '-Wnested-externs',
+]
+two_token_flags = ['-isysroot', '-isystem', '-arch', '-I']
+
+pg_cppflags_sys = []
+pending_cpp_tok = ''
+foreach tok : pg_cppflags
+  if pending_cpp_tok != ''
+    if pending_cpp_tok == '-I'
+      pg_cppflags_sys += ['-isystem', tok]
+    else
+      pg_cppflags_sys += [pending_cpp_tok, tok]
+    endif
+    pending_cpp_tok = ''
+    continue
+  endif
+  if tok in two_token_flags
+    pending_cpp_tok = tok
+    continue
+  endif
+  if tok.startswith('-I') and tok != '-I'
+    pg_cppflags_sys += ['-isystem', tok.substring(2)]
+  else
+    pg_cppflags_sys += [tok]
+  endif
+endforeach
+
+pg_cflags_c = []
+pg_cflags_cpp = []
+pending_c_tok = ''
+foreach tok : pg_cflags
+  if pending_c_tok != ''
+    if pending_c_tok == '-I'
+      pg_cflags_c += ['-isystem', tok]
+      pg_cflags_cpp += ['-isystem', tok]
+    else
+      pg_cflags_c += [pending_c_tok, tok]
+      pg_cflags_cpp += [pending_c_tok, tok]
+    endif
+    pending_c_tok = ''
+    continue
+  endif
+  if tok in two_token_flags
+    pending_c_tok = tok
+    continue
+  endif
+  if tok.startswith('-I') and tok != '-I'
+    inc_path = tok.substring(2)
+    pg_cflags_c += ['-isystem', inc_path]
+    pg_cflags_cpp += ['-isystem', inc_path]
+    continue
+  endif
+  probe_tok = tok.startswith('-Wno-') ? ('-W' + tok.substring(5)) : tok
+  if cc.has_argument(probe_tok)
+    pg_cflags_c += [tok]
+  endif
+  if not (tok in c_only_pg_flags) and cxx.has_argument(probe_tok)
+    pg_cflags_cpp += [tok]
+  endif
+endforeach
+
+llvm_cppflags_sys = []
+pending_llvm_tok = ''
+foreach tok : llvm_cppflags
+  if pending_llvm_tok != ''
+    if pending_llvm_tok == '-I'
+      llvm_cppflags_sys += ['-isystem', tok]
+    else
+      llvm_cppflags_sys += [pending_llvm_tok, tok]
+    endif
+    pending_llvm_tok = ''
+    continue
+  endif
+  if tok in two_token_flags
+    pending_llvm_tok = tok
+    continue
+  endif
+  if tok.startswith('-I') and tok != '-I'
+    llvm_cppflags_sys += ['-isystem', tok.substring(2)]
+  else
+    probe_tok = tok.startswith('-Wno-') ? ('-W' + tok.substring(5)) : tok
+    if not (tok in c_only_pg_flags) and cxx.has_argument(probe_tok)
+      llvm_cppflags_sys += [tok]
+    endif
+  endif
+endforeach
+
+pg_sys_inc_args = ['-isystem', pg_includedir_server]
 visibility_args = ['-fvisibility=hidden']
-common_cpp_args = pg_cppflags + pg_cflags + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + ['-I' + pg_includedir_server]
+common_cpp_args = pg_cppflags_sys + pg_cflags_cpp + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + pg_sys_inc_args
 # Force-include a header that includes postgres.h and undefines gettext macros
 common_cpp_args += ['-include', 'postgres/compat/pg_yaap_postgres.h']
-common_c_args = pg_cppflags + pg_cflags + pg_cflags_sl + visibility_args + pg_yaap_optimize_args + ['-I' + pg_includedir_server]
+common_c_args = pg_cppflags_sys + pg_cflags_c + pg_cflags_sl + visibility_args + pg_yaap_optimize_args + pg_sys_inc_args
 
 pg_yaap_link_args = pg_ldflags_sl
 if host_machine.system() == 'darwin'
@@ -156,7 +253,7 @@ pg_yaap = shared_module(
 )
 
 if yaap_jit_enabled
-  yaap_llvmjit_cpp_args = visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + llvm_cppflags
+  yaap_llvmjit_cpp_args = visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + llvm_cppflags_sys
   yaap_llvmjit_link_args = pg_ldflags_sl + llvm_ldflags + llvm_libs
   yaap_llvmjit = shared_module(
     'yaap_llvmjit',

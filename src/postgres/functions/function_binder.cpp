@@ -484,7 +484,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	}
 
 	PgFuncBindingPayload payload{};
-	std::memset(&payload, 0, sizeof(payload));
+	std::memset(static_cast<void *>(&payload), 0, sizeof(payload));
 	payload.func_oid = func_oid;
 	payload.input_collid = input_collid;
 	payload.return_codec = ret_bind.codec;
@@ -595,15 +595,16 @@ ExtractHostResultTypmod(uint32_t func_oid,
 std::unique_ptr<yaap::Expression>
 FunctionBinder::BindFuncExpr(uint32_t func_oid,
 							 uint32_t result_type_oid,
-							 int32_t result_typmod,
+							 int32_t result_typmod_in,
 							 uint32_t result_collid,
 							 uint32_t input_collid,
 							 std::vector<std::unique_ptr<yaap::Expression>> children,
 							 TypeRegistry &reg,
 							 bool func_variadic)
 {
+	const volatile int32_t result_typmod = result_typmod_in;
 	/* Result typmod used when the call falls through to the host adapter. */
-	int32_t host_result_typmod = result_typmod;
+	volatile int32_t host_result_typmod = result_typmod;
 
 	/* Check table-driven native binary ops & comparisons first. */
 	switch (static_cast<Oid>(func_oid))

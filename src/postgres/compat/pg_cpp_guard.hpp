@@ -99,7 +99,7 @@ private:
 	char msg_[512];
 };
 
-[[noreturn]] inline void pg_attribute_printf(2, 3)
+[[noreturn]] __attribute__((format(printf, 2, 3))) inline void
 YaapThrowPgError(int sqlstate, const char *fmt, ...)
 {
 	char buf[512];
@@ -236,11 +236,12 @@ InvokePgKernelCall(Fn &&fn)
 	else
 	{
 		std::remove_cv_t<RetT> result{};
+		auto *volatile result_ptr = &result;
 		PG_TRY();
 		{
 			try
 			{
-				result = fn();
+				*result_ptr = fn();
 			}
 			catch (...)
 			{

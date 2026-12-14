@@ -286,6 +286,7 @@ CollectConstraintsRecursive(const yaap::Expression *expr,
 							yaap::TableIndex scan_table_index,
 							const yaap::core::RuntimeValueResolver *runtime_resolver,
 							std::vector<RawConstraint> &out,
+							std::vector<const yaap::BoundConjunctionExpression *> &out_general_ors,
 							bool &out_impossible)
 {
 	if (expr == nullptr || out_impossible)
@@ -327,7 +328,7 @@ CollectConstraintsRecursive(const yaap::Expression *expr,
 		{
 			for (const auto &ch : conj.children)
 				CollectConstraintsRecursive(
-					ch.get(), scan_table_index, runtime_resolver, out, out_impossible);
+					ch.get(), scan_table_index, runtime_resolver, out, out_general_ors, out_impossible);
 			return;
 		}
 		if (conj.conjunction_kind == yaap::ConjunctionKind::OR)
@@ -339,6 +340,10 @@ CollectConstraintsRecursive(const yaap::Expression *expr,
 					out_impossible = true;
 				else
 					out.push_back(std::move(in_c));
+			}
+			else if (!conj.children.empty())
+			{
+				out_general_ors.push_back(&conj);
 			}
 		}
 		return;
@@ -993,6 +998,92 @@ CollectSurvivingLeafOids(Relation cur_rel,
 	}
 }
 
+bool
+TryPruneExprSurvivingLeafOids(Relation parent,
+							  TupleDesc root_td,
+							  const yaap::Expression *expr,
+							  yaap::TableIndex scan_table_index,
+							  const yaap::core::TypeRegistry &reg,
+							  const yaap::core::RuntimeValueResolver *runtime_resolver,
+							  size_t total_in_partitions,
+							  std::unordered_set<Oid> &out_oids,
+							  int depth = 0)
+{
+	if (expr == nullptr || depth > 4)
+		return false;
+
+	std::vector<RawConstraint> constraints;
+	std::vector<const yaap::BoundConjunctionExpression *> general_ors;
+	bool impossible = false;
+	CollectConstraintsRecursive(
+		expr, scan_table_index, runtime_resolver, constraints, general_ors, impossible);
+	if (impossible)
+	{
+		out_oids.clear();
+		return true;
+	}
+
+	bool have_set = false;
+	std::unordered_set<Oid> cur_oids;
+	if (!constraints.empty())
+	{
+		CollectSurvivingLeafOids(parent, root_td, constraints, reg, cur_oids);
+		have_set = true;
+	}
+
+	for (const auto *or_conj : general_ors)
+	{
+		if (or_conj == nullptr || or_conj->children.empty() || or_conj->children.size() > 64)
+			continue;
+		std::unordered_set<Oid> union_oids;
+		bool all_branches_prunable = true;
+		for (const auto &branch : or_conj->children)
+		{
+			std::unordered_set<Oid> branch_oids;
+			if (!TryPruneExprSurvivingLeafOids(
+					parent, root_td, branch.get(), scan_table_index, reg,
+					runtime_resolver, total_in_partitions, branch_oids, depth + 1))
+			{
+				all_branches_prunable = false;
+				break;
+			}
+			union_oids.insert(branch_oids.begin(), branch_oids.end());
+			if (total_in_partitions > 0 && union_oids.size() >= total_in_partitions)
+			{
+				all_branches_prunable = false;
+				break;
+			}
+		}
+		if (!all_branches_prunable)
+			continue;
+		if (!have_set)
+		{
+			cur_oids = std::move(union_oids);
+			have_set = true;
+		}
+		else
+		{
+			for (auto it = cur_oids.begin(); it != cur_oids.end();)
+			{
+				if (union_oids.count(*it) == 0)
+					it = cur_oids.erase(it);
+				else
+					++it;
+			}
+		}
+		if (cur_oids.empty())
+		{
+			out_oids.clear();
+			return true;
+		}
+	}
+
+	if (!have_set)
+		return false;
+	out_oids = std::move(cur_oids);
+	return true;
+}
+
 }  // namespace
 
 std::vector<yaap::PartitionLeafSpec>
@@ -1013,19 +1104,55 @@ PrunePartitionedTableScan(uint32_t parent_relid,
 		return in_partitions;
 
 	std::vector<RawConstraint> constraints;
+	std::vector<const yaap::BoundConjunctionExpression *> general_ors;
 	bool impossible = false;
 	for (const yaap::Expression *f : filters)
 	{
-		CollectConstraintsRecursive(f, scan_table_index, runtime_resolver, constraints, impossible);
+		CollectConstraintsRecursive(
+			f, scan_table_index, runtime_resolver, constraints, general_ors, impossible);
 		if (impossible)
 			return {};
 	}
-	if (constraints.empty())
+	if (constraints.empty() && general_ors.empty())
 		return in_partitions;
 
-	std::unordered_set<Oid> surviving_oids;
 	TupleDesc root_td = RelationGetDescr(parent);
-	CollectSurvivingLeafOids(parent, root_td, constraints, type_registry, surviving_oids);
+	bool have_set = false;
+	std::unordered_set<Oid> surviving_oids;
+	if (!constraints.empty())
+	{
+		CollectSurvivingLeafOids(parent, root_td, constraints, type_registry, surviving_oids);
+		have_set = true;
+	}
+	for (const auto *or_conj : general_ors)
+	{
+		std::unordered_set<Oid> or_oids;
+		if (!TryPruneExprSurvivingLeafOids(
+				parent, root_td, or_conj, scan_table_index, type_registry,
+				runtime_resolver, in_partitions.size(), or_oids, 0))
+		{
+			continue;
+		}
+		if (!have_set)
+		{
+			surviving_oids = std::move(or_oids);
+			have_set = true;
+		}
+		else
+		{
+			for (auto it = surviving_oids.begin(); it != surviving_oids.end();)
+			{
+				if (or_oids.count(*it) == 0)
+					it = surviving_oids.erase(it);
+				else
+					++it;
+			}
+		}
+		if (surviving_oids.empty())
+			return {};
+	}
+	if (!have_set)
+		return in_partitions;
 
 	std::vector<yaap::PartitionLeafSpec> out;
 	out.reserve(in_partitions.size());

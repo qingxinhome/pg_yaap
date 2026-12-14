@@ -1187,8 +1187,12 @@ TestDatetimeEdgeCasesAndBooleanAndLike()
 		{
 			const uint16_t la = static_cast<uint16_t>(i % 3);
 			const uint16_t lb = static_cast<uint16_t>((i / 3) % 3);
-			if (la == 2) av->set_null(i); a[i] = (la == 1) ? 1 : 0;
-			if (lb == 2) bv->set_null(i); b[i] = (lb == 1) ? 1 : 0;
+			if (la == 2)
+				av->set_null(i);
+			a[i] = (la == 1) ? 1 : 0;
+			if (lb == 2)
+				bv->set_null(i);
+			b[i] = (lb == 1) ? 1 : 0;
 		}
 		ExprProgram p;
 		uint16_t f_and = p.AddFuncBinding(freg.MakeNativeBoundFunction(
@@ -5334,8 +5338,8 @@ TestReviewFindingsCoreKernels()
 			ust.func_binding_idx = ufid;
 			ust.bind_data = KernelBindData::None();
 			ust.out = MakeStepOperand(1, dec_uncon);
-			std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
-			uprog.AppendStep(ust, &args);
+			std::vector<StepOperand> uargs{MakeStepOperand(0, LogicalType::Varchar())};
+			uprog.AppendStep(ust, &uargs);
 			uprog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
 			uprog.ResolveBindings();
 
@@ -5876,6 +5880,112 @@ TestReviewFixesPass0FusionAndNonThrowing()
 		auto out = cse.Optimize(std::move(join));
 		assert(out != nullptr);
 		assert(out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+	}
+
+	/* 5. Second-pass review fixes:
+	 *    - JOIN_SINGLE base slot (slot 0) fuses with right branch (`FROM (SELECT agg...)` + `SELECT (SELECT agg...)`)
+	 *    - LOGICAL_LIMIT expression referencing a fused branch output is collected & rewritten cleanly
+	 *    - Bare positional CROSS_PRODUCT root (without top LogicalProjection) is NOT rewritten in a schema-altering way */
+	{
+		/* 5a. JOIN_SINGLE base + 1 right branch + LOGICAL_LIMIT referencing right branch */
+		auto g_base = make_sales_get(1);
+		g_base->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			col_ref(1, 1, "sales", "qty", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1"))));
+		auto agg_base = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{2}, yaap::TableIndex{3});
+		agg_base->estimated_cardinality = 1;
+		agg_base->aggregate_names.push_back("c1");
+		agg_base->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+			"count", cnt_star_fn, false, LogicalType::Bigint()));
+		agg_base->children.push_back(std::move(g_base));
+
+		auto g_right = make_sales_get(4);
+		g_right->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			col_ref(4, 1, "sales", "qty", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(2, "2"))));
+		auto agg_right = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{5}, yaap::TableIndex{6});
+		agg_right->estimated_cardinality = 1;
+		agg_right->aggregate_names.push_back("c2");
+		agg_right->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+			"count", cnt_star_fn, false, LogicalType::Bigint()));
+		agg_right->children.push_back(std::move(g_right));
+
+		auto sj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE);
+		sj->estimated_cardinality = 1;
+		sj->children.push_back(std::move(agg_base));
+		sj->children.push_back(std::move(agg_right));
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{7});
+		top_proj->estimated_cardinality = 1;
+		top_proj->output_names = {"c1"};
+		top_proj->expressions.push_back(col_ref(3, 0, "agg", "c1", LogicalType::Bigint()));
+		top_proj->children.push_back(std::move(sj));
+
+		/* Only LOGICAL_LIMIT references agg_right (table 6, col 0)! */
+		auto lim = std::make_unique<yaap::LogicalLimit>();
+		lim->limit_count = col_ref(6, 0, "agg", "c2", LogicalType::Bigint());
+		lim->estimated_cardinality = 1;
+		lim->children.push_back(std::move(top_proj));
+
+		yaap::CommonSubplanElimination cse;
+		auto out = cse.Optimize(std::move(lim));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
+		size_t sales_gets = 0;
+		size_t sales_gets_with_or = 0;
+		count_sales_gets(count_sales_gets, out.get(), sales_gets, sales_gets_with_or);
+		assert(sales_gets == 1);
+		assert(sales_gets_with_or == 1);
+		const auto *out_lim = static_cast<const yaap::LogicalLimit *>(out.get());
+		assert(out_lim->limit_count != nullptr &&
+			   out_lim->limit_count->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+		const auto *lim_cr = static_cast<const yaap::BoundColumnRefExpression *>(out_lim->limit_count.get());
+		/* Rewritten away from old table 6 onto the fused aggregate! */
+		assert(lim_cr->binding.table_index.index != 6);
+
+		/* 5b. Bare positional CROSS_PRODUCT directly under LOGICAL_SET_OPERATION without LogicalProjection is preserved */
+		auto g_a = make_sales_get(10);
+		g_a->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			col_ref(10, 1, "sales", "qty", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1"))));
+		auto agg_a = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{11}, yaap::TableIndex{12});
+		agg_a->estimated_cardinality = 1;
+		agg_a->aggregate_names.push_back("ca");
+		agg_a->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+			"count", cnt_star_fn, false, LogicalType::Bigint()));
+		agg_a->children.push_back(std::move(g_a));
+
+		auto g_b = make_sales_get(13);
+		g_b->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			col_ref(13, 1, "sales", "qty", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(2, "2"))));
+		auto agg_b = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{14}, yaap::TableIndex{15});
+		agg_b->estimated_cardinality = 1;
+		agg_b->aggregate_names.push_back("cb");
+		agg_b->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+			"count", cnt_star_fn, false, LogicalType::Bigint()));
+		agg_b->children.push_back(std::move(g_b));
+
+		auto bare_cp = std::make_unique<yaap::LogicalCrossProduct>();
+		bare_cp->estimated_cardinality = 1;
+		bare_cp->children.push_back(std::move(agg_a));
+		bare_cp->children.push_back(std::move(agg_b));
+
+		auto ord = std::make_unique<yaap::LogicalOrder>();
+		ord->orders.push_back(yaap::OrderByNode{col_ref(12, 0, "agg", "ca", LogicalType::Bigint()), true, false});
+		ord->children.push_back(std::move(bare_cp));
+
+		auto out_pos = cse.Optimize(std::move(ord));
+		assert(out_pos != nullptr);
+		assert(out_pos->children.size() == 1 &&
+			   out_pos->children[0]->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
 	}
 }
 

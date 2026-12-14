@@ -30,7 +30,7 @@ namespace {
  */
 static constexpr uint64_t kTupleDataCollectionMaxFlatAllocBytes = 3ull * 1024ull * 1024ull * 1024ull;
 
-static inline uint32_t
+[[maybe_unused]] static inline uint32_t
 HeapBytesNeededForStringLength(uint32_t len)
 {
 	return len > 8 ? len : 0;
@@ -45,7 +45,8 @@ TupleDataCollectionInit(TupleDataCollection *tdc,
 						dsa_pointer layout_dp,
 						uint32_t heap_capacity)
 {
-	Assert(tdc != nullptr);
+	if (tdc == nullptr)
+		elog(ERROR, "pg_yaap: TupleDataCollectionInit called with null pointer");
 	Assert(row_capacity > 0);
 	Assert(row_width > 0);
 	Assert(row_width % 8 == 0);  /* TupleDataLayoutSeal post-condition */
