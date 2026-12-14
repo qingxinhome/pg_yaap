@@ -5338,8 +5338,8 @@ TestReviewFindingsCoreKernels()
 			ust.func_binding_idx = ufid;
 			ust.bind_data = KernelBindData::None();
 			ust.out = MakeStepOperand(1, dec_uncon);
-			std::vector<StepOperand> args{MakeStepOperand(0, LogicalType::Varchar())};
-			uprog.AppendStep(ust, &args);
+			std::vector<StepOperand> uargs{MakeStepOperand(0, LogicalType::Varchar())};
+			uprog.AppendStep(ust, &uargs);
 			uprog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
 			uprog.ResolveBindings();
 

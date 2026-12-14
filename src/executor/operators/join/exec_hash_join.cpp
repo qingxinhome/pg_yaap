@@ -2404,12 +2404,12 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 	const uint32_t completed = pg_atomic_add_fetch_u32(&payload->finalize_partitions_done, 1);
 	if (completed == payload->build_partition_count && !payload->partition_probe_mode)
 	{
-		uint64_t total_rows = 0;
+		uint64_t combined_total_rows = 0;
 		for (uint32_t i = 0; i < payload->build_partition_count; ++i)
-			total_rows += partitions[i].row_count;
-		if (total_rows > UINT32_MAX)
+			combined_total_rows += partitions[i].row_count;
+		if (combined_total_rows > UINT32_MAX)
 			elog(ERROR, "pg_yaap: partitioned segmented hash join row count overflow");
-		payload->segmented_row_count = static_cast<uint32_t>(total_rows);
+		payload->segmented_row_count = static_cast<uint32_t>(combined_total_rows);
 		payload->combined = true;
 		payload->segmented_build = true;
 		FinalizeAllRuntimeFilters(global);
