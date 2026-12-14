@@ -13,30 +13,70 @@ PGPORT="${PGPORT:-5432}"
 if [[ "$(id -u)" -eq 0 ]]; then
   mkdir -p /var/run/postgresql "$PGDATA"
   chown -R postgres:postgres /var/run/postgresql "$PGDATA"
-  if [[ -d /opt/duckdb ]]; then
-    chmod -R a+rX /opt/duckdb
-  fi
   exec gosu postgres "$0" "$@"
 fi
 
 export HOME="${HOME:-/var/lib/postgresql}"
 export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:${PATH}"
 
+has_tpch() {
+  [[ -x /opt/pg_yaap/tpch/run_tpch.sh && -x /opt/pg_yaap/tpch/gen_load_tpch.sh ]]
+}
+
+has_tpcds() {
+  [[ -x /opt/pg_yaap/tpcds/run_tpcds.sh && -x /opt/pg_yaap/tpcds/gen_load_tpcds.sh ]]
+}
+
+has_pg_duckdb() {
+  [[ -f "/usr/share/postgresql/${PG_MAJOR}/extension/pg_duckdb.control" ]]
+}
+
+require_component() {
+  local name="$1"
+  local path="$2"
+  local build_arg="$3"
+  if [[ ! -x "$path" ]]; then
+    echo "[pg_yaap] ERROR: ${name} tooling is not installed in this image. Rebuild with --build-arg ${build_arg}=1 or use ghcr.io/yuuch/pg_yaap:latest." >&2
+    exit 1
+  fi
+}
+
 usage() {
+  local components=("Ubuntu 24.04" "PostgreSQL ${PG_MAJOR}" "pg_yaap")
+  if has_pg_duckdb; then components+=("pg_duckdb"); fi
+  if has_tpch; then components+=("TPC-H"); fi
+  if has_tpcds; then components+=("TPC-DS"); fi
+  if command -v tpcgen-cli >/dev/null 2>&1; then components+=("tpcgen-cli"); fi
+
+  local IFS=" + "
+  echo "pg_yaap Docker Image (${components[*]})"
   cat <<'EOF'
-pg_yaap Docker Image (Ubuntu 24.04 + PostgreSQL 18 + pg_yaap + pg_duckdb + DuckDB)
 
 Usage:
   docker run [docker-opts] <image> [command] [args...]
 
 Commands:
   postgres | serve             Start PostgreSQL 18 with pg_yaap preloaded (default)
-  tpch [options]               Init/start PostgreSQL, generate & load TPC-H via DuckDB,
-                               and run TPC-H benchmark (default: 3-way restart comparison
-                               of PG 18 -> pg_yaap -> pg_duckdb; use --yaap-only for pg_yaap only)
-  load-tpch [options]          Generate & load TPC-H data into PGDATA without running queries
+EOF
+  if has_tpch; then
+    cat <<'EOF'
+  tpch [options]               Init/start PostgreSQL, stream TPC-H via tpcgen-cli, and
+                               run TPC-H benchmark (default: isolated restart comparison;
+                               use --yaap-only for pg_yaap only)
+  load-tpch [options]          Stream & load TPC-H data into PGDATA without running queries
+EOF
+  fi
+  if has_tpcds; then
+    cat <<'EOF'
+  tpcds [options]              Init/start PostgreSQL, stream TPC-DS via tpcgen-cli, and
+                               run TPC-DS benchmark (default: isolated restart comparison;
+                               use --yaap-only for pg_yaap only)
+  load-tpcds [options]         Stream & load TPC-DS data into PGDATA without running queries
+EOF
+  fi
+  cat <<'EOF'
   help                         Show this help message
-  <any other command>          Execute arbitrary command (e.g., bash, psql, duckdb)
+  <any other command>          Execute arbitrary command (e.g., bash, psql)
 
 Environment variables:
   POSTGRES_USER                Superuser name (default: postgres)
@@ -50,23 +90,44 @@ Environment variables:
   PG_DSM_TYPE                  dynamic_shared_memory_type (auto: posix if /dev/shm>=1G else mmap)
   YAAP_WORKERS                 pg_yaap.parallel_max_workers (default: min(nproc, 12))
   YAAP_MEMORY_LIMIT            pg_yaap.memory_limit (default: auto-sized)
-  AUTO_TPCH_SF                 If set in server mode (e.g. 1), auto-load TPC-H on startup
-
-Examples:
-  # One-shot TPC-H SF=1 3-way comparison (PG 18 vs pg_yaap vs pg_duckdb):
+  YAAP_NUMERIC_MODE            pg_yaap.numeric_mode override for server/runners (strict | bounded)
+  LOAD_JOBS                    Parallel COPY/tpcgen-cli worker streams for loaders (default: min(nproc, 8))
+EOF
+  if has_tpch; then
+    echo "  AUTO_TPCH_SF                 If set in server mode (e.g. 1), auto-load TPC-H on startup"
+  fi
+  if has_tpcds; then
+    echo "  AUTO_TPCDS_SF                If set in server mode (e.g. 1), auto-load TPC-DS on startup"
+  fi
+  if has_tpch || has_tpcds; then
+    echo ""
+    echo "Examples:"
+  fi
+  if has_tpch; then
+    cat <<'EOF'
+  # One-shot TPC-H SF=1 comparison:
   docker run --rm --shm-size=2g <image> tpch --sf 1
 
   # Run pg_yaap only on TPC-H SF=1:
   docker run --rm --shm-size=2g <image> tpch --sf 1 --yaap-only
+EOF
+  fi
+  if has_tpcds; then
+    cat <<'EOF'
+  # One-shot TPC-DS SF=1 comparison (or subset --queries 1,3,7,14,42):
+  docker run --rm --shm-size=2g <image> tpcds --sf 1 --yaap-only
+EOF
+  fi
+  cat <<'EOF'
 
-  # Run persistent PostgreSQL server with pg_yaap and load TPC-H SF=1 on startup:
-  docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 -e AUTO_TPCH_SF=1 <image>
+  # Run persistent PostgreSQL server with pg_yaap:
+  docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 -e POSTGRES_PASSWORD=postgres <image>
 EOF
 }
 
 write_yaap_conf() {
   local mode="${1:-pg_yaap}"
-  /opt/pg_yaap/tpch/write_pg_conf.sh "$PGDATA" "$mode"
+  /opt/pg_yaap/bin/write_pg_conf.sh "$PGDATA" "$mode"
 }
 
 ensure_initialized() {
@@ -116,6 +177,15 @@ ensure_initialized() {
   pg_ctl -D "$PGDATA" -m fast -w stop
 }
 
+cleanup_pg_with_log() {
+  local rc=$?
+  if [[ "$rc" -ne 0 && -f "${PGDATA}/postgresql.log" ]]; then
+    echo "=== PostgreSQL log tail ===" >&2
+    tail -n 60 "${PGDATA}/postgresql.log" >&2 || true
+  fi
+  pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
+}
+
 cmd="${1:-postgres}"
 case "$cmd" in
   help|--help|-h)
@@ -126,35 +196,61 @@ case "$cmd" in
     if [[ $# -gt 0 ]]; then
       shift
     fi
-    ensure_initialized
     if [[ -n "${AUTO_TPCH_SF:-}" ]]; then
+      require_component "TPC-H" "/opt/pg_yaap/tpch/gen_load_tpch.sh" "WITH_TPCH"
+    fi
+    if [[ -n "${AUTO_TPCDS_SF:-}" ]]; then
+      require_component "TPC-DS" "/opt/pg_yaap/tpcds/gen_load_tpcds.sh" "WITH_TPCDS"
+    fi
+    ensure_initialized
+    if [[ -n "${AUTO_TPCH_SF:-}" || -n "${AUTO_TPCDS_SF:-}" ]]; then
       pg_ctl -D "$PGDATA" -o "-c listen_addresses='' -k /var/run/postgresql -p ${PGPORT}" -w start
-      /opt/pg_yaap/tpch/gen_load_tpch.sh --sf "${AUTO_TPCH_SF}" --host /var/run/postgresql --port "$PGPORT" --user "$POSTGRES_USER"
+      stop_bootstrap_pg() {
+        pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
+      }
+      trap stop_bootstrap_pg EXIT
+      if [[ -n "${AUTO_TPCH_SF:-}" ]]; then
+        /opt/pg_yaap/tpch/gen_load_tpch.sh --sf "${AUTO_TPCH_SF}" --host /var/run/postgresql --port "$PGPORT" --user "$POSTGRES_USER"
+      fi
+      if [[ -n "${AUTO_TPCDS_SF:-}" ]]; then
+        /opt/pg_yaap/tpcds/gen_load_tpcds.sh --sf "${AUTO_TPCDS_SF}" --host /var/run/postgresql --port "$PGPORT" --user "$POSTGRES_USER"
+      fi
       pg_ctl -D "$PGDATA" -m fast -w stop
+      trap - EXIT
     fi
     exec postgres -D "$PGDATA" "$@"
     ;;
   tpch|run-tpch|bench)
     shift
+    require_component "TPC-H" "/opt/pg_yaap/tpch/run_tpch.sh" "WITH_TPCH"
     ensure_initialized
     pg_ctl -D "$PGDATA" -l "${PGDATA}/postgresql.log" -w start
-    cleanup_pg() {
-      local rc=$?
-      if [[ "$rc" -ne 0 && -f "${PGDATA}/postgresql.log" ]]; then
-        echo "=== PostgreSQL log tail ===" >&2
-        tail -n 60 "${PGDATA}/postgresql.log" >&2 || true
-      fi
-      pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
-    }
-    trap cleanup_pg EXIT
+    trap cleanup_pg_with_log EXIT
     /opt/pg_yaap/tpch/run_tpch.sh --pgdata "$PGDATA" --host /var/run/postgresql --port "$PGPORT" --user "$POSTGRES_USER" "$@"
     ;;
   load-tpch)
     shift
+    require_component "TPC-H" "/opt/pg_yaap/tpch/gen_load_tpch.sh" "WITH_TPCH"
     ensure_initialized
     pg_ctl -D "$PGDATA" -l "${PGDATA}/postgresql.log" -w start
-    trap 'pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true' EXIT
+    trap cleanup_pg_with_log EXIT
     /opt/pg_yaap/tpch/gen_load_tpch.sh --host /var/run/postgresql --port "$PGPORT" --user "$POSTGRES_USER" "$@"
+    ;;
+  tpcds|run-tpcds)
+    shift
+    require_component "TPC-DS" "/opt/pg_yaap/tpcds/run_tpcds.sh" "WITH_TPCDS"
+    ensure_initialized
+    pg_ctl -D "$PGDATA" -l "${PGDATA}/postgresql.log" -w start
+    trap cleanup_pg_with_log EXIT
+    /opt/pg_yaap/tpcds/run_tpcds.sh --pgdata "$PGDATA" --host /var/run/postgresql --port "$PGPORT" --user "$POSTGRES_USER" "$@"
+    ;;
+  load-tpcds)
+    shift
+    require_component "TPC-DS" "/opt/pg_yaap/tpcds/gen_load_tpcds.sh" "WITH_TPCDS"
+    ensure_initialized
+    pg_ctl -D "$PGDATA" -l "${PGDATA}/postgresql.log" -w start
+    trap cleanup_pg_with_log EXIT
+    /opt/pg_yaap/tpcds/gen_load_tpcds.sh --host /var/run/postgresql --port "$PGPORT" --user "$POSTGRES_USER" "$@"
     ;;
   *)
     exec "$@"

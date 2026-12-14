@@ -11,6 +11,8 @@ PG_USER="${PGUSER:-${POSTGRES_USER:-postgres}}"
 PGDATA_DIR="${PGDATA:-}"
 WORKERS="${YAAP_WORKERS:-}"
 MEMORY_LIMIT="${YAAP_MEMORY_LIMIT:-}"
+NUMERIC_MODE="${YAAP_NUMERIC_MODE:-bounded}"
+LOAD_JOBS="${LOAD_JOBS:-}"
 QUERIES="all"
 RUNS=1
 WARMUP=0
@@ -28,7 +30,7 @@ usage() {
   cat <<'EOF'
 Usage: pg_yaap_tpch [options]
 
-Generate/load TPC-H via DuckDB (if needed) and benchmark TPC-H queries.
+Stream/load TPC-H via tpcgen-cli (if needed) and benchmark TPC-H queries.
 In default compare mode with --pgdata (used by `docker run ... tpch`), runs a
 3-way restart comparison using identical PostgreSQL server settings (with
 io_method=worker enabled):
@@ -40,6 +42,7 @@ Use --yaap-only to benchmark pg_yaap alone without restarting/comparing.
 
 Options:
   --sf <N>                 TPC-H scale factor (default: 1)
+  --jobs <N>               Parallel load streams passed to pg_yaap_load_tpch
   --reload                 Force regenerate and reload TPC-H tables before running
   --skip-load              Skip automatic data check/load (assume DB is ready)
   --db <name>              Target database (default: tpch)
@@ -49,6 +52,7 @@ Options:
   --pgdata <dir>           Managed PGDATA directory for clean engine restarts
   --workers <N>            Execution workers (default: min(nproc, 12))
   --memory-limit <size>    Engine memory limit (e.g. 1GB, 4GB; default: server setting)
+  --numeric-mode <mode>    pg_yaap.numeric_mode: bounded | strict (default: bounded)
   --queries <spec>         Query list or ranges, e.g. '1,3,6' or '1-10' or 'all' (default: all)
   --runs <N>               Timed runs per query for pg_yaap/pg_duckdb (default: 1)
   --warmup                 Run 1 unmeasured warmup pass for pg_yaap/pg_duckdb
@@ -71,6 +75,7 @@ EOF
 while (($#)); do
   case "$1" in
     --sf)             SF="${2:?--sf requires a value}"; shift 2 ;;
+    --jobs)           LOAD_JOBS="${2:?--jobs requires a value}"; shift 2 ;;
     --reload)         RELOAD=1; shift ;;
     --skip-load)      SKIP_LOAD=1; shift ;;
     --db)             DB_NAME="${2:?--db requires a value}"; shift 2 ;;
@@ -80,6 +85,7 @@ while (($#)); do
     --pgdata)         PGDATA_DIR="${2:?--pgdata requires a value}"; shift 2 ;;
     --workers)        WORKERS="${2:?--workers requires a value}"; shift 2 ;;
     --memory-limit)   MEMORY_LIMIT="${2:?--memory-limit requires a value}"; shift 2 ;;
+    --numeric-mode)   NUMERIC_MODE="${2:?--numeric-mode requires a value}"; shift 2 ;;
     --queries)        QUERIES="${2:?--queries requires a value}"; shift 2 ;;
     --runs)           RUNS="${2:?--runs requires a value}"; shift 2 ;;
     --warmup)         WARMUP=1; shift ;;
@@ -96,17 +102,25 @@ while (($#)); do
   esac
 done
 
+if [[ "$NUMERIC_MODE" != "bounded" && "$NUMERIC_MODE" != "strict" ]]; then
+  echo "Invalid --numeric-mode: $NUMERIC_MODE (expected bounded | strict)" >&2
+  exit 2
+fi
+
 if [[ -z "$DUCKDB_TIMEOUT" ]]; then
   DUCKDB_TIMEOUT="$TIMEOUT"
 fi
 
 if [[ -z "$WORKERS" ]]; then
-  cpus=$(nproc 2>/dev/null || echo 4)
+  cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   if ((cpus > 12)); then WORKERS=12; elif ((cpus < 1)); then WORKERS=1; else WORKERS="$cpus"; fi
 fi
 
 if [[ "$SKIP_LOAD" -eq 0 ]]; then
   load_args=(--sf "$SF" --db "$DB_NAME" --host "$PG_HOST" --port "$PG_PORT" --user "$PG_USER")
+  if [[ -n "$LOAD_JOBS" ]]; then
+    load_args+=(--jobs "$LOAD_JOBS")
+  fi
   if [[ "$RELOAD" -eq 1 ]]; then
     load_args+=(--force)
   fi
@@ -124,6 +138,7 @@ exec python3 - \
   --sf "$SF" \
   --workers "$WORKERS" \
   --memory-limit "$MEMORY_LIMIT" \
+  --numeric-mode "$NUMERIC_MODE" \
   --queries "$QUERIES" \
   --runs "$RUNS" \
   --warmup "$WARMUP" \
@@ -340,6 +355,7 @@ def build_sql(
     *,
     workers: int,
     memory_limit: str,
+    numeric_mode: str,
     timeout: str,
     trace: bool,
     unaligned: bool,
@@ -351,6 +367,7 @@ def build_sql(
             lines.append("LOAD 'pg_yaap';")
         lines.append(f"SET statement_timeout = '{timeout}';")
         lines.append("SET pg_yaap.enabled = on;")
+        lines.append(f"SET pg_yaap.numeric_mode = '{numeric_mode}';")
         lines.append(f"SET pg_yaap.parallel_max_workers = {workers};")
         if memory_limit:
             lines.append(f"SET pg_yaap.memory_limit = '{memory_limit}';")
@@ -397,11 +414,22 @@ def has_pg_duckdb_installed() -> bool:
         return False
 
 
-def restart_pg(script_dir: Path, pgdata: Path, mode: str, workers: int, memory_limit: str) -> None:
-    subprocess.run(
-        [str(script_dir / "write_pg_conf.sh"), str(pgdata), mode, str(workers), memory_limit],
-        check=True,
-    )
+def find_write_pg_conf(script_dir: Path) -> str:
+    for cand in (
+        Path("/opt/pg_yaap/bin/write_pg_conf.sh"),
+        script_dir.parent / "common" / "write_pg_conf.sh",
+        script_dir / "write_pg_conf.sh",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return "/opt/pg_yaap/bin/write_pg_conf.sh"
+
+
+def restart_pg(script_dir: Path, pgdata: Path, mode: str, workers: int, memory_limit: str, numeric_mode: str = "") -> None:
+    cmd = [find_write_pg_conf(script_dir), str(pgdata), mode, str(workers), memory_limit]
+    if mode == "pg_yaap" and numeric_mode:
+        cmd.append(numeric_mode)
+    subprocess.run(cmd, check=True)
     subprocess.run(
         ["pg_ctl", "-D", str(pgdata), "-l", str(pgdata / "postgresql.log"), "-w", "restart"],
         check=True,
@@ -429,6 +457,7 @@ def main() -> int:
     p.add_argument("--sf", required=True)
     p.add_argument("--workers", type=int, required=True)
     p.add_argument("--memory-limit", default="")
+    p.add_argument("--numeric-mode", default="bounded")
     p.add_argument("--queries", default="all")
     p.add_argument("--runs", type=int, default=1)
     p.add_argument("--warmup", type=int, default=0)
@@ -487,7 +516,7 @@ def main() -> int:
     print(
         f"[tpch] Running {len(qnums)} TPC-H queries on db='{args.db}' (SF={args.sf}, "
         f"workers={args.workers}, memory_limit={args.memory_limit or 'default'}, "
-        f"runs={args.runs}, warmup={bool(args.warmup)}, {mode_desc})",
+        f"numeric_mode={args.numeric_mode}, runs={args.runs}, warmup={bool(args.warmup)}, {mode_desc})",
         flush=True,
     )
 
@@ -510,7 +539,7 @@ def main() -> int:
         for q in qnums:
             sql = build_sql(
                 "pg", q, qsql_map[q],
-                workers=args.workers, memory_limit=args.memory_limit, timeout=args.pg_timeout,
+                workers=args.workers, memory_limit=args.memory_limit, numeric_mode=args.numeric_mode, timeout=args.pg_timeout,
                 trace=False, unaligned=True, preload_pg_yaap=False,
             )
             st, sql_ms, _, rows, out, err = run_psql(base_cmd, sql, pg_watchdog_sec)
@@ -524,7 +553,7 @@ def main() -> int:
 
         # Phase 2: pg_yaap (isolated preload='pg_yaap')
         print("\n[tpch] === Phase 2/3: pg_yaap (restart, shared_preload_libraries='pg_yaap') ===", flush=True)
-        restart_pg(script_dir, pgdata, "pg_yaap", args.workers, args.memory_limit)
+        restart_pg(script_dir, pgdata, "pg_yaap", args.workers, args.memory_limit, args.numeric_mode)
         subprocess.run([*base_cmd, "-c", "CREATE EXTENSION IF NOT EXISTS pg_yaap;"], check=True)
 
     # Run pg_yaap (Phase 2 in 3-way mode, or sole phase in --yaap-only / external mode)
@@ -533,7 +562,7 @@ def main() -> int:
         for q in qnums:
             sql = build_sql(
                 "pg_yaap", q, qsql_map[q],
-                workers=args.workers, memory_limit=args.memory_limit, timeout=args.timeout,
+                workers=args.workers, memory_limit=args.memory_limit, numeric_mode=args.numeric_mode, timeout=args.timeout,
                 trace=False, unaligned=True, preload_pg_yaap=managed_restart,
             )
             run_psql(base_cmd, sql, yaap_watchdog_sec)
@@ -544,6 +573,7 @@ def main() -> int:
             exp_sql = (
                 ("" if managed_restart else "LOAD 'pg_yaap'; ")
                 + "SET pg_yaap.enabled = on; "
+                + f"SET pg_yaap.numeric_mode = '{args.numeric_mode}'; "
                 + f"SET pg_yaap.parallel_max_workers = {args.workers}; "
                 + (f"SET pg_yaap.memory_limit = '{args.memory_limit}'; " if args.memory_limit else "")
             )
@@ -559,7 +589,7 @@ def main() -> int:
         for _ in range(args.runs):
             sql = build_sql(
                 "pg_yaap", q, qsql_map[q],
-                workers=args.workers, memory_limit=args.memory_limit, timeout=args.timeout,
+                workers=args.workers, memory_limit=args.memory_limit, numeric_mode=args.numeric_mode, timeout=args.timeout,
                 trace=bool(args.trace), unaligned=bool(args.compare), preload_pg_yaap=managed_restart,
             )
             st, sql_ms, wall_ms, rows, out, err = run_psql(base_cmd, sql, yaap_watchdog_sec)
@@ -600,7 +630,7 @@ def main() -> int:
         for q in qnums:
             sql = build_sql(
                 "pg", q, qsql_map[q],
-                workers=args.workers, memory_limit=args.memory_limit, timeout=args.pg_timeout,
+                workers=args.workers, memory_limit=args.memory_limit, numeric_mode=args.numeric_mode, timeout=args.pg_timeout,
                 trace=False, unaligned=True, preload_pg_yaap=True,
             )
             st, sql_ms, _, rows, out, err = run_psql(base_cmd, sql, pg_watchdog_sec)
@@ -624,7 +654,7 @@ def main() -> int:
                 for q in qnums:
                     sql = build_sql(
                         "pg_duckdb", q, qsql_map[q],
-                        workers=args.workers, memory_limit=args.memory_limit, timeout=args.duckdb_timeout,
+                        workers=args.workers, memory_limit=args.memory_limit, numeric_mode=args.numeric_mode, timeout=args.duckdb_timeout,
                         trace=False, unaligned=True, preload_pg_yaap=False,
                     )
                     run_psql(base_cmd, sql, duckdb_watchdog_sec)
@@ -638,7 +668,7 @@ def main() -> int:
                 for _ in range(args.runs):
                     sql = build_sql(
                         "pg_duckdb", q, qsql_map[q],
-                        workers=args.workers, memory_limit=args.memory_limit, timeout=args.duckdb_timeout,
+                        workers=args.workers, memory_limit=args.memory_limit, numeric_mode=args.numeric_mode, timeout=args.duckdb_timeout,
                         trace=False, unaligned=True, preload_pg_yaap=False,
                     )
                     d_st, sql_ms, wall_ms, rows, out, err = run_psql(base_cmd, sql, duckdb_watchdog_sec)
@@ -661,7 +691,7 @@ def main() -> int:
             subprocess.run([*base_cmd, "-c", "DROP EXTENSION IF EXISTS pg_duckdb CASCADE;"], check=False)
             # Restore yaap.conf to pg_yaap so persisted PGDATA starts cleanly next time
             subprocess.run(
-                [str(script_dir / "write_pg_conf.sh"), str(pgdata), "pg_yaap", str(args.workers), args.memory_limit],
+                [find_write_pg_conf(script_dir), str(pgdata), "pg_yaap", str(args.workers), args.memory_limit],
                 check=False,
             )
 

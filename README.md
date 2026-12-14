@@ -52,14 +52,19 @@ Just PostgreSQL, with a modern analytical query engine.
 
 ### Try with Docker
 
-The multi-architecture Docker image includes PostgreSQL, pg_yaap, pg_duckdb, and a TPC-H benchmark runner:
+Multi-architecture Docker images are available in two variants: `:latest` (PostgreSQL 18, `pg_yaap`, `pg_duckdb`, `tpcgen-cli`, and TPC-H / TPC-DS runners) and `:slim` (pure PostgreSQL 18 + `pg_yaap`):
 
 ```bash
+# Run a one-shot 3-way TPC-H comparison (use `tpcds` for TPC-DS)
 docker run --rm --shm-size=2g \
   ghcr.io/yuuch/pg_yaap:latest tpch --sf 1
+
+# Or run a lightweight PostgreSQL 18 + pg_yaap server
+docker run -d --name pg_yaap --shm-size=2g -p 5432:5432 \
+  ghcr.io/yuuch/pg_yaap:slim
 ```
 
-This generates the dataset and runs a three-way comparison.
+This streams the dataset directly into PostgreSQL heap tables and runs a three-way comparison.
 
 See the [Docker guide](docs/docker.md) for persistent data, configuration, and benchmark options. `latest` is for trying the project, not reproducing a historical benchmark.
 

@@ -13,6 +13,7 @@ PGDATA="${1:?PGDATA directory required}"
 MODE="${2:-pg_yaap}"
 WORKERS_OVERRIDE="${3:-}"
 MEM_LIMIT_OVERRIDE="${4:-}"
+NUMERIC_MODE_OVERRIDE="${5:-}"
 PGPORT="${PGPORT:-5432}"
 
 detect_total_mem_mb() {
@@ -33,7 +34,7 @@ detect_total_mem_mb() {
 
 detect_default_workers() {
   local cpus
-  cpus=$(nproc 2>/dev/null || echo 4)
+  cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   if ((cpus > 12)); then
     echo 12
   elif ((cpus < 1)); then
@@ -63,6 +64,12 @@ mem_mb=$(detect_total_mem_mb)
 workers="${WORKERS_OVERRIDE:-${YAAP_WORKERS:-$(detect_default_workers)}}"
 dsm_type=$(detect_dsm_type)
 io_workers="${PG_IO_WORKERS:-8}"
+yaap_numeric_mode="${NUMERIC_MODE_OVERRIDE:-${YAAP_NUMERIC_MODE:-}}"
+
+if [[ -n "$yaap_numeric_mode" && "$yaap_numeric_mode" != "strict" && "$yaap_numeric_mode" != "bounded" ]]; then
+  echo "Unknown YAAP numeric_mode: $yaap_numeric_mode (expected strict | bounded)" >&2
+  exit 2
+fi
 
 if [[ -n "${PG_SHARED_BUFFERS:-}" ]]; then
   shared_buffers="$PG_SHARED_BUFFERS"
@@ -129,6 +136,9 @@ pg_yaap.enabled = on
 pg_yaap.parallel_max_workers = ${workers}
 pg_yaap.memory_limit = '${yaap_mem}'
 EOF
+    if [[ -n "$yaap_numeric_mode" ]]; then
+      echo "pg_yaap.numeric_mode = '${yaap_numeric_mode}'"
+    fi
   fi
 } > "${PGDATA}/yaap.conf"
 

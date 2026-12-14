@@ -2,8 +2,12 @@
 
 ARG UBUNTU_VERSION=24.04
 ARG PG_MAJOR=18
-ARG DUCKDB_VERSION=latest
+ARG TPCGEN_VERSION=4.0.0
 ARG PG_DUCKDB_VERSION=latest
+# Optional benchmark & comparison components (0 or 1; default: all enabled)
+ARG WITH_TPCH=1
+ARG WITH_TPCDS=1
+ARG WITH_PG_DUCKDB=1
 
 # ==============================================================================
 # Stage 1: Build pg_yaap against latest PGDG PostgreSQL 18 on Ubuntu 24.04
@@ -117,23 +121,70 @@ RUN set -euo pipefail; \
     cat /tmp/yaap-stage/runtime-apt-deps.txt
 
 # ==============================================================================
-# Stage 2: Runtime image (Ubuntu 24.04 + PG 18 + pg_yaap + DuckDB + TPC-H)
+# Stage 2a (optional): Build tpcgen-cli (pruned when WITH_TPCH=0 && WITH_TPCDS=0)
 # ==============================================================================
-FROM ubuntu:${UBUNTU_VERSION}
+FROM rust:1-bookworm AS tpcgen-builder
+
+ARG TPCGEN_VERSION
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/tmp/tpcgen-target \
+    CARGO_TARGET_DIR=/tmp/tpcgen-target \
+      cargo install --locked tpcgen-cli --version "${TPCGEN_VERSION}" --root /tmp/tpcgen-stage \
+ && strip /tmp/tpcgen-stage/bin/tpcgen-cli \
+ && /tmp/tpcgen-stage/bin/tpcgen-cli --version
+
+# ==============================================================================
+# Stage 2b (optional): Fetch pg_duckdb release (pruned when WITH_PG_DUCKDB=0)
+# ==============================================================================
+FROM ubuntu:${UBUNTU_VERSION} AS pgduckdb-downloader
 
 ARG PG_MAJOR
-ARG DUCKDB_VERSION
 ARG PG_DUCKDB_VERSION
 ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+    && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "$ARCH" in \
+         amd64) PG_DUCKDB_ARCH="x86_64" ;; \
+         arm64) PG_DUCKDB_ARCH="aarch64" ;; \
+         *) echo "Unsupported architecture for pg_duckdb: $ARCH" >&2; exit 1 ;; \
+       esac \
+    && PKG_DIR="pg_duckdb-pg${PG_MAJOR}-linux-${PG_DUCKDB_ARCH}" \
+    && if [ "${PG_DUCKDB_VERSION}" = "latest" ]; then \
+         PG_DUCKDB_URL="https://github.com/duckdb/pg_duckdb/releases/latest/download/${PKG_DIR}.tar.gz"; \
+       else \
+         PG_DUCKDB_URL="https://github.com/duckdb/pg_duckdb/releases/download/${PG_DUCKDB_VERSION}/${PKG_DIR}.tar.gz"; \
+       fi \
+    && curl -fsSL "$PG_DUCKDB_URL" -o /tmp/pg_duckdb.tar.gz \
+    && mkdir -p /tmp/pgduckdb-stage/lib /tmp/pgduckdb-stage/extension \
+    && tar -xzf /tmp/pg_duckdb.tar.gz -C /tmp \
+    && install -m 0755 "/tmp/${PKG_DIR}/lib/pg_duckdb.so" /tmp/pgduckdb-stage/lib/pg_duckdb.so \
+    && cp -a "/tmp/${PKG_DIR}/extension/." /tmp/pgduckdb-stage/extension/ \
+    && rm -rf /tmp/pg_duckdb.tar.gz "/tmp/${PKG_DIR}" /var/lib/apt/lists/*
+
+# ==============================================================================
+# Stage 3: Pure PG 18 + pg_yaap runtime target (`docker build --target runtime`)
+# ==============================================================================
+FROM ubuntu:${UBUNTU_VERSION} AS runtime
+
+ARG PG_MAJOR
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PG_MAJOR="${PG_MAJOR}" \
     PGDATA="/var/lib/postgresql/data" \
     POSTGRES_USER="postgres" \
     POSTGRES_DB="postgres" \
-    PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:${PATH}" \
-    YAAP_TPCH_DIR="/opt/pg_yaap/tpch" \
-    DUCKDB_HOME="/opt/duckdb"
+    PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:${PATH}"
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
@@ -147,7 +198,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       lsb-release \
       locales \
       postgresql-common \
-      python3 \
     && sed -i -E 's/^#?[[:space:]]*create_main_cluster[[:space:]]*=.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf \
     && install -d /usr/share/postgresql-common/pgdg \
     && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
@@ -183,71 +233,120 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        fi \
     && rm -rf /var/lib/apt/lists/*
 
-# Install latest DuckDB CLI (amd64 / arm64) and pre-install the tpch extension
-RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"; \
-    case "$ARCH" in \
-      amd64|arm64) ;; \
-      *) echo "Unsupported architecture for DuckDB CLI: $ARCH" >&2; exit 1 ;; \
-    esac; \
-    if [ "${DUCKDB_VERSION}" = "latest" ]; then \
-      DUCKDB_URL="https://github.com/duckdb/duckdb/releases/latest/download/duckdb-cli-linux-${ARCH}.tar.gz"; \
-    else \
-      DUCKDB_URL="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-cli-linux-${ARCH}.tar.gz"; \
-    fi; \
-    curl -fsSL "$DUCKDB_URL" -o /tmp/duckdb.tar.gz; \
-    tar -xzf /tmp/duckdb.tar.gz -C /usr/local/bin duckdb; \
-    chmod 0755 /usr/local/bin/duckdb; \
-    rm -f /tmp/duckdb.tar.gz; \
-    duckdb --version; \
-    mkdir -p "${DUCKDB_HOME}"; \
-    HOME="${DUCKDB_HOME}" duckdb -c "INSTALL tpch; LOAD tpch;"; \
-    chmod -R a+rX "${DUCKDB_HOME}"; \
-    ln -sfn "${DUCKDB_HOME}/.duckdb" /root/.duckdb; \
-    ln -sfn "${DUCKDB_HOME}/.duckdb" /var/lib/postgresql/.duckdb
-
-# Install latest pg_duckdb extension for PostgreSQL ${PG_MAJOR} (x86_64 / aarch64)
-RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"; \
-    case "$ARCH" in \
-      amd64) PG_DUCKDB_ARCH="x86_64" ;; \
-      arm64) PG_DUCKDB_ARCH="aarch64" ;; \
-      *) echo "Unsupported architecture for pg_duckdb: $ARCH" >&2; exit 1 ;; \
-    esac; \
-    PKG_DIR="pg_duckdb-pg${PG_MAJOR}-linux-${PG_DUCKDB_ARCH}"; \
-    if [ "${PG_DUCKDB_VERSION}" = "latest" ]; then \
-      PG_DUCKDB_URL="https://github.com/duckdb/pg_duckdb/releases/latest/download/${PKG_DIR}.tar.gz"; \
-    else \
-      PG_DUCKDB_URL="https://github.com/duckdb/pg_duckdb/releases/download/${PG_DUCKDB_VERSION}/${PKG_DIR}.tar.gz"; \
-    fi; \
-    curl -fsSL "$PG_DUCKDB_URL" -o /tmp/pg_duckdb.tar.gz; \
-    tar -xzf /tmp/pg_duckdb.tar.gz -C /tmp; \
-    install -m 0755 "/tmp/${PKG_DIR}/lib/pg_duckdb.so" "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so"; \
-    cp -a "/tmp/${PKG_DIR}/extension/." "/usr/share/postgresql/${PG_MAJOR}/extension/"; \
-    rm -rf /tmp/pg_duckdb.tar.gz "/tmp/${PKG_DIR}"; \
-    ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so"; \
-    if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so" | grep -q "not found"; then \
-      echo "Missing runtime shared library for pg_duckdb.so!" >&2; \
-      exit 1; \
-    fi
-
-# Install entrypoint and TPC-H helper tooling
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-COPY docker/tpch /opt/pg_yaap/tpch
+COPY docker/common/write_pg_conf.sh /opt/pg_yaap/bin/write_pg_conf.sh
 
-RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
-      /opt/pg_yaap/tpch/write_pg_conf.sh \
-      /opt/pg_yaap/tpch/gen_load_tpch.sh \
-      /opt/pg_yaap/tpch/run_tpch.sh \
-    && ln -sfn /opt/pg_yaap/tpch/gen_load_tpch.sh /usr/local/bin/pg_yaap_load_tpch \
-    && ln -sfn /opt/pg_yaap/tpch/run_tpch.sh /usr/local/bin/pg_yaap_tpch \
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /opt/pg_yaap/bin/write_pg_conf.sh \
     && mkdir -p /var/run/postgresql "$PGDATA" \
     && chown -R postgres:postgres /var/run/postgresql /var/lib/postgresql
 
 EXPOSE 5432
 
 LABEL org.opencontainers.image.title="pg_yaap" \
-      org.opencontainers.image.description="PostgreSQL 18 with pg_yaap, pg_duckdb, and DuckDB TPC-H runner on Ubuntu 24.04" \
+      org.opencontainers.image.description="PostgreSQL 18 with pg_yaap analytical execution engine on Ubuntu 24.04" \
       org.opencontainers.image.source="https://github.com/yuuch/pg_yaap" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["postgres"]
+
+# ==============================================================================
+# Stage 4a (optional): TPC-H tooling (`WITH_TPCH=1`)
+# ==============================================================================
+FROM runtime AS tpch-0
+
+FROM runtime AS tpch-1
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+ENV YAAP_TPCH_DIR="/opt/pg_yaap/tpch"
+
+RUN --mount=type=bind,from=tpcgen-builder,source=/tmp/tpcgen-stage/bin/tpcgen-cli,target=/tmp/tpcgen-cli \
+    if [ ! -x /usr/local/bin/tpcgen-cli ]; then \
+      install -m 0755 /tmp/tpcgen-cli /usr/local/bin/tpcgen-cli; \
+      ldd /usr/local/bin/tpcgen-cli; \
+      if ldd /usr/local/bin/tpcgen-cli | grep -q "not found"; then \
+        echo "Missing runtime shared library for tpcgen-cli!" >&2; \
+        exit 1; \
+      fi; \
+      /usr/local/bin/tpcgen-cli --version; \
+    fi; \
+    if ! command -v python3 >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+COPY docker/tpch /opt/pg_yaap/tpch
+
+RUN chmod 0755 \
+      /opt/pg_yaap/tpch/gen_load_tpch.sh \
+      /opt/pg_yaap/tpch/run_tpch.sh \
+    && ln -sfn /opt/pg_yaap/bin/write_pg_conf.sh /opt/pg_yaap/tpch/write_pg_conf.sh \
+    && ln -sfn /opt/pg_yaap/tpch/gen_load_tpch.sh /usr/local/bin/pg_yaap_load_tpch \
+    && ln -sfn /opt/pg_yaap/tpch/run_tpch.sh /usr/local/bin/pg_yaap_tpch
+
+FROM tpch-${WITH_TPCH} AS with-tpch
+
+# ==============================================================================
+# Stage 4b (optional): TPC-DS tooling (`WITH_TPCDS=1`)
+# ==============================================================================
+FROM with-tpch AS tpcds-0
+
+FROM with-tpch AS tpcds-1
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+ENV YAAP_TPCDS_DIR="/opt/pg_yaap/tpcds"
+
+RUN --mount=type=bind,from=tpcgen-builder,source=/tmp/tpcgen-stage/bin/tpcgen-cli,target=/tmp/tpcgen-cli \
+    if [ ! -x /usr/local/bin/tpcgen-cli ]; then \
+      install -m 0755 /tmp/tpcgen-cli /usr/local/bin/tpcgen-cli; \
+      ldd /usr/local/bin/tpcgen-cli; \
+      if ldd /usr/local/bin/tpcgen-cli | grep -q "not found"; then \
+        echo "Missing runtime shared library for tpcgen-cli!" >&2; \
+        exit 1; \
+      fi; \
+      /usr/local/bin/tpcgen-cli --version; \
+    fi; \
+    if ! command -v python3 >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+COPY docker/tpcds /opt/pg_yaap/tpcds
+
+RUN chmod 0755 \
+      /opt/pg_yaap/tpcds/gen_load_tpcds.sh \
+      /opt/pg_yaap/tpcds/run_tpcds.sh \
+    && ln -sfn /opt/pg_yaap/tpcds/gen_load_tpcds.sh /usr/local/bin/pg_yaap_load_tpcds \
+    && ln -sfn /opt/pg_yaap/tpcds/run_tpcds.sh /usr/local/bin/pg_yaap_tpcds
+
+FROM tpcds-${WITH_TPCDS} AS with-tpcds
+
+# ==============================================================================
+# Stage 4c (optional): pg_duckdb extension (`WITH_PG_DUCKDB=1`)
+# ==============================================================================
+FROM with-tpcds AS pgduckdb-0
+
+FROM with-tpcds AS pgduckdb-1
+
+ARG PG_MAJOR
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+COPY --from=pgduckdb-downloader /tmp/pgduckdb-stage/lib/pg_duckdb.so "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so"
+COPY --from=pgduckdb-downloader /tmp/pgduckdb-stage/extension/ "/usr/share/postgresql/${PG_MAJOR}/extension/"
+
+RUN ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so" \
+ && if ldd "/usr/lib/postgresql/${PG_MAJOR}/lib/pg_duckdb.so" | grep -q "not found"; then \
+      echo "Missing runtime shared library for pg_duckdb.so!" >&2; \
+      exit 1; \
+    fi
+
+FROM pgduckdb-${WITH_PG_DUCKDB} AS final
+
+ARG WITH_TPCH
+ARG WITH_TPCDS
+ARG WITH_PG_DUCKDB
+
+LABEL org.pg_yaap.with_tpch="${WITH_TPCH}" \
+      org.pg_yaap.with_tpcds="${WITH_TPCDS}" \
+      org.pg_yaap.with_pg_duckdb="${WITH_PG_DUCKDB}"
