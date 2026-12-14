@@ -293,6 +293,36 @@ class TestFalsePositiveGuards(unittest.TestCase):
         self.assertEqual(out_det.category, BUG_INTERNAL_ERROR)
         self.assertEqual(out_det.bug_status, BUG_INTERNAL_ERROR)
 
+    def test_skips_single_sided_error_mismatch_on_volatile_hint(self) -> None:
+        exp_insert = SessionResult(ok=True, rows=[("Insert on wide_numeric_t",)])
+        err_23505 = SessionResult(
+            ok=False,
+            sqlstate="23505",
+            error_msg='duplicate key value violates unique constraint "rq_wide_numeric_pk"',
+        )
+
+        # Volatile/session-dependent query (pg_backend_pid) can hit PK conflict on one session only
+        sql_pid = "INSERT INTO rq.wide_numeric_t VALUES (pg_catalog.gcd(pg_catalog.pg_backend_pid(), 59))"
+        h_pid = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=err_23505,
+            explain_res=exp_insert,
+        )
+        out_pid = h_pid.evaluate_statement(sql_pid, analyze_sql_determinism(sql_pid), recover_on_crash=False)
+        self.assertEqual(out_pid.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_pid.bug_status)
+
+        # Deterministic INSERT with single-sided 23505 mismatch must still report BUG_ERROR_MISMATCH
+        sql_det = "INSERT INTO rq.wide_numeric_t VALUES (1)"
+        h_det = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=err_23505,
+            explain_res=exp_insert,
+        )
+        out_det = h_det.evaluate_statement(sql_det, analyze_sql_determinism(sql_det), recover_on_crash=False)
+        self.assertEqual(out_det.category, BUG_ERROR_MISMATCH)
+        self.assertEqual(out_det.bug_status, BUG_ERROR_MISMATCH)
+
 
 class TestResultComparator(unittest.TestCase):
     def test_strict_38_digit_decimal_precision(self) -> None:

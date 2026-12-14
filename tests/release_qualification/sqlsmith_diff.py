@@ -1845,10 +1845,12 @@ class SqlsmithHarness:
                 if same_state:
                     return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
 
-            # Non-repeatable TABLESAMPLE can sample 0 rows on one engine and >=1 rows
-            # on the other, causing single-sided per-row runtime errors (22xxx, 55000,
-            # 42501, 42601, etc.). CRASH and XX* internal errors are already caught above.
-            if props.has_non_repeatable_tablesample and (pg_res.ok != yaap_res.ok):
+            # Non-repeatable TABLESAMPLE or volatile/session-dependent functions
+            # (e.g. pg_backend_pid(), random()) can produce different row subsets or
+            # values across the two sessions, causing single-sided runtime errors
+            # (22xxx, 23505, 55000, 42501, 42601, etc.). CRASH and YAAP XX* errors
+            # are already caught above.
+            if (props.has_non_repeatable_tablesample or props.has_volatile_hint) and (pg_res.ok != yaap_res.ok):
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
 
             if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
