@@ -1,5 +1,6 @@
 #include "join_order_reconstruct.hpp"
 
+#include "functions/function_registry.hpp"
 #include "optimizer/logical/logical_utils.hpp"
 
 #include "join_order_plan_node.hpp"
@@ -9,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace yaap {
 
@@ -136,6 +138,159 @@ std::vector<const JoinOrderFilterInfo*> PruneRedundantInnerJoinFilters(
 	return pruned;
 }
 
+bool TryFlipComparisonOperator(const std::string& op,
+                               std::string& out_flipped_op,
+                               core::CmpKind& out_flipped_kind) {
+	if (op == "=") {
+		out_flipped_op = "=";
+		out_flipped_kind = core::CmpKind::EQ;
+		return true;
+	}
+	if (op == "==") {
+		out_flipped_op = "==";
+		out_flipped_kind = core::CmpKind::EQ;
+		return true;
+	}
+	if (op == "<>") {
+		out_flipped_op = "<>";
+		out_flipped_kind = core::CmpKind::NE;
+		return true;
+	}
+	if (op == "!=") {
+		out_flipped_op = "!=";
+		out_flipped_kind = core::CmpKind::NE;
+		return true;
+	}
+	if (op == "<") {
+		out_flipped_op = ">";
+		out_flipped_kind = core::CmpKind::GT;
+		return true;
+	}
+	if (op == "<=") {
+		out_flipped_op = ">=";
+		out_flipped_kind = core::CmpKind::GE;
+		return true;
+	}
+	if (op == ">") {
+		out_flipped_op = "<";
+		out_flipped_kind = core::CmpKind::LT;
+		return true;
+	}
+	if (op == ">=") {
+		out_flipped_op = "<=";
+		out_flipped_kind = core::CmpKind::LE;
+		return true;
+	}
+	return false;
+}
+
+bool AllRefsInTableSet(const std::set<size_t>& refs, const std::set<size_t>& table_set) {
+	if (refs.empty()) {
+		return false;
+	}
+	for (size_t t : refs) {
+		if (table_set.find(t) == table_set.end()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void OrientJoinConditionExpr(Expression* expr,
+                             const std::set<size_t>& left_tables,
+                             const std::set<size_t>& right_tables,
+                             bool fallback_invert) {
+	if (!expr) {
+		return;
+	}
+	if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+		auto* conj = static_cast<BoundConjunctionExpression*>(expr);
+		if (conj->conjunction_kind == ConjunctionKind::AND) {
+			for (auto& ch : conj->children) {
+				OrientJoinConditionExpr(ch.get(), left_tables, right_tables, fallback_invert);
+			}
+		}
+		return;
+	}
+	if (expr->type != ExpressionType::BOUND_FUNCTION) {
+		return;
+	}
+	auto* fn = static_cast<BoundFunctionExpression*>(expr);
+	if (fn->children.size() != 2 || !fn->children[0] || !fn->children[1]) {
+		return;
+	}
+
+	bool should_invert = fallback_invert;
+	if (!left_tables.empty() || !right_tables.empty()) {
+		std::set<size_t> lhs_refs;
+		std::set<size_t> rhs_refs;
+		CollectReferencedTables(fn->children[0].get(), lhs_refs);
+		CollectReferencedTables(fn->children[1].get(), rhs_refs);
+		if (!lhs_refs.empty() && !rhs_refs.empty()) {
+			if (AllRefsInTableSet(lhs_refs, left_tables) &&
+				AllRefsInTableSet(rhs_refs, right_tables)) {
+				should_invert = false;
+			} else if (AllRefsInTableSet(lhs_refs, right_tables) &&
+					   AllRefsInTableSet(rhs_refs, left_tables)) {
+				should_invert = true;
+			} else {
+				should_invert = false;
+			}
+		} else {
+			should_invert = false;
+		}
+	}
+
+	if (!should_invert) {
+		return;
+	}
+
+	std::string flipped_op;
+	core::CmpKind flipped_kind = core::CmpKind::EQ;
+	if (!TryFlipComparisonOperator(fn->function_name, flipped_op, flipped_kind)) {
+		/* Non-invertible binary operator (e.g. '-', '||', 'LIKE'): keep exact
+		 * original operand order rather than swapping and silently inverting. */
+		return;
+	}
+
+	if (!fn->bound_fn.IsValid()) {
+		std::swap(fn->children[0], fn->children[1]);
+		fn->function_name = std::move(flipped_op);
+		return;
+	}
+
+	if (fn->bound_fn.IsNative() &&
+		fn->bound_fn.bind_data.kind == core::BindDataKind::CMP) {
+		std::vector<core::LogicalType> swapped_args = fn->bound_fn.signature.arg_types;
+		if (swapped_args.size() == 2) {
+			std::swap(swapped_args[0], swapped_args[1]);
+		}
+		bool found = false;
+		auto resolved = core::FunctionRegistry::Instance().ResolveOverload(
+			flipped_op,
+			swapped_args,
+			fn->bound_fn.signature.return_type,
+			core::KernelBindData::Cmp(flipped_kind),
+			&found);
+		if (!found) {
+			return;
+		}
+		resolved.properties = fn->bound_fn.properties;
+		std::swap(fn->children[0], fn->children[1]);
+		fn->function_name = std::move(flipped_op);
+		fn->bound_fn = std::move(resolved);
+		return;
+	}
+
+	if (fn->bound_fn.IsHost() &&
+		(fn->function_name == "=" || fn->function_name == "<>" || fn->function_name == "!=") &&
+		fn->bound_fn.signature.arg_types.size() == 2 &&
+		fn->bound_fn.signature.arg_types[0].ExactEquals(fn->bound_fn.signature.arg_types[1])) {
+		std::swap(fn->children[0], fn->children[1]);
+		return;
+	}
+}
+
 } // namespace
 
 JoinOrderReconstructor::JoinOrderReconstructor(const JoinOrderQueryGraphManager& query_graph_manager)
@@ -247,6 +402,15 @@ bool JoinOrderReconstructor::FilterBelongsToNode(const JoinOrderFilterInfo& filt
         IsMaskSubset(filter_mask, node.right_set.mask)) {
         return false;
     }
+    if (IsSemiOrAntiJoinType(filter.join_type)) {
+        const bool forward_ok =
+            IsMaskSubset(filter.left_set.mask, node.left_set.mask) &&
+            node.right_set.mask == filter.right_set.mask;
+        const bool reverse_ok =
+            node.left_set.mask == filter.right_set.mask &&
+            IsMaskSubset(filter.left_set.mask, node.right_set.mask);
+        return forward_ok || reverse_ok;
+    }
     return true;
 }
 
@@ -272,14 +436,25 @@ std::unique_ptr<LogicalOperator> JoinOrderReconstructor::MakeJoinNode(
         join_filters = PruneRedundantInnerJoinFilters(join_filters, left.op.get(), right.op.get());
     }
 
+    std::set<size_t> left_tables;
+    std::set<size_t> right_tables;
+    if (join_type != JOIN_INNER) {
+        CollectOutputTables(left.op.get(), left_tables);
+        CollectOutputTables(right.op.get(), right_tables);
+    }
+
     std::vector<std::unique_ptr<Expression>> join_conditions;
     join_conditions.reserve(join_filters.size() + residual_filters.size());
     for (const auto* filter : join_filters) {
-        if (join_type == JOIN_INNER) {
-            join_conditions.push_back(filter->condition.expression ? filter->condition.expression->Copy() : nullptr);
-        } else {
-            join_conditions.push_back(CloneOrientedFilter(*filter, *left.set, *right.set));
+        auto cloned = filter->condition.expression ? filter->condition.expression->Copy() : nullptr;
+        if (join_type != JOIN_INNER && cloned) {
+            OrientJoinConditionExpr(
+                cloned.get(),
+                left_tables,
+                right_tables,
+                IsInvertedFilter(*filter, *left.set, *right.set));
         }
+        join_conditions.push_back(std::move(cloned));
     }
 
     if (!join_conditions.empty()) {
@@ -339,14 +514,10 @@ std::unique_ptr<Expression> JoinOrderReconstructor::CloneOrientedFilter(
     const JoinOrderRelationSet& right_set) const {
     bool invert = IsInvertedFilter(filter, left_set, right_set);
     auto clone = filter.condition.expression ? filter.condition.expression->Copy() : nullptr;
-    if (!invert || !clone || clone->type != ExpressionType::BOUND_FUNCTION) {
+    if (!invert || !clone) {
         return clone;
     }
-    auto* function = static_cast<BoundFunctionExpression*>(clone.get());
-    if (function->children.size() != 2) {
-        return clone;
-    }
-    std::swap(function->children[0], function->children[1]);
+    OrientJoinConditionExpr(clone.get(), {}, {}, /*fallback_invert=*/true);
     return clone;
 }
 

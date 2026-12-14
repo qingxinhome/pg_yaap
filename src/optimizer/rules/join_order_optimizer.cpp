@@ -108,25 +108,14 @@ void RecomputeNonReorderableBinaryCardinality(LogicalOperator* plan, const Stats
 				if (join->join_type == JOIN_MARK) {
 					estimated_cardinality = left_stats.cardinality;
         } else if (IsSemiOrAntiJoinType(join->join_type)) {
-            if (!join->conditions.empty()) {
-                std::vector<Expression*> conditions;
-                conditions.reserve(join->conditions.size());
-                for (auto& condition : join->conditions) {
-                    conditions.push_back(condition.get());
-                }
-                estimated_cardinality = join->join_type == JOIN_ANTI
-                    ? statistics_helper.EstimateSemiOrAntiJoinCardinality(left_stats, right_stats, conditions, true)
-                    : std::min(
-                          left_stats.cardinality,
-                          statistics_helper.EstimateJoinCardinality(left_stats, right_stats, conditions));
-            } else {
-                estimated_cardinality = std::max<size_t>(
-                    1,
-                    static_cast<size_t>(std::ceil(
-                        static_cast<double>(left_stats.cardinality) *
-								RelationStatisticsHelper::DEFAULT_SELECTIVITY)));
-					}
-				}
+            std::vector<Expression*> conditions;
+            conditions.reserve(join->conditions.size());
+            for (auto& condition : join->conditions) {
+                conditions.push_back(condition.get());
+            }
+            estimated_cardinality = statistics_helper.EstimateSemiOrAntiJoinCardinality(
+                left_stats, right_stats, conditions, join->join_type == JOIN_ANTI);
+        }
 				if (join->join_type == JOIN_LEFT) {
 					estimated_cardinality = std::max(estimated_cardinality, left_stats.cardinality);
 				} else if (join->join_type == JOIN_RIGHT) {
@@ -870,9 +859,50 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
         return current;
     }
 
+    std::map<uint32_t, uint64_t> semi_group_outer_masks;
+    std::map<uint32_t, uint64_t> semi_group_avail_masks;
+    for (auto& condition : conditions) {
+        if (!condition.preserve_join_sides || condition.semi_group_id == 0) {
+            continue;
+        }
+        uint64_t avail_outer = 0;
+        for (size_t r = 0; r < relations.size(); ++r) {
+            if (r == condition.semi_inner_rel_idx) {
+                continue;
+            }
+            for (size_t t : relations[r].output_tables) {
+                if (condition.semi_outer_tables.count(t) != 0) {
+                    avail_outer |= (uint64_t{1} << r);
+                    break;
+                }
+            }
+        }
+        semi_group_avail_masks[condition.semi_group_id] |= avail_outer;
+        const uint64_t ref_mask = ReferencedRelationMask(condition.expression.get(), relations);
+        semi_group_outer_masks[condition.semi_group_id] |= (ref_mask & avail_outer);
+    }
+    for (auto& kv : semi_group_avail_masks) {
+        uint64_t& om = semi_group_outer_masks[kv.first];
+        if (om == 0 && kv.second != 0) {
+            om = kv.second & (~kv.second + 1);
+        }
+    }
+
     std::vector<JoinCondition> join_conditions;
     std::vector<std::unique_ptr<Expression>> residual_filters;
     for (auto& condition : conditions) {
+        if (condition.preserve_join_sides && condition.semi_group_id != 0 &&
+            condition.semi_inner_rel_idx < relations.size()) {
+            const uint64_t outer_m = semi_group_outer_masks[condition.semi_group_id];
+            const uint64_t inner_m = uint64_t{1} << condition.semi_inner_rel_idx;
+            if (outer_m != 0 && (outer_m & inner_m) == 0) {
+                condition.left_relation_mask = outer_m;
+                condition.right_relation_mask = inner_m;
+                condition.relation_mask = outer_m | inner_m;
+                join_conditions.push_back(std::move(condition));
+                continue;
+            }
+        }
         condition.relation_mask = ReferencedRelationMask(condition.expression.get(), relations);
         if (__builtin_popcountll(condition.relation_mask) < 2) {
             residual_filters.push_back(std::move(condition.expression));
@@ -896,14 +926,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
                 continue;
             }
         }
-		join_conditions.push_back(
-			{std::move(condition.expression),
-             condition.relation_mask,
-             condition.left_relation_mask,
-             condition.right_relation_mask,
-             condition.join_type,
-             condition.invert_result,
-             condition.from_residual_predicate});
+        join_conditions.push_back(std::move(condition));
     }
 
     auto components = FindJoinComponents(relations, join_conditions);

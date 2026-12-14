@@ -371,6 +371,72 @@ TestZeroCopyExprProgramViewAndDeepScratchRegisters()
 	assert(!chunk->is_null(kOutSlot, 1) && chunk->get_int64(kOutSlot, 1) == 2700);
 }
 
+static void
+TestReleaseBoundsAndAlignmentChecks()
+{
+	alignas(64) uint8_t buf[128] = {};
+
+	/* 1. Null plan_base with non-empty slice throws std::out_of_range */
+	{
+		RelSlice<uint64_t> s{64, 1};
+		bool threw = false;
+		try {
+			(void) s.Resolve(nullptr, 128);
+		} catch (const std::out_of_range &) {
+			threw = true;
+		}
+		assert(threw);
+	}
+
+	/* 2. Slice extending past plan_bytes throws std::out_of_range */
+	{
+		RelSlice<uint64_t> s{64, 9}; /* 64 + 72 = 136 > 128 */
+		bool threw = false;
+		try {
+			(void) s.Resolve(buf, sizeof(buf));
+		} catch (const std::out_of_range &) {
+			threw = true;
+		}
+		assert(threw);
+	}
+
+	/* 3. count * sizeof(T) overflow throws std::out_of_range */
+	{
+		RelSlice<TestAligned32> s{64, UINT32_MAX};
+		bool threw = false;
+		try {
+			(void) s.Resolve(buf, sizeof(buf));
+		} catch (const std::out_of_range &) {
+			threw = true;
+		}
+		assert(threw);
+	}
+
+	/* 4. Misaligned offset for alignof(T) throws std::out_of_range */
+	{
+		RelSlice<uint64_t> s{68, 1}; /* 68 % 8 != 0 */
+		bool threw = false;
+		try {
+			(void) s.Resolve(buf, sizeof(buf));
+		} catch (const std::out_of_range &) {
+			threw = true;
+		}
+		assert(threw);
+	}
+
+	/* 5. RelOffset::ResolveRaw out-of-bounds throws std::out_of_range */
+	{
+		RelOffset ro{100};
+		bool threw = false;
+		try {
+			(void) ro.ResolveRaw(buf, sizeof(buf), 32);
+		} catch (const std::out_of_range &) {
+			threw = true;
+		}
+		assert(threw);
+	}
+}
+
 }  // namespace
 
 int
@@ -380,6 +446,7 @@ main()
 	TestOverflowRejection();
 	TestLoadRuntimeParamRebindAndShortCircuit();
 	TestZeroCopyExprProgramViewAndDeepScratchRegisters();
+	TestReleaseBoundsAndAlignmentChecks();
 	std::printf("compiled_plan_arena_unit: PASS\n");
 	return 0;
 }

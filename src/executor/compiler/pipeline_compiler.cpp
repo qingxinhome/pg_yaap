@@ -167,7 +167,11 @@ EvalBoundParamSpec(uint32_t param_id,
 	ParamExternData pdata_buf;
 	const ParamExternData *prm = nullptr;
 	if (params->paramFetch != nullptr)
-		prm = params->paramFetch(params, static_cast<int>(param_id), true, &pdata_buf);
+	{
+		prm = yaap::postgres::InvokePgKernelCall([&]() {
+			return params->paramFetch(params, static_cast<int>(param_id), true, &pdata_buf);
+		});
+	}
 	else
 		prm = &params->params[static_cast<size_t>(param_id - 1)];
 

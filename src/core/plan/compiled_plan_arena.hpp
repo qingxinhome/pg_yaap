@@ -52,18 +52,19 @@ struct RelSlice {
 
 	constexpr bool empty() const noexcept { return count == 0 || byte_offset == 0; }
 
-	const T *Resolve(const void *image_base, uint32_t total_bytes) const noexcept {
+	const T *Resolve(const void *image_base, uint32_t total_bytes) const {
 		if (empty())
 			return nullptr;
-		assert(image_base != nullptr);
-		assert(reinterpret_cast<uintptr_t>(image_base) % kCompiledPlanAlignment == 0);
+		if (image_base == nullptr ||
+		    reinterpret_cast<uintptr_t>(image_base) % kCompiledPlanAlignment != 0)
+			throw std::out_of_range("CompiledPlanArena RelSlice invalid image_base alignment");
 		const uint64_t end_off = static_cast<uint64_t>(byte_offset) +
 		                         static_cast<uint64_t>(count) * sizeof(T);
-		assert(end_off <= total_bytes);
-		(void) end_off;
-		(void) total_bytes;
+		if (end_off < byte_offset || end_off > total_bytes)
+			throw std::out_of_range("CompiledPlanArena RelSlice out of image bounds");
 		const auto *ptr = static_cast<const uint8_t *>(image_base) + byte_offset;
-		assert(reinterpret_cast<uintptr_t>(ptr) % alignof(T) == 0);
+		if (reinterpret_cast<uintptr_t>(ptr) % alignof(T) != 0)
+			throw std::out_of_range("CompiledPlanArena RelSlice misaligned target");
 		return reinterpret_cast<const T *>(ptr);
 	}
 };
@@ -85,24 +86,22 @@ struct RelOffset {
 	const void *ResolveRaw(const void *image_base,
 	                       uint32_t total_bytes,
 	                       size_t min_bytes = 1,
-	                       size_t align = 1) const noexcept {
+	                       size_t align = 1) const {
 		if (empty())
 			return nullptr;
-		assert(image_base != nullptr);
-		assert(reinterpret_cast<uintptr_t>(image_base) % kCompiledPlanAlignment == 0);
-		const uint64_t end_off = static_cast<uint64_t>(byte_offset) +
-		                         static_cast<uint64_t>(min_bytes);
-		assert(end_off <= total_bytes);
-		(void) end_off;
-		(void) total_bytes;
+		if (image_base == nullptr ||
+		    reinterpret_cast<uintptr_t>(image_base) % kCompiledPlanAlignment != 0)
+			throw std::out_of_range("CompiledPlanArena RelOffset invalid image_base alignment");
+		if (min_bytes > total_bytes || byte_offset > total_bytes - min_bytes)
+			throw std::out_of_range("CompiledPlanArena RelOffset out of image bounds");
 		const auto *ptr = static_cast<const uint8_t *>(image_base) + byte_offset;
-		assert(reinterpret_cast<uintptr_t>(ptr) % align == 0);
-		(void) align;
+		if (align == 0 || reinterpret_cast<uintptr_t>(ptr) % align != 0)
+			throw std::out_of_range("CompiledPlanArena RelOffset misaligned target");
 		return ptr;
 	}
 
 	template <typename T>
-	const T *Resolve(const void *image_base, uint32_t total_bytes) const noexcept {
+	const T *Resolve(const void *image_base, uint32_t total_bytes) const {
 		static_assert(std::is_trivially_copyable_v<T>);
 		static_assert(std::is_standard_layout_v<T>);
 		static_assert(alignof(T) <= kCompiledPlanAlignment);
@@ -410,9 +409,9 @@ public:
 
 	static ExprProgramView ResolveExprProgramView(const void *image_base,
 	                                              uint32_t total_bytes,
-	                                              const FlatExprProgramDesc &desc) noexcept {
+	                                              const FlatExprProgramDesc &desc) {
 		ExprProgramView view{};
-		auto bind = [&](auto slice, auto &span) noexcept {
+		auto bind = [&](auto slice, auto &span) {
 			if (!slice.empty()) {
 				span.ptr = slice.Resolve(image_base, total_bytes);
 				span.count = span.ptr != nullptr ? slice.count : 0u;
@@ -429,7 +428,7 @@ public:
 
 	static ExprProgram BindExprProgramView(const void *image_base,
 	                                       uint32_t total_bytes,
-	                                       const FlatExprProgramDesc &desc) noexcept {
+	                                       const FlatExprProgramDesc &desc) {
 		ExprProgram prog;
 		prog.BindExternalView(
 			ResolveExprProgramView(image_base, total_bytes, desc),

@@ -748,9 +748,20 @@ core::LogicalType UnifySetOpOutputType(const core::LogicalType& l,
 	}
 	if (l.id == core::LogicalTypeId::DECIMAL && r.id == core::LogicalTypeId::DECIMAL) {
 		const int8_t ms = std::max(l.scale, r.scale);
+		const int l_prec = l.precision > 0
+			? static_cast<int>(l.precision)
+			: (l.StoragePhysicalType() == core::PhysicalType::INT128 ? 38 : 18);
+		const int r_prec = r.precision > 0
+			? static_cast<int>(r.precision)
+			: (r.StoragePhysicalType() == core::PhysicalType::INT128 ? 38 : 18);
+		const int needed_prec =
+			std::max(std::max(0, l_prec - static_cast<int>(l.scale)),
+					 std::max(0, r_prec - static_cast<int>(r.scale))) +
+			static_cast<int>(ms);
 		const bool wide = (l.precision > 18 || r.precision > 18 ||
 						   l.StoragePhysicalType() == core::PhysicalType::INT128 ||
 						   r.StoragePhysicalType() == core::PhysicalType::INT128 ||
+						   needed_prec > 18 ||
 						   ms > 6);
 		return core::LogicalType::Decimal(wide ? 38 : 18, ms);
 	}
@@ -1061,12 +1072,37 @@ bool ComputeJoinKeyTypeAlignment(
 		right_kid = NativeKernelId::kCastDateToTimestamp;
 		return true;
 	}
+	auto max_plain_int_digits = [](PhysicalType p) noexcept -> int {
+		switch (p) {
+			case PhysicalType::INT16:  return 5;
+			case PhysicalType::INT32:
+			case PhysicalType::UINT32: return 10;
+			case PhysicalType::INT64:  return 19;
+			case PhysicalType::INT128: return 39;
+			default:                   return 39;
+		}
+	};
+
 	if (l_dec && r_dec) {
 		const int8_t max_sc = std::max(ls.scale, rs.scale);
+		const int l_prec = ls.precision > 0
+			? static_cast<int>(ls.precision)
+			: (l_phys == PhysicalType::INT128 ? 38 : 18);
+		const int r_prec = rs.precision > 0
+			? static_cast<int>(rs.precision)
+			: (r_phys == PhysicalType::INT128 ? 38 : 18);
+		const int needed_prec =
+			std::max(std::max(0, l_prec - static_cast<int>(ls.scale)),
+					 std::max(0, r_prec - static_cast<int>(rs.scale))) +
+			static_cast<int>(max_sc);
+		if (needed_prec > 38) {
+			return false;
+		}
 		const bool wide = (l_phys == PhysicalType::INT128 ||
 						   r_phys == PhysicalType::INT128 ||
 						   ls.precision > 18 ||
 						   rs.precision > 18 ||
+						   needed_prec > 18 ||
 						   max_sc > 6);
 		const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, max_sc);
 		if (l_phys != target.StoragePhysicalType() || ls.scale != max_sc) {
@@ -1082,9 +1118,14 @@ bool ComputeJoinKeyTypeAlignment(
 		return cast_left || cast_right;
 	}
 	if (l_dec && is_plain_int(rs)) {
+		const int needed_prec = max_plain_int_digits(r_phys) + static_cast<int>(ls.scale);
+		if (needed_prec > 38) {
+			return false;
+		}
 		const bool wide = (l_phys == PhysicalType::INT128 ||
 						   ls.precision > 18 ||
 						   ls.scale > 6 ||
+						   needed_prec > 18 ||
 						   r_phys == PhysicalType::INT64 ||
 						   r_phys == PhysicalType::INT128);
 		const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, ls.scale);
@@ -1099,9 +1140,14 @@ bool ComputeJoinKeyTypeAlignment(
 		return true;
 	}
 	if (r_dec && is_plain_int(ls)) {
+		const int needed_prec = max_plain_int_digits(l_phys) + static_cast<int>(rs.scale);
+		if (needed_prec > 38) {
+			return false;
+		}
 		const bool wide = (r_phys == PhysicalType::INT128 ||
 						   rs.precision > 18 ||
 						   rs.scale > 6 ||
+						   needed_prec > 18 ||
 						   l_phys == PhysicalType::INT64 ||
 						   l_phys == PhysicalType::INT128);
 		const LogicalType target = LogicalType::Decimal(wide ? 38 : 18, rs.scale);

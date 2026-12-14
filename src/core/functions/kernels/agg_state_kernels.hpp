@@ -360,7 +360,6 @@ struct DecimalSumStateOps {
 		}
 		const uint64_t ucnt = static_cast<uint64_t>(cnt);
 		const uint64_t ufactor_u64 = static_cast<uint64_t>(scale_factor);
-#if defined(__SIZEOF_INT128__)
 		if (a_hi >= ucnt)
 			return false;
 		const unsigned __int128 d1 = (static_cast<unsigned __int128>(a_hi) << 64) | a_mid;
@@ -395,54 +394,6 @@ struct DecimalSumStateOps {
 			? -static_cast<NumericWideInt>(mag_res)
 			: static_cast<NumericWideInt>(mag_res);
 		return DecimalFitsBank128(out_res);
-#else
-		uint64_t q_hi = 0;
-		uint64_t q_mid = 0;
-		uint64_t q_lo = 0;
-		uint64_t rem = 0;
-		for (int bit = 191; bit >= 0; --bit)
-		{
-			const uint64_t rem_top = rem >> 63;
-			const int word_idx = bit >> 6;
-			const int b = bit & 63;
-			const uint64_t src_word = (word_idx == 2) ? a_hi : ((word_idx == 1) ? a_mid : a_lo);
-			rem = (rem << 1) | ((src_word >> b) & 1ULL);
-			if (rem_top != 0ULL || rem >= ucnt)
-			{
-				rem -= ucnt;
-				if (word_idx == 2) q_hi |= (UINT64_C(1) << b);
-				else if (word_idx == 1) q_mid |= (UINT64_C(1) << b);
-				else q_lo |= (UINT64_C(1) << b);
-			}
-		}
-		if (q_hi != 0ULL || static_cast<int64_t>(q_mid) < 0)
-			return false;
-		const NumericWideInt q_whole = MakeWideIntBits(q_lo, q_mid);
-		NumericWideInt mag_res = q_whole * WideIntFromInt64(scale_factor);
-		uint64_t prod_hi = 0;
-		uint64_t prod_lo = 0;
-		Mul64Wide(rem, ufactor_u64, &prod_hi, &prod_lo);
-		uint64_t frac = 0;
-		uint64_t frac_rem = 0;
-		for (int bit = 127; bit >= 0; --bit)
-		{
-			const uint64_t top = frac_rem >> 63;
-			const uint64_t src_w = (bit >= 64) ? prod_hi : prod_lo;
-			frac_rem = (frac_rem << 1) | ((src_w >> (bit & 63)) & 1ULL);
-			if (top != 0ULL || frac_rem >= ucnt)
-			{
-				frac_rem -= ucnt;
-				if (bit >= 64)
-					return false;
-				frac |= (UINT64_C(1) << bit);
-			}
-		}
-		if (round_half_away && frac_rem >= ucnt - (ucnt >> 1))
-			++frac;
-		mag_res = mag_res + MakeWideIntBits(frac, 0);
-		out_res = (neg && mag_res != WideIntFromInt64(0)) ? -mag_res : mag_res;
-		return DecimalFitsBank128(out_res);
-#endif
 	}
 
 	static inline bool

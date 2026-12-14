@@ -384,10 +384,23 @@ public:
 			   uint16_t dict_domain_size = 0)
 	{
 		const uint16_t domain = dict_domain_size > 0 ? dict_domain_size : other.count;
-		BufferPtr shared_sel = pool_->AllocateSelection(Capacity);
 		const uint16_t clamped = std::min<uint16_t>(sel_count, Capacity);
-		if (clamped > 0 && indices != nullptr)
-			std::memcpy(shared_sel.as<uint16_t>(), indices, clamped * sizeof(uint16_t));
+		bool need_sel_buf = false;
+		for (const ColumnVector &c : other.columns_)
+		{
+			if (c.is_active() && !c.is_constant())
+			{
+				need_sel_buf = true;
+				break;
+			}
+		}
+		BufferPtr shared_sel;
+		if (need_sel_buf)
+		{
+			shared_sel = pool_->AllocateSelection(std::max<uint16_t>(1u, clamped));
+			if (clamped > 0 && indices != nullptr)
+				std::memcpy(shared_sel.as<uint16_t>(), indices, clamped * sizeof(uint16_t));
+		}
 
 		if (this != &other)
 		{

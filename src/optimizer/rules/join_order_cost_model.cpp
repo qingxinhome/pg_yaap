@@ -127,19 +127,29 @@ size_t JoinOrderCostModel::EstimateCardinality(uint64_t left,
                                  primary_join_type,
                                  semi_outer_is_right);
 
-    double cardinality = static_cast<double>(
-        statistics_helper.EstimateJoinCardinality(left_stats, right_stats, join_conditions));
-
-    for (size_t idx = 0; idx < residual_filter_count; ++idx) {
-        cardinality *= RelationStatisticsHelper::DEFAULT_SELECTIVITY;
-    }
-
-    if (cardinality < 1.0 && (left_stats.cardinality > 0 && right_stats.cardinality > 0)) {
-        cardinality = 1.0;
-    }
+    double cardinality = 0.0;
     if (IsSemiOrAntiJoinType(primary_join_type)) {
-        const size_t outer_card = semi_outer_is_right ? right_stats.cardinality : left_stats.cardinality;
-        cardinality = std::min(cardinality, static_cast<double>(outer_card));
+        const auto& outer_stats = semi_outer_is_right ? right_stats : left_stats;
+        const auto& inner_stats = semi_outer_is_right ? left_stats : right_stats;
+        cardinality = static_cast<double>(
+            statistics_helper.EstimateSemiOrAntiJoinCardinality(
+                outer_stats, inner_stats, join_conditions, primary_join_type == JOIN_ANTI));
+        for (size_t idx = 0; idx < residual_filter_count; ++idx) {
+            cardinality *= RelationStatisticsHelper::DEFAULT_SELECTIVITY;
+        }
+        if (cardinality < 1.0 && outer_stats.cardinality > 0) {
+            cardinality = 1.0;
+        }
+        cardinality = std::min(cardinality, static_cast<double>(outer_stats.cardinality));
+    } else {
+        cardinality = static_cast<double>(
+            statistics_helper.EstimateJoinCardinality(left_stats, right_stats, join_conditions));
+        for (size_t idx = 0; idx < residual_filter_count; ++idx) {
+            cardinality *= RelationStatisticsHelper::DEFAULT_SELECTIVITY;
+        }
+        if (cardinality < 1.0 && (left_stats.cardinality > 0 && right_stats.cardinality > 0)) {
+            cardinality = 1.0;
+        }
     }
     constexpr double kMaxCardinality = 1e15;
     if (!std::isfinite(cardinality) || cardinality >= kMaxCardinality) {

@@ -88,8 +88,8 @@ WakeStartedWorkers(const PgVector<BackgroundWorkerHandle *> &handles)
 }
 
 static void
-SignalShutdownAndWait(LeaderCleanupState &cleanup,
-					  bool terminate_workers = false)
+SignalShutdownAndWaitRaw(LeaderCleanupState &cleanup,
+						 bool terminate_workers = false)
 {
 	if (cleanup.control != nullptr)
 		pg_atomic_write_u32(&cleanup.control->shutdown_requested, 1u);
@@ -115,6 +115,20 @@ SignalShutdownAndWait(LeaderCleanupState &cleanup,
 	 * the global TDC via OutputSink::EmitGlobalTdcToDest after worker join,
 	 * which dereferences DSA-resident schema/layout/payload. Destruction is
 	 * the caller's responsibility (see ShutdownAndDestroy below). */
+}
+
+static void
+SignalShutdownAndWait(LeaderCleanupState &cleanup,
+					  bool terminate_workers = false)
+{
+	/* WaitForParallelWorkersToFinish drains worker error_mqh queues via
+	 * HandleParallelMessages() and calls ReThrowError() (siglongjmp) when a
+	 * worker raised an error. Isolate inside InvokePgKernelCall so the
+	 * worker's exact ErrorData (SQLSTATE, message, detail, hint, context) is
+	 * captured into PgKernelErrorException and C++ frames unwind cleanly. */
+	yaap::postgres::InvokePgKernelCall([&]() {
+		SignalShutdownAndWaitRaw(cleanup, terminate_workers);
+	});
 }
 
 static void
@@ -247,7 +261,7 @@ CheckWorkerFailure(PipelineSharedControl *control,
 	/* Drain PostgreSQL's error queues first so worker SQLSTATE and diagnostics
 	 * survive. A clean premature exit still requires an explicit error. */
 	SignalShutdownAndWait(cleanup);
-	ereport(ERROR, (errmsg("pg_yaap parallel worker exited unexpectedly")));
+	YAAP_ERROR("pg_yaap parallel worker exited unexpectedly");
 }
 
 static void
@@ -519,29 +533,35 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 		if (target_bgworkers > 0)
 		{
-			EnterParallelMode();
+			yaap::postgres::InvokePgKernelCall([]() { EnterParallelMode(); });
 			cleanup.parallel_mode = true;
-			ParallelContext *pcxt = CreateParallelContext(lib_path,
-				"pg_yaap_parallel_worker_main", target_bgworkers);
+			ParallelContext *pcxt = yaap::postgres::InvokePgKernelCall([&]() {
+				return CreateParallelContext(lib_path,
+					"pg_yaap_parallel_worker_main", target_bgworkers);
+			});
 			cleanup.parallel_context = pcxt;
 			shm_toc_estimate_chunk(&pcxt->estimator, sizeof(dsm_handle));
 			shm_toc_estimate_keys(&pcxt->estimator, 1);
-			PushActiveSnapshot(leader_snapshot);
-			PG_TRY();
+			yaap::postgres::InvokePgKernelCall([&]() { PushActiveSnapshot(leader_snapshot); });
+			try
 			{
-				InitializeParallelDSM(pcxt);
+				yaap::postgres::InvokePgKernelCall([&]() { InitializeParallelDSM(pcxt); });
 			}
-			PG_CATCH();
+			catch (...)
 			{
-				PopActiveSnapshot();
-				PG_RE_THROW();
+				yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
+				throw;
 			}
-			PG_END_TRY();
-			PopActiveSnapshot();
-			dsm_handle *runtime_handle = static_cast<dsm_handle *>(shm_toc_allocate(pcxt->toc, sizeof(dsm_handle)));
+			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
+			dsm_handle *runtime_handle = static_cast<dsm_handle *>(
+				yaap::postgres::InvokePgKernelCall([&]() {
+					return shm_toc_allocate(pcxt->toc, sizeof(dsm_handle));
+				}));
 			*runtime_handle = dsm_segment_handle(state->runtime_dsm);
-			shm_toc_insert(pcxt->toc, kRuntimeDsmTocKey, runtime_handle);
-			LaunchParallelWorkers(pcxt);
+			yaap::postgres::InvokePgKernelCall([&]() {
+				shm_toc_insert(pcxt->toc, kRuntimeDsmTocKey, runtime_handle);
+				LaunchParallelWorkers(pcxt);
+			});
 			for (int i = 0; i < pcxt->nworkers_launched; ++i)
 				handles.push_back(pcxt->worker[i].bgwhandle);
 
@@ -550,7 +570,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			{
 				BackgroundWorkerHandle *handle = handles[worker_idx];
 				pid_t worker_pid = 0;
-				BgwHandleStatus status = WaitForBackgroundWorkerStartup(handle, &worker_pid);
+				BgwHandleStatus status = yaap::postgres::InvokePgKernelCall([&]() {
+					return WaitForBackgroundWorkerStartup(handle, &worker_pid);
+				});
 
 				if (status != BGWH_STARTED)
 				{
@@ -563,7 +585,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				while (pg_atomic_read_membarrier_u32(&ready_array[worker_idx]) == 0)
 				{
 					ResetLatch(MyLatch);
-					CHECK_FOR_INTERRUPTS();
+					yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 
 					pid_t poll_pid = 0;
 					BgwHandleStatus poll_status = GetBackgroundWorkerPid(handle, &poll_pid);
@@ -807,7 +829,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					for (;;)
 					{
 						ResetLatch(MyLatch);
-						CHECK_FOR_INTERRUPTS();
+						yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 
 						CheckWorkerFailure(control, handles, cleanup);
 						if (is_final_output_epoch)
@@ -852,7 +874,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					while (pg_atomic_read_membarrier_u32(&control->workers_in_epoch) != 0)
 					{
 						ResetLatch(MyLatch);
-						CHECK_FOR_INTERRUPTS();
+						yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 						CheckWorkerFailure(control, handles, cleanup);
 						if (pg_atomic_read_membarrier_u32(&control->workers_in_epoch) == 0)
 							break;
@@ -928,7 +950,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					MemoryContextSwitchTo(leader_mcxt_val);
 					MemoryContextDelete(bundle_mcxt);
 					dsa_trim(dsa_val);
-					CHECK_FOR_INTERRUPTS();
+					yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				}
 				return true;
 			}
@@ -989,7 +1011,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 
 		SignalShutdownAndWait(cleanup);
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		(void) leader_session.DrainReadyRingSlots();
 		if (!final_exec_pipelines.empty())
 		{
@@ -1058,7 +1080,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			state->explain_analyze_stats = MemoryContextStrdup(state->context, out.c_str());
 		}
 
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		cleanup.control = nullptr;
 		if (jit_exec_active)
 		{
@@ -1098,7 +1120,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 		}
 		cleanup.control = error_control;
 		HOLD_INTERRUPTS();
-		SignalShutdownAndWait(cleanup, true);
+		SignalShutdownAndWaitRaw(cleanup, true);
 		YaapTraceCollectAndExport(error_control, error_dsa, false);
 		cleanup.control = nullptr;
 		if (cleanup.state != nullptr)

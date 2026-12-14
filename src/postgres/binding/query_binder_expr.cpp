@@ -28,6 +28,7 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 	bool saw_dec = false;
 	int8_t max_scale = 0;
 	uint8_t max_prec = 0;
+	int max_int_digits = 0;
 	for (const yaap::Expression *b : branches)
 	{
 		if (b != nullptr && b->return_type.id == yaap::core::LogicalTypeId::DECIMAL)
@@ -38,22 +39,31 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 			{
 				continue;
 			}
+			const int b_prec = (b->return_type.precision > 0)
+				? static_cast<int>(b->return_type.precision)
+				: ((b->return_type.StoragePhysicalType() == yaap::core::PhysicalType::INT128) ? 38 : 18);
+			const int b_int_digits = std::max(0, b_prec - static_cast<int>(b->return_type.scale));
 			if (!saw_dec)
 			{
 				max_scale = b->return_type.scale;
 				max_prec = b->return_type.precision;
+				max_int_digits = b_int_digits;
 				saw_dec = true;
 			}
 			else
 			{
 				max_scale = std::max(max_scale, b->return_type.scale);
 				max_prec = std::max(max_prec, b->return_type.precision);
+				max_int_digits = std::max(max_int_digits, b_int_digits);
 			}
 		}
 	}
 	if (!saw_dec)
 		return base_ret;
-	const uint8_t out_prec = (max_scale > 6 || max_prec > 18) ? 38 : 18;
+	const uint8_t out_prec =
+		(max_scale > 6 || max_prec > 18 || (max_int_digits + static_cast<int>(max_scale)) > 18)
+			? 38
+			: 18;
 	return LogicalType::Decimal(out_prec, max_scale);
 }
 
@@ -239,6 +249,66 @@ CollectImmutableConstTreeExprNodes(const ::Node *n, std::vector<const ::Node *> 
 	}
 }
 
+/* Pure-C variant for callers already executing inside an isolated PG_TRY()
+ * scratch context (e.g. VerifyImmutableConstNumericFits128Bit), avoiding
+ * throwing a C++ PgKernelErrorException across an active PG_TRY() frame. */
+inline bool
+PgNumericDatumFits128BitInPgTry(Datum raw_datum, bool allow_bounded_scale_round = false)
+{
+	const struct varlena *raw_vl =
+		reinterpret_cast<const struct varlena *>(DatumGetPointer(raw_datum));
+	if (raw_vl == nullptr)
+		return true;
+	struct varlena *packed = VARATT_IS_EXTENDED(raw_vl)
+		? pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl))
+		: const_cast<struct varlena *>(raw_vl);
+
+	if (PgNumericIsSpecial(packed))
+	{
+		if (packed != nullptr && packed != raw_vl)
+			pfree(packed);
+		return true;
+	}
+	const int dscale = PgNumericDscale(packed);
+	if (dscale < 0)
+	{
+		if (packed != nullptr && packed != raw_vl)
+			pfree(packed);
+		return false;
+	}
+	if (dscale > 18)
+	{
+		if (!allow_bounded_scale_round)
+		{
+			if (packed != nullptr && packed != raw_vl)
+				pfree(packed);
+			return false;
+		}
+		Datum rounded = DirectFunctionCall2(
+			numeric_round, PointerGetDatum(packed), Int32GetDatum(18));
+		struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+		struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw)
+			? pg_detoast_datum_packed(r_raw)
+			: r_raw;
+		yaap::core::NumericWideInt wide_val = 0;
+		const bool fits = TryFastNumericToScaledWideInt(
+			PointerGetDatum(r_packed), 18, &wide_val);
+		if (r_packed != nullptr && r_packed != r_raw)
+			pfree(r_packed);
+		if (r_raw != nullptr && r_raw != packed && r_raw != raw_vl)
+			pfree(r_raw);
+		if (packed != nullptr && packed != raw_vl)
+			pfree(packed);
+		return fits;
+	}
+	const int eff_scale = std::max(yaap::core::kDefaultNumericScale, dscale);
+	yaap::core::NumericWideInt wide_val = 0;
+	const bool fits = TryFastNumericToScaledWideInt(PointerGetDatum(packed), eff_scale, &wide_val);
+	if (packed != nullptr && packed != raw_vl)
+		pfree(packed);
+	return fits;
+}
+
 ::Node *
 FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fits_128)
 {
@@ -260,7 +330,7 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		{
 			const Const *con = reinterpret_cast<const Const *>(folded);
 			if (!con->constisnull && is_numeric_or_numeric_domain(con->consttype) &&
-				!PgNumericDatumFits128Bit(con->constvalue, allow_scale_round))
+				!PgNumericDatumFits128BitInPgTry(con->constvalue, allow_scale_round))
 			{
 				fits_128 = false;
 			}
@@ -578,7 +648,7 @@ IsPrefixSliceFunc(Oid funcid, ::List *args)
 	if (args == nullptr || list_length(args) != 3)
 		return false;
 	::Node *str_arg = static_cast<::Node *>(list_nth(args, 0));
-	const Oid arg0_oid = exprType(str_arg);
+	const Oid arg0_oid = InvokePgKernelCall([str_arg]() { return exprType(str_arg); });
 	if (arg0_oid != TEXTOID && arg0_oid != VARCHAROID)
 		return false;
 	::Node *start_arg = static_cast<::Node *>(list_nth(args, 1));
@@ -957,9 +1027,20 @@ CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 	if (a0.id == LogicalTypeId::DECIMAL && a2.id == LogicalTypeId::DECIMAL)
 	{
 		const int8_t target_s = std::max(a0.scale, a2.scale);
-		const uint8_t target_p = (a0.precision > 18 || a2.precision > 18 || target_s > a0.scale)
-			? 38
-			: a0.precision;
+		const int a0_prec = (a0.precision > 0)
+			? static_cast<int>(a0.precision)
+			: ((a0.StoragePhysicalType() == yaap::core::PhysicalType::INT128) ? 38 : 18);
+		const int a2_prec = (a2.precision > 0)
+			? static_cast<int>(a2.precision)
+			: ((a2.StoragePhysicalType() == yaap::core::PhysicalType::INT128) ? 38 : 18);
+		const int needed_prec =
+			std::max(std::max(0, a0_prec - static_cast<int>(a0.scale)),
+					 std::max(0, a2_prec - static_cast<int>(a2.scale))) +
+			static_cast<int>(target_s);
+		const uint8_t target_p =
+			(a0.precision > 18 || a2.precision > 18 || target_s > 6 || needed_prec > 18)
+				? 38
+				: 18;
 		const LogicalType target = LogicalType::Decimal(target_p, target_s);
 		if (a0.physical_type != target.physical_type || a0.scale != target.scale || a0.precision != target.precision)
 			args[0] = FunctionBinder::MakeExplicitCast(std::move(args[0]), target, reg);
@@ -1646,7 +1727,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		else if (rhs_node != nullptr && IsA(rhs_node, ArrayExpr) &&
 				 !reinterpret_cast<ArrayExpr *>(rhs_node)->multidims &&
 				 list_length(reinterpret_cast<ArrayExpr *>(rhs_node)->elements) <= 64 &&
-				 !contain_volatile_functions(lhs_node))
+				 !InvokePgKernelCall([lhs_node]() { return contain_volatile_functions(lhs_node); }))
 		{
 			ArrayExpr *arr = reinterpret_cast<ArrayExpr *>(rhs_node);
 			elem_exprs.reserve(static_cast<size_t>(list_length(arr->elements)));
@@ -1667,7 +1748,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				 reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg != nullptr &&
 				 IsA(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg, ArrayExpr) &&
 				 !reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->multidims &&
-				 list_length(reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->elements) <= 64)
+				 list_length(reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg)->elements) <= 64 &&
+				 !InvokePgKernelCall([lhs_node]() { return contain_volatile_functions(lhs_node); }))
 		{
 			ArrayExpr *arr = reinterpret_cast<ArrayExpr *>(reinterpret_cast<ArrayCoerceExpr *>(rhs_node)->arg);
 			bool ok_const = true;
@@ -1850,7 +1932,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			if (test->arg == nullptr || !IsA(test->arg, RowExpr))
 				throw yaap::UnsupportedQueryException("Unsupported non-RowExpr row-level NullTest");
 			RowExpr *row = reinterpret_cast<RowExpr *>(test->arg);
-			if (contain_volatile_functions(reinterpret_cast<::Node *>(row)))
+			if (InvokePgKernelCall([row]() {
+					return contain_volatile_functions(reinterpret_cast<::Node *>(row));
+				}))
 				throw yaap::UnsupportedQueryException("Unsupported volatile expression in row-level NullTest");
 			const int n = list_length(row->args);
 			if (n == 0)
@@ -1862,7 +1946,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			foreach(lc, row->args)
 			{
 				::Node *field = static_cast<::Node *>(lfirst(lc));
-				if (field == nullptr || IsA(field, RowExpr) || type_is_rowtype(exprType(field)))
+				if (field == nullptr || IsA(field, RowExpr) ||
+					InvokePgKernelCall([field]() { return type_is_rowtype(exprType(field)); }))
 					throw yaap::UnsupportedQueryException("Unsupported nested composite field in row NullTest");
 				auto bound_field = BindExpression(field);
 				if (!bound_field)
@@ -2060,7 +2145,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			list_length(rc->opfamilies) != n ||
 			list_length(rc->inputcollids) != n)
 			throw yaap::UnsupportedQueryException("Malformed RowCompareExpr argument lists");
-		if (contain_volatile_functions(reinterpret_cast<::Node *>(rc)))
+		if (InvokePgKernelCall([rc]() {
+				return contain_volatile_functions(reinterpret_cast<::Node *>(rc));
+			}))
 			throw yaap::UnsupportedQueryException("Unsupported volatile expression in RowCompareExpr");
 
 		std::vector<RowComparePairMeta> pairs;
@@ -2881,8 +2968,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				ParamExternData pdata_buf;
 				const ParamExternData *prm = nullptr;
 				if (bound_params_->paramFetch != nullptr)
-					prm = bound_params_->paramFetch(
-						bound_params_, param->paramid, true, &pdata_buf);
+				{
+					prm = InvokePgKernelCall([&]() {
+						return bound_params_->paramFetch(
+							bound_params_, param->paramid, true, &pdata_buf);
+					});
+				}
 				else
 					prm = &bound_params_->params[param->paramid - 1];
 				if (prm != nullptr &&

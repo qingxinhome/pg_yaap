@@ -437,9 +437,9 @@ ColumnVector::Slice(const ColumnVector &source,
 		/* Compose nested dictionary selection into a single flat index table. */
 		const uint16_t *__restrict inner = source.sel_buf_.as<const uint16_t>();
 		const uint16_t *__restrict outer = sel_buffer.as<const uint16_t>();
-		BufferPtr composed = EnsurePool().AllocateSelection(capacity_);
-		uint16_t *__restrict dst = composed.as<uint16_t>();
 		const uint16_t n = std::min<uint16_t>(sel_count, capacity_);
+		BufferPtr composed = EnsurePool().AllocateSelection(std::max<uint16_t>(1u, n));
+		uint16_t *__restrict dst = composed.as<uint16_t>();
 		for (uint16_t i = 0; i < n; ++i)
 			dst[i] = inner[outer[i]];
 
@@ -491,8 +491,8 @@ ColumnVector::Slice(const ColumnVector &source,
 		Reference(source);
 		return;
 	}
-	BufferPtr sb = EnsurePool().AllocateSelection(capacity_);
 	const uint16_t n = std::min<uint16_t>(sel_count, capacity_);
+	BufferPtr sb = EnsurePool().AllocateSelection(std::max<uint16_t>(1u, n));
 	if (n > 0 && indices != nullptr)
 		std::memcpy(sb.as<uint16_t>(), indices, static_cast<size_t>(n) * sizeof(uint16_t));
 	Slice(source, sb, n, dict_domain_size);
@@ -822,7 +822,8 @@ ColumnVector::CompactSelection(const uint16_t *sids,
 	{
 		if (is_identity_prefix || !sel_buf_)
 			return;
-		if (sel_buf_.IsUnique())
+		const uint32_t req_bytes = static_cast<uint32_t>(selected) * sizeof(uint16_t);
+		if (sel_buf_.IsUnique() && sel_buf_->capacity_bytes >= req_bytes)
 		{
 			uint16_t *idx = sel_buf_.as<uint16_t>();
 			if (monotonic)
@@ -833,7 +834,7 @@ ColumnVector::CompactSelection(const uint16_t *sids,
 		else
 		{
 			const uint16_t *old_idx = sel_buf_.as<const uint16_t>();
-			BufferPtr fresh_sel = EnsurePool().AllocateSelection(capacity_);
+			BufferPtr fresh_sel = EnsurePool().AllocateSelection(std::max<uint16_t>(1u, selected));
 			GatherDictionaryValues(old_idx, sids, fresh_sel.as<uint16_t>(), selected);
 			sel_buf_ = std::move(fresh_sel);
 		}

@@ -827,17 +827,10 @@ struct DecimalFlatReader {
 /*
  * DECIMAL + - * / % on plain scaled integers, in the 128-bit bank.
  */
-#if defined(__SIZEOF_INT128__)
 #define YAAP_DEC_ADD_CHECKED(a, b, out) (__builtin_add_overflow((a), (b), &(out)))
 #define YAAP_DEC_SUB_CHECKED(a, b, out) (__builtin_sub_overflow((a), (b), &(out)))
 #define YAAP_DEC_MUL_CHECKED(a, b, out) (__builtin_mul_overflow((a), (b), &(out)))
-#else
-#define YAAP_DEC_ADD_CHECKED(a, b, out) ((out) = (a) + (b), false)
-#define YAAP_DEC_SUB_CHECKED(a, b, out) ((out) = (a) - (b), false)
-#define YAAP_DEC_MUL_CHECKED(a, b, out) ((out) = (a) * (b), false)
-#endif
 
-#if defined(__SIZEOF_INT128__)
 /*
  * Quotient and remainder of (value * 10^exp) / divisor, truncated toward zero,
  * for 0 <= exp <= 38 and divisor != 0.  PostgreSQL's NUMERIC division scales
@@ -933,7 +926,6 @@ DecimalScaledDiv(NumericWideInt value, int exp, NumericWideInt divisor)
 		ThrowDecOverflow128();
 	return {q, tail.r};
 }
-#endif
 
 /* value * 10^up in the 128-bit bank: a product beyond it raises instead of
  * wrapping (an operand brought to the scale of the result can be just as large
@@ -947,7 +939,6 @@ RescaleDecimalUpChecked(NumericWideInt value, int up)
 	return res;
 }
 
-#if defined(__SIZEOF_INT128__)
 /*
  * The divisions whose dividend l * 10^factor_exp cannot be formed as a plain
  * product.  Out of line on purpose: with this code inside, the finite
@@ -961,7 +952,6 @@ DecimalDivSlow(NumericWideInt l, NumericWideInt r, int factor_exp)
 		return DecimalScaledDiv(l, factor_exp, r).q;
 	return DecimalScaledDiv(l, 0, RescaleDecimalUpChecked(r, -factor_exp)).q;
 }
-#endif
 
 template <ArithOp Op>
 inline NumericWideInt
@@ -1004,17 +994,11 @@ DecimalBinOpEvalFiniteRaw(NumericWideInt l, NumericWideInt r, int lhs_scale, int
 		if (YAAP_UNLIKELY(r == WideIntFromInt64(0)))
 			ThrowCoreEvalError(CoreErrorCode::DIVISION_BY_ZERO, "division by zero");
 		const int factor_exp = out_scale + rhs_scale - lhs_scale;
-#if defined(__SIZEOF_INT128__)
 		/* (l * 10^factor_exp) / r as it always was when that product cannot
 		 * overflow: a 64-bit magnitude times at most 10^18 fits the bank. */
 		if (factor_exp >= 0 && WideIntFitsInt64(l) && factor_exp <= 18)
 			return WideIntMul(l, Pow10WideSmall(factor_exp)) / r;
 		return DecimalDivSlow(l, r, factor_exp);
-#else
-		if (factor_exp >= 0)
-			return RescaleWideIntUp(l, factor_exp) / r;
-		return l / RescaleWideIntUp(r, -factor_exp);
-#endif
 	}
 	else
 	{
@@ -1470,7 +1454,6 @@ DecimalBinaryFnFast(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &st
 				}
 			}
 		}
-#if defined(__SIZEOF_INT128__)
 		else if (dense && out_is_128 && exact_aligned)
 		{
 			NumericWideInt *__restrict out_ptr = arena.EnsureInt128Slot(step.out.slot);
@@ -1562,7 +1545,6 @@ DecimalBinaryFnFast(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &st
 				}
 			}
 		}
-#endif
 	}
 
 	DecimalBinaryFnRows<Op, false>(ctx, batch, step, program);

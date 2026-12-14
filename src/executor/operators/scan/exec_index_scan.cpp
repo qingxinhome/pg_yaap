@@ -564,8 +564,7 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 			{
 				if (local.filter_chunk == nullptr)
 				{
-					local.filter_chunk = std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(
-						new DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>());
+					local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
 				}
 			}
 
@@ -874,8 +873,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 			{
 				if (local.filter_chunk == nullptr)
 				{
-					local.filter_chunk = std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(
-						new DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>());
+					local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
 				}
 				if (!local.residual_eval.initialized)
 					local.residual_eval.Init(parent_mcxt, residual_filter_program_);

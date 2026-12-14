@@ -537,6 +537,10 @@ std::string CanonicalSingleGetFilterKey(const Expression* expr, size_t get_table
         }
         case ExpressionType::BOUND_FUNCTION: {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic) {
+                ok = false;
+                return {};
+            }
             ss << "F:" << fn->function_name << ":" << fn->bound_fn.kernel_hash << ":"
                << fn->bound_fn.bind_data.Hash() << ":" << fn->winref << ":" << fn->return_type.ToString() << "(";
             for (size_t i = 0; i < fn->children.size(); ++i) {
@@ -571,6 +575,10 @@ std::string CanonicalSingleGetFilterKey(const Expression* expr, size_t get_table
         }
         case ExpressionType::BOUND_CAST: {
             const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic) {
+                ok = false;
+                return {};
+            }
             ss << "CAST:" << cast->return_type.ToString() << ":" << cast->bound_fn.kernel_hash << "("
                << CanonicalSingleGetFilterKey(cast->child.get(), get_table_index, ok) << ")";
             if (!ok) return {};
@@ -1596,6 +1604,10 @@ std::string CanonicalizeExpr(const Expression* expr,
         }
         case ExpressionType::BOUND_FUNCTION: {
             const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic) {
+                ok = false;
+                return {};
+            }
             std::vector<std::string> args;
             args.reserve(fn->children.size());
             for (const auto& ch : fn->children) {
@@ -1642,6 +1654,10 @@ std::string CanonicalizeExpr(const Expression* expr,
         }
         case ExpressionType::BOUND_CAST: {
             const auto* cast = static_cast<const BoundCastExpression*>(expr);
+            if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic) {
+                ok = false;
+                return {};
+            }
             ss << "CAST:" << cast->return_type.ToString() << ":" << cast->bound_fn.kernel_hash << "("
                << CanonicalizeExpr(cast->child.get(), table_to_canon, ok) << ")";
             if (!ok) return {};

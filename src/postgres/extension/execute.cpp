@@ -142,18 +142,10 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			}
 		}
 
-		if (compiled_plan.empty())
-		{
-			MemoryContextSwitchTo(old_context);
-			pg_yaap::pipeline::DestroyRuntimeDsm(state);
-			ereport(ERROR,
-					(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
-		}
-
-		auto *holder = new pg_yaap::QueryCompiledPlanHolder(std::move(compiled_plan));
+		auto holder = std::make_unique<pg_yaap::QueryCompiledPlanHolder>(std::move(compiled_plan));
 		MemoryContextSwitchTo(old_context);
 		state->plan_mode = PG_YAAP_PLAN_PIPELINE;
-		state->parallel_plan = static_cast<void *>(holder);
+		state->parallel_plan = static_cast<void *>(holder.release());
 		return true;
 	});
 }

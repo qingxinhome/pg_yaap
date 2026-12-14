@@ -33,6 +33,10 @@ struct JoinOrderJoinCondition {
     int join_type = 0;
     bool invert_result = false;
     bool from_residual_predicate = false;
+    bool preserve_join_sides = false;
+    uint32_t semi_group_id = 0;
+    size_t semi_inner_rel_idx = SIZE_MAX;
+    std::set<size_t> semi_outer_tables;
 };
 
 enum class OptimizerPass {
@@ -198,6 +202,7 @@ private:
 
     const StatsProvider *stats_provider_ = nullptr;
     std::map<uint64_t, RelationStats> dp_stats_;
+    uint32_t next_semi_group_id_ = 0;
 };
 
 // Runs the logical optimizer stage after planner normalization.

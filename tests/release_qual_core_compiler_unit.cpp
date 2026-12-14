@@ -1388,6 +1388,579 @@ TestClickHousePrewhereAndDictionaryDomainOptimizations()
 	}
 }
 
+static void
+TestKernelReviewOptimizerFixes()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	class AsymmetricStats final : public yaap::StatsProvider {
+	public:
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+		{
+			size_t card = 1000;
+			if (get.table_name == "big_a")
+				card = 100000;
+			else if (get.table_name == "tiny_b")
+				card = 10;
+			else if (get.table_name == "mid_c")
+				card = 500;
+			out.cardinality = card;
+			out.stats_initialized = true;
+			out.table_name = get.table_name;
+			for (size_t i = 0; i < get.output_names.size(); ++i)
+			{
+				yaap::ColumnStats cs{};
+				cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
+				cs.base_cardinality = card;
+				cs.base_table_index = get.table_index.index;
+				cs.has_stats = true;
+				cs.has_catalog_stats = true;
+				cs.distinct.distinct_count = std::min<size_t>(card, 80);
+				cs.base_distinct_count = cs.distinct.distinct_count;
+				out.column_distinct_count.push_back(cs.distinct);
+				out.column_names.push_back(get.output_names[i]);
+				out.column_stats[yaap::MakeColumnBindingKey(cs.binding)] = cs;
+			}
+			return true;
+		}
+		double EstimateComparisonSelectivity(
+			const yaap::ColumnStats &, const yaap::BoundConstantExpression *, const std::string &) const override
+		{
+			return 0.1;
+		}
+		double EstimateCombinedSelectivity(
+			const yaap::ColumnStats &, const std::vector<yaap::ColumnFilterConstraint> &) const override
+		{
+			return -1.0;
+		}
+	};
+
+	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 5000u + tid, name);
+		for (size_t c = 0; c < ncols; ++c)
+		{
+			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
+			g->output_types.push_back(yaap::ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(yaap::ProjectionIndex{c});
+		}
+		return g;
+	};
+
+	auto make_native_cmp = [&](const char *op,
+							   CmpKind kind,
+							   size_t l_tid, size_t l_col, const char *l_tname,
+							   size_t r_tid, size_t r_col, const char *r_tname) {
+		bool found = false;
+		BoundFunction bf = freg.ResolveOverload(
+			op,
+			{LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(),
+			KernelBindData::Cmp(kind),
+			&found);
+		assert(found && bf.IsValid());
+		auto fn = std::make_unique<yaap::BoundFunctionExpression>(op, std::move(bf), LogicalType::Boolean());
+		fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{l_tid}, yaap::ProjectionIndex{l_col}},
+			l_tname, "c", LogicalType::Integer()));
+		fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{r_tid}, yaap::ProjectionIndex{r_col}},
+			r_tname, "c", LogicalType::Integer()));
+		return fn;
+	};
+
+	/* 1. Reversed SEMI/ANTI (`|tiny_b| = 10 < |big_a| = 100000`) with reversed operand order
+	 *    (`b.k = a.k AND b.d > a.d` and `a.k = b.k AND a.d < b.d`) + non-invertible `like`:
+	 *    - Outer child (`children[0]`) MUST remain `big_a` (table 1), inner (`children[1]`) `tiny_b` (table 2)
+	 *    - `b.d > a.d` oriented to `(a, b)` MUST flip to `a.d < b.d` with `CmpKind::LT`
+	 *    - `a.d < b.d` MUST remain `a.d < b.d` with `CmpKind::LT`
+	 *    - Non-invertible `like(b.s, a.s)` MUST NOT swap operands! */
+	{
+		auto a = make_int_get(1, "big_a", 2);
+		auto b = make_int_get(2, "tiny_b", 2);
+		auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+		semi->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 2, 0, "tiny_b", 1, 0, "big_a"));
+		semi->conditions.push_back(make_native_cmp(">", CmpKind::GT, 2, 1, "tiny_b", 1, 1, "big_a"));
+
+		BoundFunction bf_like = freg.ResolveOverload(
+			"like", {LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Boolean());
+		assert(bf_like.IsValid());
+		auto like_fn = std::make_unique<yaap::BoundFunctionExpression>("like", bf_like, LogicalType::Boolean());
+		like_fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{1}},
+			"tiny_b", "s", LogicalType::Varchar()));
+		like_fn->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+			"big_a", "s", LogicalType::Varchar()));
+		semi->conditions.push_back(std::move(like_fn));
+
+		semi->children.push_back(std::move(a));
+		semi->children.push_back(std::move(b));
+
+		AsymmetricStats stats;
+		yaap::CardinalityEstimator ce(&stats);
+		auto plan = ce.Optimize(std::move(semi));
+		yaap::JoinOrderOptimizer joo(&stats);
+		plan = joo.Optimize(std::move(plan));
+		assert(plan != nullptr && plan->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *out_semi = static_cast<const yaap::LogicalComparisonJoin *>(plan.get());
+		assert(out_semi->join_type == yaap::JOIN_SEMI);
+		assert(out_semi->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(out_semi->children[1]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(static_cast<const yaap::LogicalGet *>(out_semi->children[0].get())->table_index.index == 1);
+		assert(static_cast<const yaap::LogicalGet *>(out_semi->children[1].get())->table_index.index == 2);
+		assert(out_semi->conditions.size() == 3);
+
+		bool saw_flipped_lt = false;
+		bool saw_preserved_like = false;
+		for (const auto &cond : out_semi->conditions)
+		{
+			assert(cond->type == yaap::ExpressionType::BOUND_FUNCTION);
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(cond.get());
+			const auto *lref = static_cast<const yaap::BoundColumnRefExpression *>(fn->children[0].get());
+			const auto *rref = static_cast<const yaap::BoundColumnRefExpression *>(fn->children[1].get());
+			if (fn->function_name == "<")
+			{
+				assert(lref->binding.table_index.index == 1 && rref->binding.table_index.index == 2);
+				assert(fn->bound_fn.bind_data.kind == BindDataKind::CMP &&
+				       fn->bound_fn.bind_data.AsCmpKind() == CmpKind::LT);
+				saw_flipped_lt = true;
+			}
+			else if (fn->function_name == "like")
+			{
+				/* Non-invertible `like(tiny_b, big_a)` must keep its exact operand order! */
+				assert(lref->binding.table_index.index == 2 && rref->binding.table_index.index == 1);
+				saw_preserved_like = true;
+			}
+			else if (fn->function_name == "=")
+			{
+				assert(lref->binding.table_index.index == 1 && rref->binding.table_index.index == 2);
+			}
+		}
+		assert(saw_flipped_lt && saw_preserved_like);
+	}
+
+	/* 2. Multi-outer-table SEMI hyperedge (both connected `A ⋈ C` and disconnected `A x C`):
+	 *    `EXISTS (SELECT 1 FROM tiny_b WHERE big_a.c0 = tiny_b.c0 AND mid_c.c0 = tiny_b.c1)`
+	 *    must preserve all SEMI predicates on `JOIN_SEMI` without dropping or leaking inner refs. */
+	for (bool connect_ac : {true, false})
+	{
+		auto a = make_int_get(1, "big_a", 2);
+		auto c = make_int_get(3, "mid_c", 2);
+		std::unique_ptr<yaap::LogicalOperator> outer;
+		if (connect_ac)
+		{
+			auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			ij->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 1, "big_a", 3, 1, "mid_c"));
+			ij->children.push_back(std::move(a));
+			ij->children.push_back(std::move(c));
+			outer = std::move(ij);
+		}
+		else
+		{
+			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+			cp->children.push_back(std::move(a));
+			cp->children.push_back(std::move(c));
+			outer = std::move(cp);
+		}
+		auto b = make_int_get(2, "tiny_b", 2);
+		auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+		semi->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 0, "big_a", 2, 0, "tiny_b"));
+		semi->conditions.push_back(make_native_cmp("<=", CmpKind::LE, 3, 0, "mid_c", 2, 1, "tiny_b"));
+		semi->children.push_back(std::move(outer));
+		semi->children.push_back(std::move(b));
+
+		AsymmetricStats stats;
+		yaap::CardinalityEstimator ce(&stats);
+		auto plan = ce.Optimize(std::move(semi));
+		yaap::JoinOrderOptimizer joo(&stats);
+		plan = joo.Optimize(std::move(plan));
+		assert(plan != nullptr);
+		assert(plan->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *top_semi = static_cast<const yaap::LogicalComparisonJoin *>(plan.get());
+		assert(top_semi->join_type == yaap::JOIN_SEMI);
+		assert(top_semi->conditions.size() == 2);
+		assert(top_semi->children[1]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(static_cast<const yaap::LogicalGet *>(top_semi->children[1].get())->table_index.index == 2);
+	}
+
+	/* 3. Exact DPhyp > 12 relations (16-table chain join <= kExactDpMaxRelations = 24) */
+	{
+		constexpr size_t kNumTables = 16;
+		std::unique_ptr<yaap::LogicalOperator> cur = make_int_get(1, "t1", 2);
+		for (size_t i = 2; i <= kNumTables; ++i)
+		{
+			const std::string tname = "t" + std::to_string(i);
+			auto nxt = make_int_get(i, tname.c_str(), 2);
+			auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			ij->conditions.push_back(make_native_cmp("=", CmpKind::EQ, i - 1, 1, "prev", i, 0, tname.c_str()));
+			ij->children.push_back(std::move(cur));
+			ij->children.push_back(std::move(nxt));
+			cur = std::move(ij);
+		}
+		AsymmetricStats stats;
+		yaap::CardinalityEstimator ce(&stats);
+		cur = ce.Optimize(std::move(cur));
+		yaap::JoinOrderOptimizer joo(&stats);
+		cur = joo.Optimize(std::move(cur));
+		assert(cur != nullptr);
+
+		size_t leaf_gets = 0;
+		std::vector<const yaap::LogicalOperator *> st{cur.get()};
+		while (!st.empty())
+		{
+			const auto *n = st.back();
+			st.pop_back();
+			if (n->type == yaap::LogicalOperatorType::LOGICAL_GET)
+				++leaf_gets;
+			for (const auto &ch : n->children)
+				st.push_back(ch.get());
+		}
+		assert(leaf_gets == kNumTables);
+	}
+
+	/* 4. Unified SEMI vs ANTI cardinality across CardinalityEstimator and JoinOrderOptimizer */
+	{
+		auto build_sa = [&](int jtype) {
+			auto a = make_int_get(1, "big_a", 1);
+			auto b = make_int_get(2, "tiny_b", 1);
+			auto j = std::make_unique<yaap::LogicalComparisonJoin>(jtype);
+			j->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 1, 0, "big_a", 2, 0, "tiny_b"));
+			j->children.push_back(std::move(a));
+			j->children.push_back(std::move(b));
+			return j;
+		};
+		AsymmetricStats stats;
+		yaap::CardinalityEstimator ce(&stats);
+		yaap::JoinOrderOptimizer joo(&stats);
+
+		auto semi_ce = ce.Optimize(build_sa(yaap::JOIN_SEMI));
+		const size_t semi_ce_card = semi_ce->estimated_cardinality;
+		auto semi_joo = joo.Optimize(std::move(semi_ce));
+		assert(semi_joo->estimated_cardinality == semi_ce_card);
+
+		auto anti_ce = ce.Optimize(build_sa(yaap::JOIN_ANTI));
+		const size_t anti_ce_card = anti_ce->estimated_cardinality;
+		auto anti_joo = joo.Optimize(std::move(anti_ce));
+		assert(anti_joo->estimated_cardinality == anti_ce_card);
+		assert(semi_ce_card + anti_ce_card == 100000);
+	}
+
+	/* 5. CSE deterministic guard: non-deterministic functions (e.g. random()) must NOT be deduplicated into a CTE */
+	{
+		auto build_self_join_with_filter = [&](bool is_deterministic) {
+			BoundFunction volatile_fn = freg.MakeNativeBoundFunction(
+				NativeKernelId::kAddI32Checked, "custom_fn",
+				{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+			volatile_fn.properties.deterministic = is_deterministic;
+
+			auto make_branch = [&](size_t tid, size_t agg_g, size_t agg_a) {
+				auto g = make_int_get(tid, "big_a", 2);
+				g->relid = 5001u;
+				g->estimated_cardinality = 50000;
+				auto call = std::make_unique<yaap::BoundFunctionExpression>(
+					"custom_fn", volatile_fn, LogicalType::Integer());
+				call->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{tid}, yaap::ProjectionIndex{0}},
+					"big_a", "c0", LogicalType::Integer()));
+				call->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+					Value::Integer(1, "1")));
+				g->filters.push_back(yaap::MakeBoundComparison(
+					">", std::move(call),
+					std::make_unique<yaap::BoundConstantExpression>(Value::Integer(10, "10"))));
+
+				auto agg = std::make_unique<yaap::LogicalAggregate>(
+					yaap::TableIndex{agg_g}, yaap::TableIndex{agg_a});
+				agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+					yaap::ColumnBinding{yaap::TableIndex{tid}, yaap::ProjectionIndex{1}},
+					"big_a", "c1", LogicalType::Integer()));
+				agg->estimated_cardinality = 100;
+				agg->children.push_back(std::move(g));
+				return agg;
+			};
+
+			auto left = make_branch(1, 10, 11);
+			auto right = make_branch(2, 20, 21);
+			auto ij = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+			ij->conditions.push_back(make_native_cmp("=", CmpKind::EQ, 10, 0, "g1", 20, 0, "g2"));
+			ij->children.push_back(std::move(left));
+			ij->children.push_back(std::move(right));
+			return ij;
+		};
+
+		yaap::CommonSubplanElimination cse;
+		auto det_out = cse.Optimize(build_self_join_with_filter(/*is_deterministic=*/true));
+		assert(det_out != nullptr && det_out->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+
+		auto nondet_out = cse.Optimize(build_self_join_with_filter(/*is_deterministic=*/false));
+		assert(nondet_out != nullptr && nondet_out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+	}
+}
+
+static void
+TestCrossScaleDecimalComparisonNoOverflowAndSliceCapacity()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	/* 1. RescaleWideIntUp throws std::overflow_error instead of silent 128-bit wraparound */
+	{
+		bool threw = false;
+		try {
+			(void) RescaleWideIntUp(Pow10WideInt(20), 30);
+		} catch (const std::overflow_error &) {
+			threw = true;
+		}
+		assert(threw);
+
+		/* Exact wraparound collision craft: find `a` (scale 0) and `b` (scale 20) where
+		 * unchecked 128-bit `(a * 10^20)` wraps mod 2^128 to a negative or small positive value!
+		 * Specifically, `a = 2 * 10^18` (~2^60.8): `a * 10^20 = 2 * 10^38 > 2^127 - 1`
+		 * wraps into a NEGATIVE signed __int128! Previously `2e18 > 0.5` evaluated to FALSE,
+		 * and `(2e18 * 10^20 wrapped) == b` evaluated to TRUE for a negative `b`! */
+		const NumericWideInt a_pos = WideIntFromInt64(2000000000000000000LL); /* 2 * 10^18, scale 0 */
+		const unsigned __int128 wrapped_bits =
+			static_cast<unsigned __int128>(a_pos) * static_cast<unsigned __int128>(Pow10WideInt(20));
+		const NumericWideInt colliding_neg_b = static_cast<NumericWideInt>(wrapped_bits);
+		assert(colliding_neg_b < 0); /* Confirms unchecked 128-bit mul wrapped to negative! */
+
+		assert(CompareScaledDecimalWide(a_pos, 0, colliding_neg_b, 20) > 0);
+		assert(CompareScaledDecimalWide(colliding_neg_b, 20, a_pos, 0) < 0);
+		assert(CompareScaledDecimalWide(-a_pos, 0, WideIntFromInt64(5), 38) < 0);
+		assert(CompareScaledDecimalWide(Pow10WideInt(37), 0, Pow10WideInt(37), 38) > 0);
+	}
+
+	/* 2. End-to-end DecimalCmpKernelFn, DecimalCmpSelectFn, and NULLIF across NUMERIC(38,0) vs NUMERIC(38,38)
+	 *    and BIGINT/DECIMAL(19,0) vs NUMERIC(38,20) */
+	{
+		const LogicalType dec38_0 = LogicalType::Decimal(38, 0);
+		const LogicalType dec38_20 = LogicalType::Decimal(38, 20);
+		const LogicalType dec38_38 = LogicalType::Decimal(38, 38);
+
+		DataChunk<kDefaultChunkCapacity> chunk;
+		chunk.count = 4;
+		const NumericWideInt a_wrap = WideIntFromInt64(2000000000000000000LL); /* 2e18 */
+		const NumericWideInt b_collision = static_cast<NumericWideInt>(
+			static_cast<unsigned __int128>(a_wrap) * static_cast<unsigned __int128>(Pow10WideInt(20)));
+
+		/* col 0: DECIMAL(38, 0) = [2e18, -9e37, 0, 5]
+		 * col 1: DECIMAL(38, 20) = [b_collision (<0!), 1, 0, 5 * 10^20] */
+		chunk.int128_col(0)[0] = a_wrap;
+		chunk.int128_col(0)[1] = -WideIntFromInt64(9) * Pow10WideInt(37);
+		chunk.int128_col(0)[2] = 0;
+		chunk.int128_col(0)[3] = WideIntFromInt64(5);
+
+		chunk.int128_col(1)[0] = b_collision;
+		chunk.int128_col(1)[1] = WideIntFromInt64(1);
+		chunk.int128_col(1)[2] = 0;
+		chunk.int128_col(1)[3] = WideIntFromInt64(5) * Pow10WideInt(20);
+
+		/* col 2: DECIMAL(38, 38) = [5 * 10^37 (=0.5), -5 * 10^37 (=-0.5), 0, 1] */
+		chunk.int128_col(2)[0] = WideIntFromInt64(5) * Pow10WideInt(37);
+		chunk.int128_col(2)[1] = -WideIntFromInt64(5) * Pow10WideInt(37);
+		chunk.int128_col(2)[2] = 0;
+		chunk.int128_col(2)[3] = WideIntFromInt64(1);
+
+		ExprProgram prog;
+		const uint16_t f_eq20 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpDec, "=", {dec38_0, dec38_20}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::EQ)));
+		const uint16_t f_gt20 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpDec, ">", {dec38_0, dec38_20}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::GT)));
+		const uint16_t f_lt38 = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpDec, "<", {dec38_0, dec38_38}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::LT)));
+		const uint16_t f_nullif = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kNullIf, "nullif", {dec38_0, dec38_20}, dec38_0));
+
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = f_eq20;
+			s.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+			s.out = MakeStepOperand(3, LogicalType::Boolean());
+			std::vector<StepOperand> args{MakeStepOperand(0, dec38_0), MakeStepOperand(1, dec38_20)};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = f_gt20;
+			s.bind_data = KernelBindData::Cmp(CmpKind::GT);
+			s.out = MakeStepOperand(4, LogicalType::Boolean());
+			std::vector<StepOperand> args{MakeStepOperand(0, dec38_0), MakeStepOperand(1, dec38_20)};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = f_lt38;
+			s.bind_data = KernelBindData::Cmp(CmpKind::LT);
+			s.out = MakeStepOperand(5, LogicalType::Boolean());
+			std::vector<StepOperand> args{MakeStepOperand(0, dec38_0), MakeStepOperand(2, dec38_38)};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = f_nullif;
+			s.out = MakeStepOperand(6, dec38_0);
+			std::vector<StepOperand> args{MakeStepOperand(0, dec38_0), MakeStepOperand(1, dec38_20)};
+			prog.AppendStep(s, &args);
+		}
+		prog.exprs.push_back(BoundExprDesc{0, 4, 6, 0, 0});
+		prog.ResolveBindings();
+
+		ExprScratchBank scratch;
+		EvalBatchArena arena(chunk, &scratch);
+		EvalBatch batch{4, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		/* Row 0: 2e18 != b_collision (MUST NOT wrap-match!), 2e18 > b_collision, !(2e18 < 0.5) */
+		assert(chunk.get_uint8(3, 0) == 0u);
+		assert(chunk.get_uint8(4, 0) == 1u);
+		assert(chunk.get_uint8(5, 0) == 0u);
+		assert(!chunk.is_null(6, 0) && chunk.get_int128(6, 0) == a_wrap);
+
+		/* Row 1: -9e37 != 1e-20, !(-9e37 > 1e-20), -9e37 < -0.5 */
+		assert(chunk.get_uint8(3, 1) == 0u);
+		assert(chunk.get_uint8(4, 1) == 0u);
+		assert(chunk.get_uint8(5, 1) == 1u);
+
+		/* Row 2: 0 == 0 -> NULLIF returns NULL */
+		assert(chunk.get_uint8(3, 2) == 1u);
+		assert(chunk.get_uint8(4, 2) == 0u);
+		assert(chunk.get_uint8(5, 2) == 0u);
+		assert(chunk.is_null(6, 2));
+
+		/* Row 3: 5 == 5.00000000000000000000 -> NULLIF returns NULL; !(5 < 1e-38) */
+		assert(chunk.get_uint8(3, 3) == 1u);
+		assert(chunk.get_uint8(4, 3) == 0u);
+		assert(chunk.get_uint8(5, 3) == 0u);
+		assert(chunk.is_null(6, 3));
+
+		/* SelectFn path: col0 (DECIMAL(38,0)) > col2 (DECIMAL(38,38)) picks rows {0, 3} */
+		ExprProgram sel_prog;
+		const uint16_t f_gt38 = sel_prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpDec, ">", {dec38_0, dec38_38}, LogicalType::Boolean(),
+			KernelBindData::Cmp(CmpKind::GT)));
+		SerializedExprStep st{};
+		st.kind = StepKind::CALL_SCALAR;
+		st.func_binding_idx = f_gt38;
+		st.bind_data = KernelBindData::Cmp(CmpKind::GT);
+		st.out = MakeStepOperand(7, LogicalType::Boolean());
+		std::vector<StepOperand> sargs{MakeStepOperand(0, dec38_0), MakeStepOperand(2, dec38_38)};
+		sel_prog.AppendStep(st, &sargs);
+		sel_prog.exprs.push_back(BoundExprDesc{0, 1, 7, 0, 0});
+		sel_prog.ResolveBindings();
+
+		uint16_t sel_out[4]{};
+		const uint16_t sel_n = ExprExecutor::Select(ctx, batch, sel_prog, sel_out);
+		assert(sel_n == 2 && sel_out[0] == 0 && sel_out[1] == 3);
+	}
+
+	/* 3. DataChunk::Slice allocates bounded selection capacity rather than full CAPACITY */
+	{
+		DataChunk<kDefaultChunkCapacity> src;
+		src.count = 16;
+		for (uint16_t i = 0; i < 16; ++i)
+			src.int32_col(0)[i] = static_cast<int32_t>(i * 10);
+
+		DataChunk<kDefaultChunkCapacity> sliced;
+		const uint16_t sel[5] = {1, 3, 5, 7, 9};
+		sliced.Slice(src, sel, 5, 16);
+		assert(sliced.count == 5);
+		assert(sliced.col(0).is_dictionary());
+		assert(sliced.col(0).sel_buf().header() != nullptr);
+		assert(sliced.col(0).sel_buf().header()->capacity_bytes <
+		       kDefaultChunkCapacity * sizeof(uint16_t));
+		for (uint16_t i = 0; i < 5; ++i)
+			assert(sliced.get_int32(0, i) == static_cast<int32_t>((2 * i + 1) * 10));
+	}
+
+	/* 4. Cross-scale IN / NOT IN (>= 4 constants -> TryCompileInConstSet):
+	 *    - DECIMAL(38, 0) (`10^37`) IN (0.1, 0.2, 0.3, 0.4): `38 + 1 > 38` must NOT cast LHS to
+	 *      DECIMAL(38, 1) (which threw numeric overflow), falling back cleanly to overflow-free kCmpDec.
+	 *    - DECIMAL(18, 0) (`5 * 10^17`) and BIGINT (`9 * 10^18`) IN (0.01, 0.02, 0.03, 0.04):
+	 *      `needed_lhs_prec > 18` must promote InConstSet to 128-bit instead of overflowing 64-bit! */
+	{
+		const LogicalType dec38_0 = LogicalType::Decimal(38, 0);
+		const LogicalType dec18_0 = LogicalType::Decimal(18, 0);
+		const LogicalType dec18_2 = LogicalType::Decimal(18, 2);
+
+		ExprInputColumn in_d38{};
+		in_d38.chunk_slot = 0;
+		in_d38.storage_phys = PhysicalType::INT128;
+		in_d38.type = dec38_0;
+		in_d38.primary_binding = yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}};
+		in_d38.has_primary = true;
+
+		ExprInputColumn in_d18{};
+		in_d18.chunk_slot = 1;
+		in_d18.storage_phys = PhysicalType::INT64;
+		in_d18.type = dec18_0;
+		in_d18.primary_binding = yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}};
+		in_d18.has_primary = true;
+
+		ExprInputColumn in_bi{};
+		in_bi.chunk_slot = 2;
+		in_bi.storage_phys = PhysicalType::INT64;
+		in_bi.type = LogicalType::Bigint();
+		in_bi.primary_binding = yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{2}};
+		in_bi.has_primary = true;
+
+		const std::vector<ExprInputColumn> inputs{in_d38, in_d18, in_bi};
+
+		auto make_in_or = [&](const yaap::ColumnBinding &cb, const LogicalType &lhs_lt) {
+			auto disj = std::make_unique<yaap::BoundConjunctionExpression>(yaap::ConjunctionKind::OR);
+			for (int k = 1; k <= 4; ++k)
+			{
+				const BoundFunction bf = freg.MakeNativeBoundFunction(
+					NativeKernelId::kCmpDec, "=", {lhs_lt, dec18_2}, LogicalType::Boolean(),
+					KernelBindData::Cmp(CmpKind::EQ));
+				auto eq = std::make_unique<yaap::BoundFunctionExpression>("=", bf, LogicalType::Boolean());
+				eq->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(cb, "t", "c", lhs_lt));
+				eq->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+					Value::Decimal(k, 18, 2, "0.0" + std::to_string(k))));
+				disj->children.push_back(std::move(eq));
+			}
+			return disj;
+		};
+
+		auto in_d38_expr = make_in_or(in_d38.primary_binding, dec38_0);
+		auto in_d18_expr = make_in_or(in_d18.primary_binding, dec18_0);
+		auto in_bi_expr  = make_in_or(in_bi.primary_binding, LogicalType::Bigint());
+
+		ExprProgram prog;
+		uint16_t next_slot = 3;
+		ExprCompileResult r38{}, r18{}, rbi{};
+		assert(CompileExpr(in_d38_expr.get(), prog, next_slot, inputs, nullptr, r38));
+		assert(CompileExpr(in_d18_expr.get(), prog, next_slot, inputs, nullptr, r18));
+		assert(CompileExpr(in_bi_expr.get(),  prog, next_slot, inputs, nullptr, rbi));
+		prog.ResolveBindings();
+
+		DataChunk<kDefaultChunkCapacity> chunk;
+		chunk.count = 2;
+		chunk.int128_col(0)[0] = Pow10WideInt(37);
+		chunk.int128_col(0)[1] = 0;
+		chunk.int64_col(1)[0] = 500000000000000000LL; /* 5e17: * 100 = 5e19 > INT64_MAX! */
+		chunk.int64_col(1)[1] = 0;
+		chunk.int64_col(2)[0] = 9000000000000000000LL; /* 9e18: * 100 = 9e20 > INT64_MAX! */
+		chunk.int64_col(2)[1] = 0;
+
+		ExprScratchBank scratch;
+		scratch.ReserveSlots(prog.max_scratch_slots);
+		EvalBatchArena arena(chunk, &scratch);
+		EvalBatch batch{2, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		assert(!chunk.is_null(r38.slot, 0) && chunk.get_uint8(r38.slot, 0) == 0u);
+		assert(!chunk.is_null(r18.slot, 0) && chunk.get_uint8(r18.slot, 0) == 0u);
+		assert(!chunk.is_null(rbi.slot, 0) && chunk.get_uint8(rbi.slot, 0) == 0u);
+	}
+}
+
 }  // namespace
 
 int
@@ -1398,6 +1971,8 @@ main()
 	TestOptimizerRewriteInvariants();
 	TestAggregateCombinePartitionInvariance();
 	TestClickHousePrewhereAndDictionaryDomainOptimizations();
+	TestKernelReviewOptimizerFixes();
+	TestCrossScaleDecimalComparisonNoOverflowAndSliceCapacity();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

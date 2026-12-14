@@ -62,22 +62,13 @@ void RecomputeBinaryOperatorCardinality(LogicalOperator* plan, const StatsProvid
         if (join->join_type == JOIN_MARK) {
             estimated_cardinality = left_stats.cardinality;
         } else if (IsSemiOrAntiJoinType(join->join_type)) {
-            if (!join->conditions.empty()) {
-                std::vector<Expression*> conditions;
-                conditions.reserve(join->conditions.size());
-                for (auto& condition : join->conditions) {
-                    conditions.push_back(condition.get());
-                }
-                estimated_cardinality = std::min(
-                    left_stats.cardinality,
-                    statistics_helper.EstimateJoinCardinality(left_stats, right_stats, conditions));
-            } else {
-                estimated_cardinality = std::max<size_t>(
-                    1,
-                    static_cast<size_t>(std::ceil(
-                        static_cast<double>(left_stats.cardinality) *
-                        RelationStatisticsHelper::DEFAULT_SELECTIVITY)));
+            std::vector<Expression*> conditions;
+            conditions.reserve(join->conditions.size());
+            for (auto& condition : join->conditions) {
+                conditions.push_back(condition.get());
             }
+            estimated_cardinality = statistics_helper.EstimateSemiOrAntiJoinCardinality(
+                left_stats, right_stats, conditions, join->join_type == JOIN_ANTI);
         }
         if (join->join_type == JOIN_LEFT) {
             estimated_cardinality = std::max(estimated_cardinality, left_stats.cardinality);
@@ -160,12 +151,18 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
 				auto* conjunction = static_cast<BoundConjunctionExpression*>(expression.get());
 				if (conjunction->conjunction_kind == ConjunctionKind::AND) {
 					for (auto& child : conjunction->children) {
-						conditions.push_back({std::move(child), 0, 0, 0, JOIN_INNER, false, false});
+						JoinCondition jc;
+						jc.expression = std::move(child);
+						jc.join_type = JOIN_INNER;
+						conditions.push_back(std::move(jc));
 					}
 					continue;
 				}
 			}
-			conditions.push_back({std::move(expression), 0, 0, 0, JOIN_INNER, false, false});
+			JoinCondition jc;
+			jc.expression = std::move(expression);
+			jc.join_type = JOIN_INNER;
+			conditions.push_back(std::move(jc));
 		}
         ExtractJoinGraph(std::move(plan->children[0]), relations, conditions);
         return;
@@ -191,15 +188,81 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
                 plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
                 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
                 auto* join = static_cast<LogicalComparisonJoin*>(plan.get());
-                for (auto& condition : join->conditions) {
-					conditions.push_back({std::move(condition), 0, 0, 0, join->join_type, join->invert_result, false});
-    			}
-    		}
+                if (IsSemiOrAntiJoinType(join->join_type)) {
+                    /* SEMI/ANTI right child hides its output bindings from operators
+                     * above the join and is not associative with arbitrary outer
+                     * joins. Optimize the inner subtree as an atomic relation while
+                     * recording the true outer table scope so neither operand order
+                     * (e.g. `b.k = a.k`) nor multi-table outer predicates can invert
+                     * outer/inner sides or leak inner bindings above the SEMI/ANTI. */
+                    std::set<size_t> outer_tables;
+                    CollectOutputTables(plan->children[0].get(), outer_tables);
+                    auto inner_subplan = Rewrite(std::move(plan->children[1]));
+                    if (!inner_subplan) {
+                        return;
+                    }
+                    auto semi_conds = std::move(join->conditions);
+                    const int semi_join_type = join->join_type;
+                    const bool semi_invert = join->invert_result;
 
-    		ExtractJoinGraph(std::move(plan->children[0]), relations, conditions);
-    		ExtractJoinGraph(std::move(plan->children[1]), relations, conditions);
-    		return;
-    	}
+                    ExtractJoinGraph(std::move(plan->children[0]), relations, conditions);
+
+                    const size_t inner_rel_idx = relations.size();
+                    std::set<size_t> inner_output_tables;
+                    CollectOutputTables(inner_subplan.get(), inner_output_tables);
+                    RelationStatisticsHelper statistics_helper(stats_provider_);
+                    auto inner_stats = statistics_helper.Extract(*inner_subplan);
+                    relations.push_back({std::move(inner_subplan),
+                                         std::move(inner_output_tables),
+                                         0,
+                                         std::move(inner_stats)});
+                    relations.back().estimated_cardinality =
+                        relations.back().plan->estimated_cardinality;
+                    relations.back().stats.cardinality =
+                        relations.back().estimated_cardinality;
+
+                    const uint32_t gid = ++next_semi_group_id_;
+                    auto push_semi_cond = [&](auto&& self, std::unique_ptr<Expression> expr) -> void {
+                        if (!expr) {
+                            return;
+                        }
+                        if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+                            auto* conj = static_cast<BoundConjunctionExpression*>(expr.get());
+                            if (conj->conjunction_kind == ConjunctionKind::AND) {
+                                for (auto& ch : conj->children) {
+                                    self(self, std::move(ch));
+                                }
+                                return;
+                            }
+                        }
+                        JoinCondition jc;
+                        jc.expression = std::move(expr);
+                        jc.join_type = semi_join_type;
+                        jc.invert_result = semi_invert;
+                        jc.preserve_join_sides = true;
+                        jc.semi_group_id = gid;
+                        jc.semi_inner_rel_idx = inner_rel_idx;
+                        jc.semi_outer_tables = outer_tables;
+                        conditions.push_back(std::move(jc));
+                    };
+                    for (auto& condition : semi_conds) {
+                        push_semi_cond(push_semi_cond, std::move(condition));
+                    }
+                    return;
+                }
+                for (auto& condition : join->conditions) {
+                    JoinCondition jc;
+                    jc.expression = std::move(condition);
+                    jc.join_type = join->join_type;
+                    jc.invert_result = join->invert_result;
+                    conditions.push_back(std::move(jc));
+                }
+            }
+
+            ExtractJoinGraph(std::move(plan->children[0]), relations, conditions);
+            ExtractJoinGraph(std::move(plan->children[1]), relations, conditions);
+            return;
+        }
 
         for (auto& child : plan->children) {
             child = Rewrite(std::move(child));

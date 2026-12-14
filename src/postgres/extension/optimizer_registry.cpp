@@ -221,7 +221,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	{
 		if (pg_yaap_trace_hooks)
 		{
-			char msg_copy[512];
+			char msg_copy[2048];
 			std::snprintf(msg_copy, sizeof(msg_copy), "%s", e.what() != nullptr ? e.what() : "");
 			try
 			{
@@ -297,7 +297,7 @@ pg_yaap_try_build_optimizer_plan(Query *parse, ParamListInfo bound_params, void 
 		return false;
 
 	ErrorData *pg_edata = nullptr;
-	char error_buf[512];
+	char error_buf[2048];
 	error_buf[0] = '\0';
 	const auto outcome = pg_yaap::TryBuildOptimizerPlanCpp(
 		parse, bound_params, out_bundle, &pg_edata, error_buf, sizeof(error_buf));

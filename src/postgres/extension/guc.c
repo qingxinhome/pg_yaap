@@ -69,6 +69,22 @@ pg_yaap_check_global_memory_limit(int *newval, void **extra, GucSource source)
 }
 
 static void
+pg_yaap_assign_enabled(bool newval, void *extra)
+{
+	(void) extra;
+	if (newval != pg_yaap_enabled && IsTransactionState())
+		ResetPlanCache();
+}
+
+static void
+pg_yaap_assign_routing_mode(int newval, void *extra)
+{
+	(void) extra;
+	if (newval != pg_yaap_routing_mode && IsTransactionState())
+		ResetPlanCache();
+}
+
+static void
 pg_yaap_assign_numeric_mode(int newval, void *extra)
 {
 	(void) extra;
@@ -295,7 +311,7 @@ pg_yaap_register_gucs(void)
 							 PGC_USERSET,
 							 0,
 							 NULL,
-							 NULL,
+							 pg_yaap_assign_enabled,
 							 NULL);
 
 	DefineCustomEnumVariable("pg_yaap.routing_mode",
@@ -307,7 +323,7 @@ pg_yaap_register_gucs(void)
 							 PGC_USERSET,
 							 0,
 							 NULL,
-							 NULL,
+							 pg_yaap_assign_routing_mode,
 							 NULL);
 
 	DefineCustomIntVariable("pg_yaap.auto_routing_min_pages",

@@ -43,6 +43,9 @@ private:
     JoinOrderQueryGraphManager query_graph_manager_;
     JoinOrderCostModel cost_model_;
     std::map<uint64_t, std::unique_ptr<JoinOrderDPJoinNode>> plans_;
+    size_t exact_pairs_evaluated_ = 0;
+    bool exact_budget_exceeded_ = false;
+    bool in_exact_dp_ = false;
 };
 
 } // namespace yaap
