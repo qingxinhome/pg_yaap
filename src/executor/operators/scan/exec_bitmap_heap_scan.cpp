@@ -843,8 +843,7 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 			{
 				if (local.filter_chunk == nullptr)
 				{
-					local.filter_chunk = std::unique_ptr<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>(
-						new DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>());
+					local.filter_chunk = std::make_unique<DataChunk<PIPELINE_DEFAULT_CHUNK_SIZE>>();
 				}
 			}
 

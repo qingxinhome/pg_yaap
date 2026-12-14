@@ -888,7 +888,6 @@ InRangeDecimal(NumericWideInt val,
 		: 0;
 	const bool want_diff_le = (sub != less);
 
-#if defined(__SIZEOF_INT128__)
 	const __uint128_t diff = le_cmp
 		? (static_cast<__uint128_t>(base) - static_cast<__uint128_t>(val))
 		: (static_cast<__uint128_t>(val) - static_cast<__uint128_t>(base));
@@ -921,20 +920,6 @@ InRangeDecimal(NumericWideInt val,
 	if (r == 0)
 		return want_diff_le ? (diff <= q) : (diff >= q);
 	return want_diff_le ? (diff <= q) : (diff > q);
-#else
-	const NumericWideInt diff = le_cmp ? (base - val) : (val - base);
-	NumericWideInt u_off = off_wide;
-	const int vs = static_cast<int>(val_scale);
-	if (off_scale == vs)
-		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
-	if (off_scale < vs)
-	{
-		for (int s = 0; s < vs - off_scale; ++s)
-			u_off *= WideIntFromInt64(10);
-		return want_diff_le ? (diff <= u_off) : (diff >= u_off);
-	}
-	return want_diff_le ? (diff <= u_off) : (diff >= u_off);
-#endif
 }
 
 static inline bool

@@ -613,28 +613,28 @@ LeaderOutputSession::Startup()
 	row_context_ = AllocSetContextCreate(receiver_mcxt_,
 		"YAAP output row", ALLOCSET_SMALL_SIZES);
 
-	volatile bool pushed_snapshot = false;
-	if (snapshot_ != nullptr && !ActiveSnapshotSet())
+	bool pushed_snapshot = false;
+	if (snapshot_ != nullptr &&
+		!yaap::postgres::InvokePgKernelCall([]() { return ActiveSnapshotSet(); }))
 	{
-		PushActiveSnapshot(snapshot_);
+		yaap::postgres::InvokePgKernelCall([&]() { PushActiveSnapshot(snapshot_); });
 		pushed_snapshot = true;
 	}
-	PG_TRY();
+	try
 	{
-		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		yaap::postgres::InvokePgKernelCall([&]() {
 			dest_->rStartup(dest_, operation_, tupdesc_);
 		});
 	}
-	PG_CATCH();
+	catch (...)
 	{
 		if (pushed_snapshot)
-			PopActiveSnapshot();
+			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 		MemoryContextSwitchTo(caller_mcxt);
-		PG_RE_THROW();
+		throw;
 	}
-	PG_END_TRY();
 	if (pushed_snapshot)
-		PopActiveSnapshot();
+		yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 	MemoryContextSwitchTo(caller_mcxt);
 
 	started_ = true;
@@ -688,7 +688,6 @@ LeaderOutputSession::SignalReceiverDone()
 bool
 LeaderOutputSession::EmitChunkDirectInternal(PipelineChunk &in)
 {
-	YaapTraceScoped emit_scope(YaapTraceEventType::OUTPUT_EMIT, YaapTraceCategory::EXECUTION);
 	MemoryContext caller_mcxt = CurrentMemoryContext;
 	const uint16_t logical = in.logical_count();
 
@@ -734,29 +733,32 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 	if (in.logical_count() == 0)
 		return true;
 
-	if (snapshot_ != nullptr && !ActiveSnapshotSet())
+	YaapTraceScoped emit_scope(YaapTraceEventType::OUTPUT_EMIT, YaapTraceCategory::EXECUTION);
+	if (snapshot_ != nullptr &&
+		!yaap::postgres::InvokePgKernelCall([]() { return ActiveSnapshotSet(); }))
 	{
 		MemoryContext caller_mcxt = CurrentMemoryContext;
-		volatile bool result = true;
-		PushActiveSnapshot(snapshot_);
-		PG_TRY();
+		yaap::postgres::InvokePgKernelCall([&]() { PushActiveSnapshot(snapshot_); });
+		bool result = true;
+		try
 		{
-			result = yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			result = yaap::postgres::InvokePgKernelCall([&]() {
 				return EmitChunkDirectInternal(in);
 			});
 		}
-		PG_CATCH();
+		catch (...)
 		{
-			PopActiveSnapshot();
+			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 			MemoryContextSwitchTo(caller_mcxt);
-			PG_RE_THROW();
+			throw;
 		}
-		PG_END_TRY();
-		PopActiveSnapshot();
+		yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 		MemoryContextSwitchTo(caller_mcxt);
 		return result;
 	}
-	return EmitChunkDirectInternal(in);
+	return yaap::postgres::InvokePgKernelCall([&]() {
+		return EmitChunkDirectInternal(in);
+	});
 }
 
 bool
@@ -822,7 +824,9 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 
 		YaapTraceScoped emit_scope(YaapTraceEventType::OUTPUT_EMIT, YaapTraceCategory::EXECUTION);
 		auto *store = ResolveTdc(ctx_.dsa, tdc_dp);
-		const bool cont = store != nullptr ? DrainOneSlot(store) : true;
+		const bool cont = store != nullptr
+			? yaap::postgres::InvokePgKernelCall([&]() { return DrainOneSlot(store); })
+			: true;
 		if (!cont)
 		{
 			if (store != nullptr)
@@ -889,25 +893,23 @@ LeaderOutputSession::DrainReadyRingSlots()
 	if (pg_atomic_read_u32(&shared_payload_->ready_slots_approx) == 0)
 		return true;
 
-	if (snapshot_ != nullptr && !ActiveSnapshotSet())
+	if (snapshot_ != nullptr &&
+		!yaap::postgres::InvokePgKernelCall([]() { return ActiveSnapshotSet(); }))
 	{
 		MemoryContext caller_mcxt = CurrentMemoryContext;
-		volatile bool result = true;
-		PushActiveSnapshot(snapshot_);
-		PG_TRY();
+		yaap::postgres::InvokePgKernelCall([&]() { PushActiveSnapshot(snapshot_); });
+		bool result = true;
+		try
 		{
-			result = yaap::postgres::InvokeWithCppToPgBridge([&]() {
-				return DrainReadyRingSlotsInternal();
-			});
+			result = DrainReadyRingSlotsInternal();
 		}
-		PG_CATCH();
+		catch (...)
 		{
-			PopActiveSnapshot();
+			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 			MemoryContextSwitchTo(caller_mcxt);
-			PG_RE_THROW();
+			throw;
 		}
-		PG_END_TRY();
-		PopActiveSnapshot();
+		yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 		MemoryContextSwitchTo(caller_mcxt);
 		return result;
 	}
@@ -924,28 +926,28 @@ LeaderOutputSession::Shutdown()
 	if (started_ && dest_ != nullptr)
 	{
 		MemoryContext caller_mcxt = MemoryContextSwitchTo(receiver_mcxt_);
-		volatile bool pushed_snapshot = false;
-		if (snapshot_ != nullptr && !ActiveSnapshotSet())
+		bool pushed_snapshot = false;
+		if (snapshot_ != nullptr &&
+			!yaap::postgres::InvokePgKernelCall([]() { return ActiveSnapshotSet(); }))
 		{
-			PushActiveSnapshot(snapshot_);
+			yaap::postgres::InvokePgKernelCall([&]() { PushActiveSnapshot(snapshot_); });
 			pushed_snapshot = true;
 		}
-		PG_TRY();
+		try
 		{
-			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			yaap::postgres::InvokePgKernelCall([&]() {
 				dest_->rShutdown(dest_);
 			});
 		}
-		PG_CATCH();
+		catch (...)
 		{
 			if (pushed_snapshot)
-				PopActiveSnapshot();
+				yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 			MemoryContextSwitchTo(caller_mcxt);
-			PG_RE_THROW();
+			throw;
 		}
-		PG_END_TRY();
 		if (pushed_snapshot)
-			PopActiveSnapshot();
+			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
 		MemoryContextSwitchTo(caller_mcxt);
 	}
 
@@ -1003,18 +1005,17 @@ OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 		return;
 
 	YaapLWLockAcquireTraced(&payload->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
-	PG_TRY();
+	try
 	{
-		yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		yaap::postgres::InvokePgKernelCall([&]() {
 			InitializeOutputRingLocked(ctx, payload, layout, layout_dp);
 		});
 	}
-	PG_CATCH();
+	catch (...)
 	{
 		LWLockRelease(&payload->mutex);
-		PG_RE_THROW();
+		throw;
 	}
-	PG_END_TRY();
 	LWLockRelease(&payload->mutex);
 }
 
