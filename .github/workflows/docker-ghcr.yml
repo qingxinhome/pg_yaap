@@ -201,6 +201,7 @@ jobs:
           fi
 
           # Verify optional benchmark tooling is absent from runtime stage
+          echo "[slim-smoke] Checking optional tooling is absent..."
           docker run --rm "$SLIM_REF" bash -euo pipefail -c '
             ! command -v tpcgen-cli
             ! test -e /usr/share/postgresql/18/extension/pg_duckdb.control
@@ -209,6 +210,7 @@ jobs:
           '
 
           # Verify invoking disabled benchmark command gives helpful hint
+          echo "[slim-smoke] Checking disabled command hint..."
           set +e
           hint_out=$(docker run --rm "$SLIM_REF" tpch --sf 0.01 2>&1)
           hint_rc=$?
@@ -219,24 +221,47 @@ jobs:
           fi
 
           # Verify live PG 18 + pg_yaap execution in slim container
+          echo "[slim-smoke] Starting slim PostgreSQL 18 + pg_yaap container..."
           CID="pg_yaap_slim_smoke_${{ matrix.arch }}"
-          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          cleanup_slim() {
+            local rc=$?
+            if [[ "$rc" -ne 0 ]]; then
+              echo "=== Slim container logs ===" >&2
+              docker logs "$CID" >&2 || true
+            fi
+            docker rm -f "$CID" >/dev/null 2>&1 || true
+          }
+          trap cleanup_slim EXIT
           docker rm -f "$CID" >/dev/null 2>&1 || true
           docker run -d --name "$CID" --shm-size=512m "$SLIM_REF" >/dev/null
+
+          ready=0
           for _ in $(seq 1 30); do
-            if docker exec "$CID" gosu postgres pg_isready -h /var/run/postgresql -p 5432 >/dev/null 2>&1; then
+            if docker exec "$CID" gosu postgres pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
+              ready=1
               break
             fi
             sleep 1
           done
-          res=$(docker exec "$CID" gosu postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -qAt <<'SQL'
+          if [[ "$ready" -ne 1 ]]; then
+            echo "[slim-smoke] PostgreSQL failed to become ready on 127.0.0.1:5432 within 30s" >&2
+            exit 1
+          fi
+
+          echo "[slim-smoke] Running pg_yaap smoke query..."
+          res=$(docker exec -i "$CID" gosu postgres psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres -qAt <<'SQL'
           CREATE EXTENSION IF NOT EXISTS pg_yaap;
           CREATE TABLE smoke_t AS SELECT i FROM generate_series(1, 100) AS i;
           SET pg_yaap.enabled = on;
           SELECT sum(i) FROM smoke_t;
           SQL
           )
-          [[ "$res" == "5050" ]]
+          res=$(printf '%s\n' "$res" | tail -n1 | tr -d '[:space:]')
+          echo "[slim-smoke] Query result: '${res}'"
+          if [[ "$res" != "5050" ]]; then
+            echo "[slim-smoke] Expected '5050', got '${res}'" >&2
+            exit 1
+          fi
 
       - name: Save image digests
         if: steps.meta.outputs.should_push == 'true'
