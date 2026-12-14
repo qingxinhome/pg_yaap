@@ -197,7 +197,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
     cases: list[DiffCase] = [
         # --- Chunk boundaries & empty/single row ---
         DiffCase("chunk_empty_scan", "chunk_boundary", "SELECT id, val FROM rq.empty_t"),
-        DiffCase("chunk_empty_agg", "chunk_boundary", "SELECT COUNT(*), COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM rq.empty_t"),
+        DiffCase("chunk_empty_agg", "chunk_boundary", "SELECT COUNT(*), COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM rq.empty_t", gucs={"pg_yaap.numeric_mode": "bounded"}),
         DiffCase("chunk_empty_groupby", "chunk_boundary", "SELECT grp, COUNT(*), SUM(val) FROM rq.empty_t GROUP BY grp"),
         DiffCase("chunk_one_row", "chunk_boundary", "SELECT id, grp, val, txt FROM rq.one_t WHERE val > 0"),
         DiffCase("chunk_2047_agg", "chunk_boundary", "SELECT grp, COUNT(*), COUNT(val), SUM(val), MIN(val), MAX(val) FROM rq.chunk_2047 GROUP BY grp"),
@@ -209,7 +209,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
         DiffCase("types_int_extremes", "type_system", "SELECT id, i2, i4, i8 FROM rq.type_extremes ORDER BY id", ordered=True),
         DiffCase("types_float_specials", "type_system", "SELECT id, f8, f8 = f8 AS eq_self, f8 IS DISTINCT FROM 'NaN'::float8 AS not_nan FROM rq.type_extremes ORDER BY id", ordered=True),
         DiffCase("types_decimal_18_38", "type_system", "SELECT id, d18, d38, d18 + 0.001 AS d18_plus FROM rq.type_extremes WHERE id IN (3, 4, 5, 6) ORDER BY id", ordered=True),
-        DiffCase("types_decimal_sum_avg", "type_system", "SELECT SUM(d18), AVG(d18), MIN(d18), MAX(d18) FROM rq.type_extremes WHERE id IN (3, 4, 5, 6)"),
+        DiffCase("types_decimal_sum_avg", "type_system", "SELECT SUM(d18), AVG(d18), MIN(d18), MAX(d18) FROM rq.type_extremes WHERE id IN (3, 4, 5, 6)", gucs={"pg_yaap.numeric_mode": "bounded"}),
         DiffCase("types_date_ts_text", "type_system", "SELECT id, dt, ts, b, s, length(s) FROM rq.type_extremes ORDER BY id", ordered=True),
         DiffCase("expr_3vl_boolean", "expressions", "SELECT id, (b AND true) AS a_t, (b AND false) AS a_f, (b OR true) AS o_t, (b OR false) AS o_f, (NOT b) AS nb FROM rq.type_extremes ORDER BY id", ordered=True),
         DiffCase("expr_case_short_circuit", "expressions", "SELECT id, CASE WHEN i4 IS NOT NULL AND i4 <> 0 THEN 100 / i4 ELSE -1 END AS safe_div FROM rq.type_extremes ORDER BY id", ordered=True),
@@ -267,7 +267,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
         DiffCase("agg_having_filter", "aggregates", "SELECT grp, COUNT(*) FILTER (WHERE val > 0) AS pos_cnt, SUM(val) FILTER (WHERE val IS NOT NULL) AS s FROM rq.chunk_2047 GROUP BY grp HAVING COUNT(*) > 150"),
         DiffCase("agg_distinct", "aggregates", "SELECT DISTINCT grp, (id % 5) AS m FROM rq.chunk_2048"),
         DiffCase("agg_count_distinct", "aggregates", "SELECT grp, COUNT(DISTINCT (id % 7)) FROM rq.chunk_2048 GROUP BY grp"),
-        DiffCase("agg_stddev", "aggregates", "SELECT grp, ROUND(STDDEV_SAMP(val)::numeric, 4) FROM rq.chunk_2048 GROUP BY grp"),
+        DiffCase("agg_stddev", "aggregates", "SELECT grp, ROUND(STDDEV_SAMP(val)::numeric, 4) FROM rq.chunk_2048 GROUP BY grp", gucs={"pg_yaap.numeric_mode": "bounded"}),
 
         # --- Sort, Limit, Offset, TopN ---
         DiffCase("sort_nulls_first", "sort_limit", "SELECT id, val FROM rq.chunk_2047 WHERE id <= 30 ORDER BY val ASC NULLS FIRST, id ASC", ordered=True),
@@ -298,6 +298,8 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
         DiffCase("fb_volatile_random", "expected_fallback", "SELECT COUNT(*) FROM rq.one_t WHERE random() >= 0", expected_mode="expected_fallback", strict_fallback=True),
         DiffCase("fb_srf_generate_series", "expected_fallback", "SELECT x FROM generate_series(1, 5) AS x ORDER BY x", ordered=True, expected_mode="expected_fallback", strict_fallback=True),
         DiffCase("fb_wide_numeric_50", "expected_fallback", "SELECT id, huge FROM rq.wide_numeric_t ORDER BY id", ordered=True, expected_mode="expected_fallback", strict_fallback=True),
+        DiffCase("fb_strict_numeric_avg", "expected_fallback", "SELECT AVG(d18) FROM rq.type_extremes WHERE id IN (3, 4, 5)", expected_mode="expected_fallback", strict_fallback=True),
+        DiffCase("fb_strict_numeric_div", "expected_fallback", "SELECT d18 / 3.000::numeric(10,3) FROM rq.type_extremes WHERE id = 5", expected_mode="expected_fallback", strict_fallback=True),
         DiffCase("fb_security_barrier_view", "expected_fallback", "SELECT COUNT(*), SUM(val) FROM rq.sec_barrier_v", expected_mode="expected_fallback", strict_fallback=True),
 
         # --- Mini TPC-H correctness queries (small deterministic dataset) ---
@@ -320,6 +322,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             ORDER BY l_returnflag, l_linestatus
             """,
             ordered=True,
+            gucs={"pg_yaap.numeric_mode": "bounded"},
         ),
         DiffCase(
             "tpch_q3",
@@ -415,6 +418,7 @@ def build_deterministic_cases(profile: str = "full") -> list[DiffCase]:
             JOIN rq.part p ON l.l_partkey = p.p_partkey
             WHERE l.l_shipdate >= DATE '1993-01-01' AND l.l_shipdate < DATE '1998-01-01'
             """,
+            gucs={"pg_yaap.numeric_mode": "bounded"},
         ),
         DiffCase(
             "tpch_q18",

@@ -951,7 +951,8 @@ CompileDummyScanNode(const PhysicalDummyScan &scan,
 	pipeline::OpDescriptor desc{};
 	desc.kind = pipeline::OpKind::DUMMY_SCAN;
 	out.pipeline_id = lctx.builder->EmitLeafSource(desc);
-	out.cols = {ColumnRef{scan.table_index, yaap::ProjectionIndex{0}}};
+	out.cols.clear();
+	out.cols.push_back(ColumnRef{scan.table_index, yaap::ProjectionIndex{0}});
 	out.schema = std::move(schema);
 	out.outputs = scan.outputs;
 	if (out.outputs.empty())

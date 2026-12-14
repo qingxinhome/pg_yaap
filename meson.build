@@ -112,8 +112,9 @@ message('Building optional yaap_llvmjit provider: ' + (yaap_jit_enabled ? 'yes' 
 pg_yaap_sources = []
 
 pg_yaap_march = get_option('march')
+pg_yaap_sanitize = get_option('b_sanitize')
 pg_yaap_optimize_args = []
-if get_option('optimization') in ['2', '3', 's']
+if get_option('optimization') in ['2', '3', 's'] and pg_yaap_sanitize == 'none'
   pg_yaap_optimize_args += [
     '-O3',
     '-ftree-vectorize',
@@ -190,6 +191,9 @@ foreach tok : pg_cflags
     inc_path = tok.substring(2)
     pg_cflags_c += ['-isystem', inc_path]
     pg_cflags_cpp += ['-isystem', inc_path]
+    continue
+  endif
+  if not get_option('b_lto') and (tok.startswith('-flto') or tok == '-ffat-lto-objects')
     continue
   endif
   probe_tok = tok.startswith('-Wno-') ? ('-W' + tok.substring(5)) : tok

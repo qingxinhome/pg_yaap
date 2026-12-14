@@ -15,7 +15,14 @@ extern "C" {
 #include "operators/join/exec_hash_join_probe.hpp"
 
 extern "C" {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
+#endif
 PG_MODULE_MAGIC;
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 }
 
 namespace pg_yaap::pipeline {
