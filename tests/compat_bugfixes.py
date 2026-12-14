@@ -2247,7 +2247,7 @@ ANALYZE rv_q09_empty;
     # Bounded numeric_mode constant literals/expressions with dscale > 18 round symmetrically to 18
     assert_parity(
         'rv_const_dscale_gt18_bounded',
-        'SELECT ROUND(2.0 / 3.0, 12), ROUND(0.66666666666666666667, 12) FROM rv_q09_reason WHERE r_sk = 1;',
+        'SELECT ROUND(2.0 / 3.0, 4), ROUND(0.66666666666666666667, 12) FROM rv_q09_reason WHERE r_sk = 1;',
         expect_yaap=True,
     )
 

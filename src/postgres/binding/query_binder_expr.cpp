@@ -1008,22 +1008,41 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	bool fits_128 = true;
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	MemoryContext volatile tmp_mcxt = nullptr;
+	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
+	ResourceOwner volatile tmp_resowner = nullptr;
 	::Node *volatile raw_expr = pg_expr;
 	PG_TRY();
 	{
 		tmp_mcxt = AllocSetContextCreate(
 			saved_mcxt, "yaap_const_num_verify", ALLOCSET_SMALL_SIZES);
+		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_num_verify");
+		CurrentResourceOwner = tmp_resowner;
 		MemoryContextSwitchTo(tmp_mcxt);
 		(void)FoldAndVerifyConstNodeBottomUp(raw_expr, allow_scale_round, fits_128);
 		MemoryContextSwitchTo(saved_mcxt);
+		CurrentResourceOwner = saved_resowner;
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+		ResourceOwnerDelete(tmp_resowner);
+		tmp_resowner = nullptr;
 		MemoryContextDelete(tmp_mcxt);
 		tmp_mcxt = nullptr;
 		eval_ok = true;
 	}
 	PG_CATCH();
 	{
+		CurrentResourceOwner = saved_resowner;
 		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
+		if (tmp_resowner != nullptr)
+		{
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+			ResourceOwnerDelete(tmp_resowner);
+			tmp_resowner = nullptr;
+		}
 		if (tmp_mcxt != nullptr)
 		{
 			MemoryContextDelete(tmp_mcxt);
