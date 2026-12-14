@@ -1,0 +1,340 @@
+name: Nightly SQLsmith Differential Fuzzing
+
+on:
+  schedule:
+    # Run daily at 02:00 UTC+8 (18:00 UTC)
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'Fuzzing duration per shard in minutes (default 270 = 4.5h, ~5h wall clock under 6h cap)'
+        required: false
+        default: '270'
+        type: string
+      seed:
+        description: 'Base integer seed (empty uses UTC YYYYMMDD)'
+        required: false
+        default: ''
+        type: string
+      create_issues:
+        description: 'Create real deduplicated GitHub issues on manual run (scheduled runs always create issues)'
+        required: false
+        default: false
+        type: boolean
+      sqlsmith_ref:
+        description: 'Git ref of anse1/sqlsmith to build'
+        required: false
+        default: 'master'
+        type: string
+
+concurrency:
+  group: nightly-sqlsmith-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PG_MAJOR: '18'
+
+jobs:
+  build:
+    name: Build pg_yaap (Release+JIT & Debug) and SQLsmith
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18, LLVM/Clang & SQLsmith build deps
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            meson \
+            ninja-build \
+            pkg-config \
+            clang \
+            llvm-dev \
+            libclang-dev \
+            ca-certificates \
+            curl \
+            gnupg \
+            lsb-release \
+            postgresql-common \
+            autoconf \
+            autoconf-archive \
+            automake \
+            libtool \
+            libpqxx-dev \
+            libpq-dev \
+            libboost-regex-dev \
+            git
+
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+            sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            "postgresql-${PG_MAJOR}" \
+            "postgresql-server-dev-${PG_MAJOR}" \
+            "postgresql-${PG_MAJOR}-jit"
+
+      - name: Build pg_yaap Release+JIT and Debug+Assert
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          set -euo pipefail
+          PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+
+          LLVM_VER=$(dpkg-query -W -f='${Depends}\n' "postgresql-server-dev-${PG_MAJOR}" \
+            | grep -oE 'llvm-[0-9]+-dev' | head -n1 | grep -oE '[0-9]+' || true)
+          LLVM_CONFIG=""
+          if [[ -n "$LLVM_VER" && -x "/usr/bin/llvm-config-${LLVM_VER}" ]]; then
+            LLVM_CONFIG="/usr/bin/llvm-config-${LLVM_VER}"
+          else
+            LLVM_CONFIG=$(ls -1 /usr/bin/llvm-config-* 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+
+          REL_JIT_ARGS=(-Djit=enabled "-Dpg_config=${PG_CONFIG}")
+          if [[ -n "$LLVM_CONFIG" ]]; then
+            echo "Using LLVM_CONFIG=${LLVM_CONFIG}"
+            REL_JIT_ARGS+=("-Dllvm_config=${LLVM_CONFIG}")
+          fi
+
+          meson setup build-rel -Dbuildtype=release -Ddebug=true "${REL_JIT_ARGS[@]}"
+          ninja -C build-rel
+
+          meson setup build-dbg -Dbuildtype=debug -Djit=disabled "-Dpg_config=${PG_CONFIG}"
+          ninja -C build-dbg
+
+          mkdir -p sqlsmith-bundle/release sqlsmith-bundle/debug
+          cp build-rel/pg_yaap.so sqlsmith-bundle/release/pg_yaap.so
+          cp build-rel/yaap_llvmjit.so sqlsmith-bundle/release/yaap_llvmjit.so
+          cp build-dbg/pg_yaap.so sqlsmith-bundle/debug/pg_yaap.so
+
+      - name: Build upstream anse1/sqlsmith
+        run: |
+          set -euo pipefail
+          SQLSMITH_REF="${{ inputs.sqlsmith_ref || 'master' }}"
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+          rm -rf /tmp/sqlsmith-src
+          git clone --depth 1 https://github.com/anse1/sqlsmith.git /tmp/sqlsmith-src
+          cd /tmp/sqlsmith-src
+          if [[ "$SQLSMITH_REF" != "master" ]]; then
+            git fetch --depth 1 origin "$SQLSMITH_REF"
+            git checkout FETCH_HEAD
+          fi
+          autoreconf -i
+          ./configure
+          make -j"$(nproc)"
+          cp sqlsmith "$GITHUB_WORKSPACE/sqlsmith-bundle/sqlsmith"
+          chmod +x "$GITHUB_WORKSPACE/sqlsmith-bundle/sqlsmith"
+          "$GITHUB_WORKSPACE/sqlsmith-bundle/sqlsmith" --version
+
+      - name: Upload SQLsmith & pg_yaap bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlsmith-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: sqlsmith-bundle
+          retention-days: 1
+
+  fuzz:
+    name: Fuzz (${{ matrix.shard }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: force_strict
+            build_kind: release
+            routing_mode: force
+            numeric_mode: strict
+            workers: '2'
+            leader_participation: 'off'
+            jit: auto
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '0'
+          - shard: force_parallel_jit
+            build_kind: release
+            routing_mode: force
+            numeric_mode: strict
+            workers: '4'
+            leader_participation: 'on'
+            jit: auto
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '1000'
+          - shard: force_spill_bounded
+            build_kind: release
+            routing_mode: force
+            numeric_mode: bounded
+            workers: '4'
+            leader_participation: 'off'
+            jit: auto
+            memory_limit: '64'
+            memory_soft_limit: '1'
+            hash_join_partition_probe: 'off'
+            exclude_catalog: 'true'
+            seed_offset: '2000'
+          - shard: force_catalog_debug
+            build_kind: debug
+            routing_mode: force
+            numeric_mode: strict
+            workers: '2'
+            leader_participation: 'on'
+            jit: 'off'
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'false'
+            seed_offset: '3000'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download SQLsmith bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: sqlsmith-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: sqlsmith-bundle
+
+      - name: Install PostgreSQL 18 runtime, gdb, psycopg2 & sqlreduce
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl \
+            ca-certificates \
+            gnupg \
+            lsb-release \
+            git \
+            gdb \
+            libpqxx-dev \
+            libboost-regex-dev \
+            python3 \
+            python3-psycopg2 \
+            python3-yaml
+
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
+            sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+
+          sudo apt-get update
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-${PG_MAJOR}-jit" python3-pglast
+          sudo apt-get install -y sqlreduce || true
+          if ! python3 -c "import sqlreduce" 2>/dev/null; then
+            rm -rf /tmp/sqlreduce
+            git clone --depth 1 https://github.com/credativ/sqlreduce.git /tmp/sqlreduce
+            echo "PYTHONPATH=/tmp/sqlreduce${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
+            export PYTHONPATH="/tmp/sqlreduce${PYTHONPATH:+:$PYTHONPATH}"
+          fi
+          python3 -c "import pglast, sqlreduce; print('sqlreduce ready:', sqlreduce.__file__)"
+          sudo systemctl stop postgresql || true
+
+      - name: Run SQLsmith mixed-workload differential fuzzing
+        run: |
+          set -euo pipefail
+          chmod +x sqlsmith-bundle/sqlsmith
+          ./sqlsmith-bundle/sqlsmith --version
+          mkdir -p /tmp/sqlsmith_cores
+          sudo sysctl -w kernel.core_pattern="/tmp/sqlsmith_cores/core.%e.%p" || true
+          ulimit -c unlimited
+
+          DURATION_MIN="${{ inputs.duration_minutes || '270' }}"
+          DURATION_SEC=$((DURATION_MIN * 60))
+
+          RAW_SEED="${{ inputs.seed || '' }}"
+          if [[ -z "$RAW_SEED" ]]; then
+            RAW_SEED="$(date -u +%Y%m%d)"
+          fi
+          SHARD_SEED=$((RAW_SEED + ${{ matrix.seed_offset }}))
+
+          YAAP_LIB="$PWD/sqlsmith-bundle/${{ matrix.build_kind }}/pg_yaap.so"
+          EXTRA_ARGS=()
+          if [[ "${{ matrix.exclude_catalog }}" == "true" ]]; then
+            EXTRA_ARGS+=(--exclude-catalog)
+          fi
+
+          python3 -m tests.release_qualification.sqlsmith_diff \
+            --pg-bin "/usr/lib/postgresql/${PG_MAJOR}/bin" \
+            --yaap-lib "$YAAP_LIB" \
+            --sqlsmith-bin "$PWD/sqlsmith-bundle/sqlsmith" \
+            --shard "${{ matrix.shard }}" \
+            --seed "$SHARD_SEED" \
+            --duration-seconds "$DURATION_SEC" \
+            --statement-timeout-ms 5000 \
+            --routing-mode "${{ matrix.routing_mode }}" \
+            --numeric-mode "${{ matrix.numeric_mode }}" \
+            --workers "${{ matrix.workers }}" \
+            --leader-participation "${{ matrix.leader_participation }}" \
+            --jit "${{ matrix.jit }}" \
+            --memory-limit "${{ matrix.memory_limit }}" \
+            --memory-soft-limit "${{ matrix.memory_soft_limit }}" \
+            --hash-join-partition-probe "${{ matrix.hash_join_partition_probe }}" \
+            --core-dir /tmp/sqlsmith_cores \
+            --minimize-top-k 10 \
+            --output-dir "$PWD/sqlsmith-out-${{ matrix.shard }}" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Upload shard fuzzing results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlsmith-results-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: sqlsmith-out-${{ matrix.shard }}
+          retention-days: 14
+
+  report-and-issue:
+    name: Aggregate Results & File Deduplicated Issues
+    needs: [build, fuzz]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sqlsmith-results-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: all-sqlsmith-results
+
+      - name: Aggregate & report deduplicated GitHub issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p all-sqlsmith-results
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          ISSUE_FLAGS=(--create-issues --max-new-issues 5)
+          if [[ "${{ github.event_name }}" != "schedule" && "${{ inputs.create_issues }}" != "true" ]]; then
+            ISSUE_FLAGS+=(--dry-run)
+          fi
+
+          python3 scripts/report_sqlsmith_issues.py \
+            --results-dir all-sqlsmith-results \
+            --summary-out "$GITHUB_STEP_SUMMARY" \
+            --commit "${GITHUB_SHA}" \
+            --run-url "$RUN_URL" \
+            --fail-on-bugs \
+            "${ISSUE_FLAGS[@]}"

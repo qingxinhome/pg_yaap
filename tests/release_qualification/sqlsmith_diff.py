@@ -1,0 +1,2278 @@
+#!/usr/bin/env python3
+"""Vanilla SQLsmith Mixed-Workload Differential Fuzzer for pg_yaap.
+
+Streams mixed SQL statements (SELECT, WITH, SELECT ... FOR UPDATE, INSERT,
+UPSERT, UPDATE ... RETURNING, DELETE ... RETURNING, MERGE, TABLESAMPLE, etc.)
+from upstream `sqlsmith --dry-run` (or a `--sql-file` replay input) and runs
+every statement inside a rolled-back transaction against both native PostgreSQL
+(`pg_yaap.enabled = off`) and `pg_yaap` (`pg_yaap.enabled = on`).
+
+Key capabilities:
+- Zero YAAP-only filtering: tests YAAP execution, optimizer admission, and
+  PostgreSQL fallback / hook safety together in realistic mixed workloads.
+- False-positive suppression: PG self-consistency re-check for non-determinism,
+  unordered-LIMIT rules, GUC-introspection guards, and generous timeout re-check
+  while NEVER suppressing crashes or `XX000` internal errors.
+- Automatic crash recovery: captures gdb backtraces from core dumps + PG logs,
+  restarts the disposable cluster on the same data directory, and keeps fuzzing.
+- Failure deduplication (by crash/error/EXPLAIN fingerprint) and automatic
+  structural SQL minimization.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import decimal
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Callable, IO, Iterator, Optional, Sequence
+
+from .common import (
+    DisposablePGCluster,
+    FIELD_SEP,
+    NULL_SENTINEL,
+    ROW_SEP,
+    _extract_sqlstate,
+    _looks_like_crash,
+    default_repo_root,
+    discover_pg_bin,
+    discover_yaap_lib,
+    git_commit_sha,
+    write_json_report,
+)
+from .corpus.deterministic_corpus import CORPUS_SCHEMA_SQL
+
+try:
+    import psycopg2
+    import psycopg2.extensions
+
+    HAS_PSYCOPG2 = True
+except ImportError:
+    psycopg2 = None  # type: ignore[assignment]
+    HAS_PSYCOPG2 = False
+
+try:
+    import pglast
+    from pglast.stream import RawStream
+    import sqlreduce as _sqlreduce_mod
+
+    HAS_SQLREDUCE = True
+except ImportError:
+    pglast = None  # type: ignore[assignment]
+    RawStream = None  # type: ignore[assignment]
+    _sqlreduce_mod = None  # type: ignore[assignment]
+    HAS_SQLREDUCE = False
+
+
+# OIDs from PostgreSQL catalog/pg_type_d.h
+NUMERICOID = 1700
+FLOAT4OID = 700
+FLOAT8OID = 701
+
+MAX_COMPARE_ROWS = 50000
+
+# Additional constraints and indexes so vanilla SQLsmith generates UPSERTs,
+# MERGEs, and indexed OLTP lookups alongside analytical scans/joins.
+SQLSMITH_EXTRA_SCHEMA_SQL = r"""
+ALTER TABLE rq.one_t ADD CONSTRAINT rq_one_t_pk PRIMARY KEY (id);
+ALTER TABLE rq.chunk_2047 ADD CONSTRAINT rq_chunk_2047_pk PRIMARY KEY (id);
+ALTER TABLE rq.chunk_2048 ADD CONSTRAINT rq_chunk_2048_pk PRIMARY KEY (id);
+ALTER TABLE rq.chunk_2049 ADD CONSTRAINT rq_chunk_2049_pk PRIMARY KEY (id);
+ALTER TABLE rq.chunk_4097 ADD CONSTRAINT rq_chunk_4097_pk PRIMARY KEY (id);
+ALTER TABLE rq.type_extremes ADD CONSTRAINT rq_type_extremes_pk PRIMARY KEY (id);
+ALTER TABLE rq.toast_hot ADD CONSTRAINT rq_toast_hot_pk PRIMARY KEY (id);
+ALTER TABLE rq.wide_t ADD CONSTRAINT rq_wide_t_pk PRIMARY KEY (c01);
+ALTER TABLE rq.wide_numeric_t ADD CONSTRAINT rq_wide_numeric_pk PRIMARY KEY (id);
+ALTER TABLE rq.region ADD CONSTRAINT rq_region_pk PRIMARY KEY (r_regionkey);
+ALTER TABLE rq.nation ADD CONSTRAINT rq_nation_pk PRIMARY KEY (n_nationkey);
+ALTER TABLE rq.supplier ADD CONSTRAINT rq_supplier_pk PRIMARY KEY (s_suppkey);
+ALTER TABLE rq.customer ADD CONSTRAINT rq_customer_pk PRIMARY KEY (c_custkey);
+ALTER TABLE rq.part ADD CONSTRAINT rq_part_pk PRIMARY KEY (p_partkey);
+ALTER TABLE rq.orders ADD CONSTRAINT rq_orders_pk PRIMARY KEY (o_orderkey);
+ALTER TABLE rq.lineitem ADD CONSTRAINT rq_lineitem_pk PRIMARY KEY (l_orderkey, l_linenumber);
+ALTER TABLE rq.fanout_src ADD CONSTRAINT rq_fanout_src_pk PRIMARY KEY (id);
+ALTER TABLE rq.fanout_j1 ADD CONSTRAINT rq_fanout_j1_pk PRIMARY KEY (k1);
+ALTER TABLE rq.fanout_j3 ADD CONSTRAINT rq_fanout_j3_pk PRIMARY KEY (k3);
+
+CREATE INDEX rq_chunk_2048_grp_idx ON rq.chunk_2048 (grp);
+CREATE INDEX rq_chunk_4097_grp_idx ON rq.chunk_4097 (grp);
+CREATE INDEX rq_orders_custkey_idx ON rq.orders (o_custkey);
+CREATE INDEX rq_lineitem_partkey_idx ON rq.lineitem (l_partkey);
+CREATE INDEX rq_lineitem_suppkey_idx ON rq.lineitem (l_suppkey);
+
+ANALYZE;
+"""
+
+STATUS_PASS = "PASS"
+STATUS_PASS_LARGE_TRUNCATED = "PASS_LARGE_TRUNCATED"
+STATUS_SKIP_NON_DETERMINISTIC = "SKIP_NON_DETERMINISTIC"
+STATUS_SKIP_UNORDERED_LIMIT = "SKIP_UNORDERED_LIMIT"
+STATUS_SKIP_ORDER_TIE = "SKIP_ORDER_TIE"
+STATUS_SKIP_ENV_GUC = "SKIP_ENV_GUC"
+STATUS_TIMEOUT_ORACLE = "TIMEOUT_ORACLE"
+STATUS_TIMEOUT_YAAP_SLOW = "TIMEOUT_YAAP_SLOW"
+
+BUG_CRASH = "CRASH"
+BUG_INTERNAL_ERROR = "YAAP_INTERNAL_ERROR"
+BUG_WRONG_RESULT = "WRONG_RESULT"
+BUG_ERROR_MISMATCH = "ERROR_MISMATCH"
+BUG_HANG_TIMEOUT = "HANG_TIMEOUT"
+
+ALL_BUG_STATUSES = {
+    BUG_CRASH,
+    BUG_INTERNAL_ERROR,
+    BUG_WRONG_RESULT,
+    BUG_ERROR_MISMATCH,
+    BUG_HANG_TIMEOUT,
+}
+
+VOLATILE_IDENTIFIERS = {
+    "random",
+    "setseed",
+    "now",
+    "clock_timestamp",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "timeofday",
+    "txid_current",
+    "txid_current_if_assigned",
+    "pg_current_xact_id",
+    "pg_current_xact_id_if_assigned",
+    "pg_backend_pid",
+    "gen_random_uuid",
+    "uuid_generate_v1",
+    "uuid_generate_v4",
+    "nextval",
+    "currval",
+    "lastval",
+    "pg_locks",
+    "pg_cursors",
+    "pg_backend_memory_contexts",
+    "pg_stat_activity",
+    "pg_stat_database",
+    "pg_stat_user_tables",
+    "pg_stat_all_tables",
+}
+
+GUC_INTROSPECTION_IDENTIFIERS = {
+    "pg_settings",
+    "pg_show_all_settings",
+    "current_setting",
+    "pg_file_settings",
+}
+
+
+# ---------------------------------------------------------------------------
+# SQL Lexer, Stream Splitter & Determinism Analyzer
+# ---------------------------------------------------------------------------
+
+
+def _match_dollar_tag(text: str, pos: int) -> Optional[str]:
+    if pos >= len(text) or text[pos] != "$":
+        return None
+    end = pos + 1
+    if end < len(text) and text[end] == "$":
+        return "$$"
+    if end < len(text) and (text[end].isalpha() or text[end] == "_"):
+        end += 1
+        while end < len(text) and (text[end].isalnum() or text[end] == "_"):
+            end += 1
+        if end < len(text) and text[end] == "$":
+            return text[pos : end + 1]
+    return None
+
+
+def iter_sql_statements(stream: IO[str], yield_trailing: bool = False) -> Iterator[str]:
+    """Incrementally split a streaming SQL input at top-level semicolons.
+
+    Properly handles single-quoted strings (with '' escapes), double-quoted
+    identifiers (with "" escapes), -- line comments, nested /* ... */ block
+    comments, and $tag$...$tag$ dollar-quoted strings across lines.
+    """
+    state = "NORMAL"
+    block_depth = 0
+    dollar_tag = ""
+    buf: list[str] = []
+
+    for line in stream:
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if state == "NORMAL":
+                if ch == "'":
+                    buf.append(ch)
+                    state = "SINGLE"
+                    i += 1
+                elif ch == '"':
+                    buf.append(ch)
+                    state = "DOUBLE"
+                    i += 1
+                elif ch == "-" and i + 1 < n and line[i + 1] == "-":
+                    buf.append(line[i:])
+                    break
+                elif ch == "/" and i + 1 < n and line[i + 1] == "*":
+                    buf.append("/*")
+                    block_depth = 1
+                    state = "BLOCK"
+                    i += 2
+                elif ch == "$":
+                    tag = _match_dollar_tag(line, i)
+                    if tag:
+                        buf.append(tag)
+                        dollar_tag = tag
+                        state = "DOLLAR"
+                        i += len(tag)
+                    else:
+                        buf.append(ch)
+                        i += 1
+                elif ch == ";":
+                    stmt = "".join(buf).strip()
+                    buf.clear()
+                    if stmt:
+                        yield stmt
+                    i += 1
+                else:
+                    buf.append(ch)
+                    i += 1
+            elif state == "SINGLE":
+                buf.append(ch)
+                if ch == "'":
+                    if i + 1 < n and line[i + 1] == "'":
+                        buf.append("'")
+                        i += 2
+                        continue
+                    state = "NORMAL"
+                i += 1
+            elif state == "DOUBLE":
+                buf.append(ch)
+                if ch == '"':
+                    if i + 1 < n and line[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                        continue
+                    state = "NORMAL"
+                i += 1
+            elif state == "BLOCK":
+                if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                    buf.append("/*")
+                    block_depth += 1
+                    i += 2
+                elif ch == "*" and i + 1 < n and line[i + 1] == "/":
+                    buf.append("*/")
+                    block_depth -= 1
+                    i += 2
+                    if block_depth <= 0:
+                        state = "NORMAL"
+                else:
+                    buf.append(ch)
+                    i += 1
+            elif state == "DOLLAR":
+                if line.startswith(dollar_tag, i):
+                    buf.append(dollar_tag)
+                    i += len(dollar_tag)
+                    dollar_tag = ""
+                    state = "NORMAL"
+                else:
+                    buf.append(ch)
+                    i += 1
+
+    if yield_trailing:
+        stmt = "".join(buf).strip()
+        if stmt:
+            yield stmt
+
+
+def _tokenize_sql(sql: str) -> list[tuple[str, str]]:
+    """Tokenize SQL outside comments/whitespace into (kind, value) tokens."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif sql[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            tokens.append(("STR", sql[start:i]))
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            tokens.append(("QIDENT", sql[start:i]))
+            continue
+        if ch == "$":
+            tag = _match_dollar_tag(sql, i)
+            if tag:
+                end = sql.find(tag, i + len(tag))
+                if end == -1:
+                    tokens.append(("STR", sql[i:]))
+                    break
+                tokens.append(("STR", sql[i : end + len(tag)]))
+                i = end + len(tag)
+                continue
+        if ch in "(),;":
+            tokens.append(("PUNCT", ch))
+            i += 1
+            continue
+        if ch.isdigit():
+            start = i
+            while i < n and (sql[i].isalnum() or sql[i] == "."):
+                i += 1
+            tok = sql[start:i]
+            tokens.append(("INT" if tok.isdigit() else "NUM", tok))
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            while i < n and (sql[i].isalnum() or sql[i] in "_$"):
+                i += 1
+            tokens.append(("WORD", sql[start:i].lower()))
+            continue
+        tokens.append(("OP", ch))
+        i += 1
+    return tokens
+
+
+@dataclass
+class SqlProperties:
+    stmt_kind: str = "other"
+    has_tablesample: bool = False
+    has_volatile_hint: bool = False
+    touches_guc_introspection: bool = False
+    has_top_level_order_by: bool = False
+    top_level_limit: Optional[int] = None
+    has_top_level_limit_expr: bool = False
+    has_inner_unordered_limit: bool = False
+
+
+@dataclass
+class _ScopeState:
+    has_order_by: bool = False
+    has_limit: bool = False
+
+
+def analyze_sql_determinism(sql: str) -> SqlProperties:
+    """Analyze statement kind and non-determinism / unordered-LIMIT properties."""
+    tokens = _tokenize_sql(sql)
+    props = SqlProperties()
+    if not tokens:
+        return props
+
+    # Determine leading statement kind (skip leading parens like '(SELECT ...)')
+    first_word = ""
+    for kind, val in tokens:
+        if kind == "WORD":
+            first_word = val
+            break
+        if not (kind == "PUNCT" and val == "("):
+            break
+    if first_word in ("select", "with", "insert", "update", "delete", "merge"):
+        props.stmt_kind = first_word
+
+    scopes: list[_ScopeState] = [_ScopeState()]
+    idx = 0
+    ntok = len(tokens)
+    while idx < ntok:
+        kind, val = tokens[idx]
+        if kind == "PUNCT" and val == "(":
+            scopes.append(_ScopeState())
+            idx += 1
+            continue
+        if kind == "PUNCT" and val == ")":
+            if len(scopes) > 1:
+                closed = scopes.pop()
+                if closed.has_limit and not closed.has_order_by:
+                    props.has_inner_unordered_limit = True
+            idx += 1
+            continue
+
+        if kind == "QIDENT":
+            unquoted = val[1:-1].replace('""', '"').lower()
+            if unquoted in GUC_INTROSPECTION_IDENTIFIERS:
+                props.touches_guc_introspection = True
+            if unquoted in VOLATILE_IDENTIFIERS or unquoted.startswith("pg_stat_"):
+                props.has_volatile_hint = True
+            idx += 1
+            continue
+
+        if kind == "WORD":
+            if val == "tablesample":
+                props.has_tablesample = True
+            if val in VOLATILE_IDENTIFIERS or val.startswith("pg_stat_"):
+                props.has_volatile_hint = True
+            if val in GUC_INTROSPECTION_IDENTIFIERS:
+                props.touches_guc_introspection = True
+
+            # Detect ORDER BY within the current paren scope only
+            if val == "order" and idx + 1 < ntok and tokens[idx + 1] == ("WORD", "by"):
+                scopes[-1].has_order_by = True
+                if len(scopes) == 1:
+                    props.has_top_level_order_by = True
+                idx += 2
+                continue
+
+            # Detect LIMIT / FETCH FIRST|NEXT
+            if val == "limit":
+                next_tok = tokens[idx + 1] if idx + 1 < ntok else ("", "")
+                if next_tok == ("WORD", "all"):
+                    idx += 2
+                    continue
+                scopes[-1].has_limit = True
+                if len(scopes) == 1:
+                    if next_tok[0] == "INT":
+                        props.top_level_limit = int(next_tok[1])
+                    else:
+                        props.has_top_level_limit_expr = True
+                idx += 1
+                continue
+
+            if val == "fetch" and idx + 1 < ntok and tokens[idx + 1] in (("WORD", "first"), ("WORD", "next")):
+                scopes[-1].has_limit = True
+                if len(scopes) == 1:
+                    after = tokens[idx + 2] if idx + 2 < ntok else ("", "")
+                    if after[0] == "INT":
+                        props.top_level_limit = int(after[1])
+                    else:
+                        props.has_top_level_limit_expr = True
+                idx += 2
+                continue
+
+        idx += 1
+
+    return props
+
+
+# ---------------------------------------------------------------------------
+# Precision-Aware Result Comparison
+# ---------------------------------------------------------------------------
+
+
+def _parse_decimal(val: str) -> Optional[Decimal]:
+    low = val.strip().lower()
+    if low in ("nan", "infinity", "+infinity", "inf", "+inf", "-infinity", "-inf"):
+        try:
+            return Decimal(low.replace("infinity", "Inf"))
+        except InvalidOperation:
+            return None
+    if not low:
+        return None
+    try:
+        return Decimal(low)
+    except InvalidOperation:
+        return None
+
+
+def _parse_float(val: str) -> Optional[float]:
+    low = val.strip().lower()
+    if not low:
+        return None
+    if low == "nan":
+        return float("nan")
+    if low in ("infinity", "+infinity", "inf", "+inf"):
+        return float("inf")
+    if low in ("-infinity", "-inf"):
+        return float("-inf")
+    if "." in low or "e" in low:
+        try:
+            return float(low)
+        except ValueError:
+            return None
+    return None
+
+
+def _decimals_equal(da: Decimal, db: Decimal, numeric_mode: str) -> bool:
+    if da.is_nan() and db.is_nan():
+        return True
+    if da.is_nan() or db.is_nan():
+        return False
+    if da.is_infinite() or db.is_infinite():
+        return da == db
+    if da == db:
+        return True
+    if numeric_mode == "bounded":
+        diff = abs(da - db)
+        bound = max(Decimal("1e-3"), Decimal("1e-4") * max(abs(da), abs(db)))
+        return diff <= bound
+    return False
+
+
+def _floats_equal(fa: float, fb: float, rtol: float = 1e-5, atol: float = 1e-8) -> bool:
+    if math.isnan(fa) and math.isnan(fb):
+        return True
+    if math.isinf(fa) or math.isinf(fb):
+        return fa == fb
+    return math.isclose(fa, fb, rel_tol=rtol, abs_tol=atol)
+
+
+def cell_values_equal(
+    a: Optional[str],
+    b: Optional[str],
+    type_oid: Optional[int] = None,
+    numeric_mode: str = "strict",
+) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if a == b:
+        return True
+
+    if type_oid == NUMERICOID:
+        da = _parse_decimal(a)
+        db = _parse_decimal(b)
+        if da is not None and db is not None:
+            return _decimals_equal(da, db, numeric_mode=numeric_mode)
+        return False
+
+    if type_oid in (FLOAT4OID, FLOAT8OID):
+        try:
+            fa = float(a.strip().lower().replace("infinity", "inf"))
+            fb = float(b.strip().lower().replace("infinity", "inf"))
+        except ValueError:
+            return False
+        rtol = 1e-4 if type_oid == FLOAT4OID else 1e-5
+        atol = 1e-6 if type_oid == FLOAT4OID else 1e-8
+        return _floats_equal(fa, fb, rtol=rtol, atol=atol)
+
+    if type_oid is None:
+        # Type-OID-free fallback (e.g., psql session): allow exact Decimal match
+        # (including trailing-zero normalization) and float-like tolerance when bounded or sci-notation.
+        da = _parse_decimal(a)
+        db = _parse_decimal(b)
+        if da is not None and db is not None and da == db:
+            return True
+        fa = _parse_float(a)
+        fb = _parse_float(b)
+        if fa is not None and fb is not None:
+            if numeric_mode == "bounded" or ("e" in a.lower() or "e" in b.lower()):
+                return _floats_equal(fa, fb)
+    return False
+
+
+def _canonical_sort_key(
+    row: tuple[Optional[str], ...],
+    col_type_oids: tuple[int, ...] = (),
+) -> tuple[tuple[int, str], ...]:
+    out: list[tuple[int, str]] = []
+    for idx, cell in enumerate(row):
+        if cell is None:
+            out.append((2, ""))
+            continue
+        oid = col_type_oids[idx] if idx < len(col_type_oids) else None
+        if oid == NUMERICOID:
+            d = _parse_decimal(cell)
+            if d is not None:
+                if d.is_nan():
+                    out.append((1, "nan"))
+                elif d.is_infinite():
+                    out.append((0, "+inf" if d > 0 else "-inf"))
+                else:
+                    norm = d.normalize()
+                    out.append((0, f"{norm:f}" if not norm.is_zero() else "0"))
+                continue
+        elif oid in (FLOAT4OID, FLOAT8OID) or oid is None:
+            f = _parse_float(cell)
+            if f is not None:
+                if math.isnan(f):
+                    out.append((1, "nan"))
+                elif math.isinf(f):
+                    out.append((0, "+inf" if f > 0 else "-inf"))
+                else:
+                    out.append((0, f"{f:+.6e}"))
+                continue
+        out.append((0, cell))
+    return tuple(out)
+
+
+def compare_sqlsmith_results(
+    pg_rows: Sequence[tuple[Optional[str], ...]],
+    yaap_rows: Sequence[tuple[Optional[str], ...]],
+    col_type_oids: tuple[int, ...] = (),
+    ordered: bool = False,
+    numeric_mode: str = "strict",
+) -> tuple[bool, str]:
+    if len(pg_rows) != len(yaap_rows):
+        return (
+            False,
+            f"row count mismatch: pg={len(pg_rows)} vs yaap={len(yaap_rows)}; "
+            f"pg_sample={list(pg_rows[:3])} yaap_sample={list(yaap_rows[:3])}",
+        )
+    if not pg_rows:
+        return True, ""
+
+    def rows_equal(r1: tuple[Optional[str], ...], r2: tuple[Optional[str], ...]) -> bool:
+        if len(r1) != len(r2):
+            return False
+        for i, (c1, c2) in enumerate(zip(r1, r2)):
+            oid = col_type_oids[i] if i < len(col_type_oids) else None
+            if not cell_values_equal(c1, c2, type_oid=oid, numeric_mode=numeric_mode):
+                return False
+        return True
+
+    if ordered:
+        for i, (r1, r2) in enumerate(zip(pg_rows, yaap_rows)):
+            if not rows_equal(r1, r2):
+                return False, f"ordered mismatch at row {i}: pg={r1} vs yaap={r2}"
+        return True, ""
+
+    s1 = sorted(pg_rows, key=lambda r: _canonical_sort_key(r, col_type_oids))
+    s2 = sorted(yaap_rows, key=lambda r: _canonical_sort_key(r, col_type_oids))
+    for i, (r1, r2) in enumerate(zip(s1, s2)):
+        if not rows_equal(r1, r2):
+            return False, f"unordered mismatch at sorted row {i}: pg={r1} vs yaap={r2}"
+    return True, ""
+
+
+# ---------------------------------------------------------------------------
+# Dual Session Backends (Psycopg2 persistent connection + Psql fallback)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SessionResult:
+    ok: bool
+    rows: list[tuple[Optional[str], ...]] = field(default_factory=list)
+    col_type_oids: tuple[int, ...] = ()
+    rowcount: int = -1
+    command_tag: str = ""
+    truncated: bool = False
+    sqlstate: str = ""
+    error_msg: str = ""
+    timed_out: bool = False
+    crashed: bool = False
+    elapsed_ms: float = 0.0
+
+
+def _is_timeout_error(sqlstate: str, msg: str) -> bool:
+    if sqlstate == "57014" and "statement timeout" in msg.lower():
+        return True
+    return "canceling statement due to statement timeout" in msg.lower()
+
+
+class PsycopgSession:
+    """Persistent psycopg2 session returning raw PostgreSQL text + exact OIDs."""
+
+    def __init__(self, conninfo: str, session_gucs: dict[str, str]) -> None:
+        self.conninfo = conninfo
+        self.session_gucs = dict(session_gucs)
+        self.conn = None
+        self.connect()
+
+    def connect(self) -> None:
+        self.close()
+        conn = psycopg2.connect(self.conninfo)
+        conn.autocommit = False
+        # Register raw-text typecaster on THIS connection so PG special values
+        # (infinity timestamps, BC dates, >38-digit numerics) never raise Python converter errors.
+        raw_oids = tuple(psycopg2.extensions.string_types.keys())
+        if raw_oids:
+            raw_caster = psycopg2.extensions.new_type(
+                raw_oids, "YAAP_RAW_TEXT", lambda value, cur: value
+            )
+            psycopg2.extensions.register_type(raw_caster, conn)
+
+        with conn.cursor() as cur:
+            cur.execute("SET lc_messages = 'C'")
+            cur.execute("SET datestyle = 'ISO, MDY'")
+            cur.execute("SET intervalstyle = 'postgres'")
+            cur.execute("SET TimeZone = 'UTC'")
+            cur.execute("SET extra_float_digits = 0")
+            for k, v in self.session_gucs.items():
+                cur.execute(f"SET {k} = %s", (v,))
+        conn.commit()
+        self.conn = conn
+
+    def close(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+    def _ensure_connected(self) -> None:
+        if self.conn is None or self.conn.closed:
+            self.connect()
+
+    def execute(self, sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+        self._ensure_connected()
+        stmt = f"EXPLAIN (COSTS OFF) {sql}" if explain else sql
+        t0 = time.monotonic()
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+                cur.execute(stmt)
+                elapsed = (time.monotonic() - t0) * 1000.0
+                if cur.description is not None:
+                    oids = tuple(int(d.type_code) for d in cur.description)
+                    fetched = cur.fetchmany(MAX_COMPARE_ROWS + 1)
+                    truncated = len(fetched) > MAX_COMPARE_ROWS
+                    rows = [tuple(r) for r in fetched[:MAX_COMPARE_ROWS]]
+                    res = SessionResult(
+                        ok=True,
+                        rows=rows,
+                        col_type_oids=oids,
+                        rowcount=cur.rowcount,
+                        command_tag=cur.statusmessage or "",
+                        truncated=truncated,
+                        elapsed_ms=elapsed,
+                    )
+                else:
+                    res = SessionResult(
+                        ok=True,
+                        rows=[],
+                        col_type_oids=(),
+                        rowcount=cur.rowcount,
+                        command_tag=cur.statusmessage or "",
+                        truncated=False,
+                        elapsed_ms=elapsed,
+                    )
+            self.conn.rollback()
+            return res
+        except psycopg2.Error as exc:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            msg = str(exc).strip()
+            sqlstate = getattr(exc, "pgcode", None) or _extract_sqlstate(msg)
+            crashed = (
+                isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+                or (self.conn is None or bool(self.conn.closed))
+                or _looks_like_crash(msg)
+            )
+            timed_out = _is_timeout_error(sqlstate, msg)
+            if self.conn is not None and not self.conn.closed:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    crashed = True
+            return SessionResult(
+                ok=False,
+                sqlstate=sqlstate,
+                error_msg=msg,
+                timed_out=timed_out,
+                crashed=crashed,
+                elapsed_ms=elapsed,
+            )
+
+
+class PsqlSession:
+    """Subprocess psql fallback when psycopg2 is unavailable."""
+
+    def __init__(self, cluster: DisposablePGCluster, session_gucs: dict[str, str]) -> None:
+        self.cluster = cluster
+        self.session_gucs = dict(session_gucs)
+
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def execute(self, sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
+        clean = sql.strip().rstrip(";")
+        if explain:
+            clean = f"EXPLAIN (COSTS OFF) {clean}"
+        marker_begin = "__YAAP_SQLSMITH_BEGIN__"
+        marker_end = "__YAAP_SQLSMITH_END__"
+        lines = [
+            "\\set VERBOSITY verbose",
+            f"\\pset null '{NULL_SENTINEL}'",
+            f"\\pset fieldsep '{FIELD_SEP}'",
+            f"\\pset recordsep '{ROW_SEP}'",
+            "\\pset tuples_only on",
+            "\\pset format unaligned",
+            "\\pset footer off",
+            "SET lc_messages = 'C';",
+            "SET datestyle = 'ISO, MDY';",
+            "SET intervalstyle = 'postgres';",
+            "SET TimeZone = 'UTC';",
+            "SET extra_float_digits = 0;",
+        ]
+        if not self.cluster.shared_preload:
+            lines.append(f"LOAD '{self.cluster.yaap_lib}';")
+        for k, v in self.session_gucs.items():
+            lines.append(f"SET {k} = {v};")
+        lines.extend(
+            [
+                "BEGIN;",
+                f"SET LOCAL statement_timeout = {int(timeout_ms)};",
+                f"\\echo {marker_begin}",
+                f"{clean};",
+                f"\\echo {marker_end}",
+                "ROLLBACK;",
+            ]
+        )
+        script = "\n".join(lines) + "\n"
+        cmd = self.cluster.psql_base_cmd() + ["-q"]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=script,
+                capture_output=True,
+                text=True,
+                timeout=(timeout_ms / 1000.0) + 10.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            return SessionResult(
+                ok=False,
+                error_msg=(exc.stderr or "subprocess timed out") if isinstance(exc.stderr, str) else "timeout",
+                timed_out=True,
+                elapsed_ms=elapsed,
+            )
+
+        elapsed = (time.monotonic() - t0) * 1000.0
+        sqlstate = _extract_sqlstate(proc.stderr)
+        crashed = _looks_like_crash(proc.stderr)
+        timed_out = _is_timeout_error(sqlstate, proc.stderr)
+        if proc.returncode != 0:
+            return SessionResult(
+                ok=False,
+                sqlstate=sqlstate,
+                error_msg=proc.stderr.strip(),
+                timed_out=timed_out,
+                crashed=crashed,
+                elapsed_ms=elapsed,
+            )
+
+        payload = proc.stdout
+        b_idx = payload.find(marker_begin + "\n")
+        if b_idx != -1:
+            payload = payload[b_idx + len(marker_begin) + 1 :]
+        e_idx = payload.find("\n" + marker_end)
+        if e_idx != -1:
+            payload = payload[:e_idx]
+        elif payload.endswith(marker_end + "\n"):
+            payload = payload[: -(len(marker_end) + 1)]
+        if payload.endswith("\n"):
+            payload = payload[:-1]
+
+        rows: list[tuple[Optional[str], ...]] = []
+        truncated = False
+        if payload:
+            raw_rows = payload.split(ROW_SEP)
+            if raw_rows and raw_rows[-1] == "":
+                raw_rows.pop()
+            if len(raw_rows) > MAX_COMPARE_ROWS:
+                truncated = True
+                raw_rows = raw_rows[:MAX_COMPARE_ROWS]
+            for rr in raw_rows:
+                rows.append(tuple(None if c == NULL_SENTINEL else c for c in rr.split(FIELD_SEP)))
+
+        return SessionResult(
+            ok=True,
+            rows=rows,
+            col_type_oids=(),
+            rowcount=len(rows) if rows else -1,
+            truncated=truncated,
+            elapsed_ms=elapsed,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Crash Capture, Fingerprinting & Structural SQL Minimization
+# ---------------------------------------------------------------------------
+
+
+def capture_crash_artifacts(
+    core_dir: Optional[Path],
+    pg_bin: Path,
+    seen_cores: set[Path],
+    cluster: DisposablePGCluster,
+) -> tuple[str, str]:
+    """Extract gdb backtrace from any newly dumped core file and read PG log tail."""
+    backtrace = ""
+    if core_dir and core_dir.is_dir():
+        # Briefly allow the kernel a moment to finish writing the core dump
+        new_cores: list[Path] = []
+        for _ in range(5):
+            candidates = sorted(
+                (p for p in core_dir.iterdir() if p.is_file() and p not in seen_cores),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if candidates:
+                new_cores = candidates
+                break
+            time.sleep(0.1)
+
+        postgres_bin = str(pg_bin / "postgres")
+        for core_path in new_cores:
+            seen_cores.add(core_path)
+            if not backtrace:
+                try:
+                    gdb = subprocess.run(
+                        [
+                            "gdb",
+                            "-batch",
+                            "-ex",
+                            "set pagination off",
+                            "-ex",
+                            "bt 40",
+                            "-ex",
+                            "thread apply all bt",
+                            postgres_bin,
+                            str(core_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    backtrace = (gdb.stdout or gdb.stderr or "").strip()
+                except Exception as exc:
+                    backtrace = f"(gdb failed: {exc})"
+            # Delete raw core dumps immediately to avoid filling CI runner disk
+            core_path.unlink(missing_ok=True)
+
+    pg_log_tail = cluster.read_log_tail(120)
+    return backtrace, pg_log_tail
+
+
+def _extract_explain_skeleton(explain_text: str) -> str:
+    ops: list[str] = []
+    for line in explain_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("->"):
+            s = s[2:].strip()
+        if s.startswith(("Planner:", "Compiled Pipelines", "Execution", "Deform", "JIT")):
+            continue
+        op_name = s.split("(", 1)[0].strip()
+        if op_name and not op_name.startswith(("Filter:", "Output:", "Hash Cond:", "Join Filter:", "Sort Key:", "Group Key:", "Index Cond:", "Recheck Cond:")):
+            ops.append(op_name)
+    return " -> ".join(ops[:12]) if ops else "unknown_plan"
+
+
+def _normalize_error_template(err: str) -> str:
+    first_line = ""
+    for line in err.splitlines():
+        s = line.strip()
+        if s:
+            first_line = s
+            break
+    first_line = re.sub(r"\"[^\"]+\"", "\"<id>\"", first_line)
+    first_line = re.sub(r"'[^']+'", "'<lit>'", first_line)
+    first_line = re.sub(r"\b\d+\b", "<n>", first_line)
+    return first_line[:160]
+
+
+def _extract_crash_signature(backtrace: str, pg_log_tail: str) -> str:
+    for line in pg_log_tail.splitlines():
+        if "TRAP:" in line or "FailedAssertion" in line:
+            clean = re.sub(r"^.*?(TRAP:|FailedAssertion)", r"\1", line).strip()
+            return clean[:180]
+
+    frames: list[str] = []
+    skip_funcs = {
+        "__GI_raise",
+        "__GI_abort",
+        "abort",
+        "raise",
+        "__pthread_kill_implementation",
+        "pthread_kill",
+        "ExceptionalCondition",
+        "errfinish",
+        "__assert_fail",
+    }
+    for line in backtrace.splitlines():
+        m = re.match(r"^#\d+\s+(?:0x[0-9a-fA-F]+\s+in\s+)?([^\s(]+)", line.strip())
+        if not m:
+            continue
+        fn = m.group(1)
+        if fn in skip_funcs or fn.startswith(("__libc", "libc.so", "??")):
+            continue
+        frames.append(fn)
+        if len(frames) >= 3:
+            break
+    if frames:
+        return " | ".join(frames)[:180]
+
+    for line in reversed(pg_log_tail.splitlines()):
+        if any(k in line for k in ("terminated by signal", "Segmentation fault", "AddressSanitizer", "UndefinedBehaviorSanitizer")):
+            return re.sub(r"\bPID \d+\b", "PID <n>", line).strip()[:180]
+    return "backend_crash"
+
+
+def compute_bug_fingerprint(
+    status: str,
+    actual_path: str,
+    pg_sqlstate: str = "",
+    yaap_sqlstate: str = "",
+    yaap_error: str = "",
+    explain_text: str = "",
+    backtrace: str = "",
+    pg_log_tail: str = "",
+) -> tuple[str, str]:
+    """Return (12-char sha256 fingerprint, human-readable summary)."""
+    if status == BUG_CRASH:
+        sig = _extract_crash_signature(backtrace, pg_log_tail)
+        key = f"{status}|{actual_path}|{sig}"
+        summary = sig
+    elif status in (BUG_INTERNAL_ERROR, BUG_ERROR_MISMATCH):
+        tmpl = _normalize_error_template(yaap_error)
+        key = f"{status}|{actual_path}|{pg_sqlstate}|{yaap_sqlstate}|{tmpl}"
+        summary = f"pg={pg_sqlstate or 'OK'} yaap={yaap_sqlstate or 'OK'} {tmpl}"
+    else:
+        skel = _extract_explain_skeleton(explain_text)
+        key = f"{status}|{actual_path}|{skel}"
+        summary = f"{actual_path}: {skel}"
+
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return digest, summary[:160]
+
+
+def _find_top_level_keyword(sql: str, keyword_re: str, start: int = 0) -> Optional[re.Match[str]]:
+    """Find a regex match at paren depth 0 outside strings and comments."""
+    depth = 0
+    state = "NORMAL"
+    block_depth = 0
+    dollar_tag = ""
+    i = 0
+    n = len(sql)
+    top_mask = [False] * n
+    while i < n:
+        ch = sql[i]
+        if state == "NORMAL":
+            if ch == "'":
+                state = "SINGLE"
+                i += 1
+            elif ch == '"':
+                state = "DOUBLE"
+                i += 1
+            elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+                nl = sql.find("\n", i)
+                i = n if nl == -1 else nl + 1
+            elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+                block_depth = 1
+                state = "BLOCK"
+                i += 2
+            elif ch == "$":
+                tag = _match_dollar_tag(sql, i)
+                if tag:
+                    dollar_tag = tag
+                    state = "DOLLAR"
+                    i += len(tag)
+                else:
+                    top_mask[i] = (depth == 0)
+                    i += 1
+            else:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                else:
+                    top_mask[i] = (depth == 0)
+                i += 1
+        elif state == "SINGLE":
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                state = "NORMAL"
+            i += 1
+        elif state == "DOUBLE":
+            if ch == '"':
+                if i + 1 < n and sql[i + 1] == '"':
+                    i += 2
+                    continue
+                state = "NORMAL"
+            i += 1
+        elif state == "BLOCK":
+            if sql[i : i + 2] == "/*":
+                block_depth += 1
+                i += 2
+            elif sql[i : i + 2] == "*/":
+                block_depth -= 1
+                i += 2
+                if block_depth <= 0:
+                    state = "NORMAL"
+            else:
+                i += 1
+        elif state == "DOLLAR":
+            if sql.startswith(dollar_tag, i):
+                i += len(dollar_tag)
+                dollar_tag = ""
+                state = "NORMAL"
+            else:
+                i += 1
+
+    pat = re.compile(keyword_re, flags=re.IGNORECASE)
+    for m in pat.finditer(sql, start):
+        if m.start() < n and top_mask[m.start()]:
+            return m
+    return None
+
+
+def _split_top_level(text: str, sep_pattern: Optional[str] = None, sep_char: Optional[str] = None) -> list[tuple[int, int]]:
+    """Return slice spans (start, end) splitting `text` at top-level delimiter."""
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    state = "NORMAL"
+    block_depth = 0
+    dollar_tag = ""
+    i = 0
+    n = len(text)
+    cur_start = 0
+    sep_re = re.compile(sep_pattern, flags=re.IGNORECASE) if sep_pattern else None
+
+    while i < n:
+        ch = text[i]
+        if state == "NORMAL":
+            if ch == "'":
+                state = "SINGLE"
+                i += 1
+                continue
+            if ch == '"':
+                state = "DOUBLE"
+                i += 1
+                continue
+            if ch == "-" and i + 1 < n and text[i + 1] == "-":
+                nl = text.find("\n", i)
+                i = n if nl == -1 else nl + 1
+                continue
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                block_depth = 1
+                state = "BLOCK"
+                i += 2
+                continue
+            if ch == "$":
+                tag = _match_dollar_tag(text, i)
+                if tag:
+                    dollar_tag = tag
+                    state = "DOLLAR"
+                    i += len(tag)
+                    continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if sep_char and ch == sep_char:
+                    spans.append((cur_start, i))
+                    cur_start = i + 1
+                    i += 1
+                    continue
+                if sep_re:
+                    m = sep_re.match(text, i)
+                    if m:
+                        spans.append((cur_start, m.start()))
+                        cur_start = m.end()
+                        i = m.end()
+                        continue
+            i += 1
+        elif state == "SINGLE":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                state = "NORMAL"
+            i += 1
+        elif state == "DOUBLE":
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                state = "NORMAL"
+            i += 1
+        elif state == "BLOCK":
+            if text[i : i + 2] == "/*":
+                block_depth += 1
+                i += 2
+            elif text[i : i + 2] == "*/":
+                block_depth -= 1
+                i += 2
+                if block_depth <= 0:
+                    state = "NORMAL"
+            else:
+                i += 1
+        elif state == "DOLLAR":
+            if text.startswith(dollar_tag, i):
+                i += len(dollar_tag)
+                dollar_tag = ""
+                state = "NORMAL"
+            else:
+                i += 1
+
+    spans.append((cur_start, n))
+    return spans
+
+
+def _sql_reduction_candidates(sql: str) -> list[str]:
+    """Generate structurally simpler SQL candidates preserving validity."""
+    cands: list[str] = []
+    s = sql.strip().rstrip(";")
+
+    # 1. Drop trailing optional top-level clauses
+    for kw in (
+        r"\bFOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)\b",
+        r"\bOFFSET\s+",
+        r"\bLIMIT\s+",
+        r"\bORDER\s+BY\b",
+        r"\bHAVING\b",
+    ):
+        m = _find_top_level_keyword(s, kw)
+        if m:
+            # Cut up to next major trailing clause or end
+            tail_m = _find_top_level_keyword(
+                s,
+                r"\b(?:ORDER\s+BY|LIMIT|OFFSET|FETCH\s+(?:FIRST|NEXT)|FOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE))\b",
+                start=m.end(),
+            )
+            cut_end = tail_m.start() if tail_m else len(s)
+            cand = (s[: m.start()] + " " + s[cut_end:]).strip()
+            if cand and cand != s:
+                cands.append(cand)
+
+    # 2. Drop or reduce top-level WHERE clause
+    mw = _find_top_level_keyword(s, r"\bWHERE\b")
+    if mw:
+        after_w = _find_top_level_keyword(
+            s,
+            r"\b(?:GROUP\s+BY|HAVING|WINDOW|UNION|INTERSECT|EXCEPT|ORDER\s+BY|LIMIT|OFFSET|FETCH|FOR\s+(?:UPDATE|SHARE)|RETURNING)\b",
+            start=mw.end(),
+        )
+        w_end = after_w.start() if after_w else len(s)
+        where_body = s[mw.end() : w_end]
+        no_where = (s[: mw.start()] + " " + s[w_end:]).strip()
+        if no_where:
+            cands.append(no_where)
+        for sep_re in (r"\s+AND\s+", r"\s+OR\s+"):
+            parts_spans = _split_top_level(where_body, sep_pattern=sep_re)
+            if len(parts_spans) > 1:
+                joiner = " AND " if "AND" in sep_re else " OR "
+                parts = [where_body[a:b].strip() for a, b in parts_spans]
+                for i in range(len(parts)):
+                    reduced = joiner.join(parts[:i] + parts[i + 1 :])
+                    cands.append((s[: mw.end()] + " " + reduced + " " + s[w_end:]).strip())
+
+    # 3. Shrink top-level SELECT target list
+    ms = _find_top_level_keyword(s, r"\bSELECT\b(?:\s+DISTINCT\b)?")
+    mf = _find_top_level_keyword(s, r"\bFROM\b", start=ms.end()) if ms else None
+    if ms and mf:
+        proj = s[ms.end() : mf.start()]
+        col_spans = _split_top_level(proj, sep_char=",")
+        if len(col_spans) > 1:
+            cols = [proj[a:b].strip() for a, b in col_spans]
+            for i in range(len(cols)):
+                reduced_proj = ", ".join(cols[:i] + cols[i + 1 :])
+                cands.append((s[: ms.end()] + " " + reduced_proj + " " + s[mf.start() :]).strip())
+
+    # 4. Simplify CTEs in WITH clause (drop individual CTEs or unwrap final query)
+    mwith = _find_top_level_keyword(s, r"\bWITH\b(?:\s+RECURSIVE\b)?")
+    if mwith and mwith.start() == 0:
+        mbody = _find_top_level_keyword(s, r"\b(?:SELECT|INSERT|UPDATE|DELETE|MERGE)\b", start=mwith.end())
+        if mbody:
+            cands.append(s[mbody.start() :].strip())
+            cte_block = s[mwith.end() : mbody.start()]
+            cte_spans = _split_top_level(cte_block, sep_char=",")
+            if len(cte_spans) > 1:
+                ctes = [cte_block[a:b].strip() for a, b in cte_spans]
+                for i in range(len(ctes)):
+                    reduced_ctes = ", ".join(ctes[:i] + ctes[i + 1 :])
+                    cands.append(f"WITH {reduced_ctes} {s[mbody.start():]}".strip())
+
+    # 5. Simplify parenthesized subexpressions -> NULL / true / 1
+    paren_spans: list[tuple[int, int]] = []
+    stack: list[int] = []
+    state = "NORMAL"
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if state == "NORMAL":
+            if ch == "'":
+                state = "SINGLE"
+            elif ch == '"':
+                state = "DOUBLE"
+            elif ch == "(":
+                stack.append(i)
+            elif ch == ")" and stack:
+                start_idx = stack.pop()
+                if i - start_idx > 12:
+                    paren_spans.append((start_idx, i + 1))
+        elif state == "SINGLE" and ch == "'":
+            if i + 1 < n and s[i + 1] == "'":
+                i += 1
+            else:
+                state = "NORMAL"
+        elif state == "DOUBLE" and ch == '"':
+            if i + 1 < n and s[i + 1] == '"':
+                i += 1
+            else:
+                state = "NORMAL"
+        i += 1
+
+    # Prioritize medium-to-large parenthesized chunks (up to 6 candidates)
+    paren_spans.sort(key=lambda ab: ab[1] - ab[0], reverse=True)
+    for a, b in paren_spans[:4]:
+        for repl in ("NULL", "true", "1"):
+            cand = (s[:a] + repl + s[b:]).strip()
+            if len(cand) < len(s):
+                cands.append(cand)
+
+    # Deduplicate and normalize whitespace slightly only as last candidate
+    compact = " ".join(s.split())
+    if len(compact) < len(s):
+        cands.append(compact)
+
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for c in cands:
+        if c not in seen and len(c) < len(s):
+            seen.add(c)
+            uniq.append(c)
+    return uniq
+
+
+class _SqlreduceBudgetExceeded(Exception):
+    """Raised internally when AST reduction reaches its probe or time limit."""
+
+
+def minimize_with_sqlreduce(
+    sql: str,
+    repro_fn: Callable[[str], bool],
+    max_probes: int = 200,
+    max_seconds: float = 45.0,
+    sqlreduce_mod=None,
+    pglast_mod=None,
+    raw_stream_cls=None,
+) -> Optional[str]:
+    """Minimize SQL using credativ/sqlreduce (pglast AST) with differential oracle callback."""
+    sr = _sqlreduce_mod if sqlreduce_mod is None else sqlreduce_mod
+    pg = pglast if pglast_mod is None else pglast_mod
+    rs_cls = RawStream if raw_stream_cls is None else raw_stream_cls
+    if sr is None or pg is None or rs_cls is None:
+        return None
+
+    try:
+        parsetree = pg.parse_sql(sql)
+        regenerated = rs_cls()(parsetree)
+    except Exception:
+        return None
+
+    if not regenerated or not repro_fn(regenerated):
+        return None
+
+    state = {
+        "called": 0,
+        "database": "",
+        "debug": False,
+        "expected_error": "__YAAP_REPRO__",
+        "parsetree": parsetree,
+        "regenerated_query": regenerated,
+        "seen": {regenerated},
+        "terminal": False,
+        "timeout": "5000ms",
+        "use_sqlstate": False,
+        "verbose": False,
+    }
+
+    probes = 0
+    deadline = time.monotonic() + max_seconds
+    orig_run_query = getattr(sr, "run_query", None)
+
+    def _budgeted_run_query(_state, cand_query: str) -> str:
+        nonlocal probes
+        if probes >= max_probes or time.monotonic() >= deadline:
+            raise _SqlreduceBudgetExceeded()
+        probes += 1
+        return "__YAAP_REPRO__" if repro_fn(cand_query) else "__NO_REPRO__"
+
+    sr.run_query = _budgeted_run_query
+    try:
+        sr.reduce_loop(state)
+    except (_SqlreduceBudgetExceeded, Exception):
+        # Preserve the last verified reduced parsetree even on budget stop or AST quirks
+        pass
+    finally:
+        if orig_run_query is not None:
+            sr.run_query = orig_run_query
+
+    try:
+        reduced = rs_cls()(state["parsetree"]).strip().rstrip(";")
+    except Exception:
+        return None
+    return reduced or None
+
+
+def minimize_sqlsmith_query(
+    sql: str,
+    repro_fn: Callable[[str], bool],
+    max_probes: int = 35,
+    max_seconds: float = 15.0,
+) -> str:
+    """Iteratively shrink SQL while preserving bug reproduction."""
+    best = sql.strip().rstrip(";")
+    deadline = time.monotonic() + max_seconds
+    probes = 0
+    while probes < max_probes and time.monotonic() < deadline:
+        improved = False
+        for cand in _sql_reduction_candidates(best):
+            if probes >= max_probes or time.monotonic() >= deadline:
+                break
+            probes += 1
+            if repro_fn(cand):
+                best = cand
+                improved = True
+                break
+        if not improved:
+            break
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Differential Runner Core
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BugRecord:
+    fingerprint: str
+    status: str
+    summary: str
+    actual_path: str
+    stmt_kind: str
+    count: int
+    shard: str
+    seed: int
+    query_index: int
+    original_sql: str
+    minimized_sql: str
+    pg_sqlstate: str = ""
+    yaap_sqlstate: str = ""
+    pg_error: str = ""
+    yaap_error: str = ""
+    detail: str = ""
+    explain_text: str = ""
+    backtrace: str = ""
+    pg_log_tail: str = ""
+    gucs: dict[str, str] = field(default_factory=dict)
+    intermittent: bool = False
+    minimizer: str = "none"
+
+
+@dataclass
+class EvalOutcome:
+    category: str
+    bug_status: Optional[str] = None
+    actual_path: str = "unknown"
+    detail: str = ""
+    pg_sqlstate: str = ""
+    yaap_sqlstate: str = ""
+    pg_error: str = ""
+    yaap_error: str = ""
+    explain_text: str = ""
+    backtrace: str = ""
+    pg_log_tail: str = ""
+    intermittent: bool = False
+
+
+class SqlsmithHarness:
+    """Coordinates Oracle & YAAP sessions, crash recovery, dedup, and reporting."""
+
+    def __init__(
+        self,
+        cluster: DisposablePGCluster,
+        pg_bin: Path,
+        yaap_gucs: dict[str, str],
+        numeric_mode: str = "strict",
+        timeout_ms: int = 5000,
+        core_dir: Optional[Path] = None,
+        shard_name: str = "local",
+        seed: int = 0,
+        out_dir: Optional[Path] = None,
+        max_crashes: int = 200,
+    ) -> None:
+        self.cluster = cluster
+        self.pg_bin = pg_bin
+        self.yaap_gucs = dict(yaap_gucs)
+        self.numeric_mode = numeric_mode
+        self.timeout_ms = timeout_ms
+        self.core_dir = core_dir
+        self.shard_name = shard_name
+        self.seed = seed
+        self.out_dir = out_dir
+        self.max_crashes = max_crashes
+        self.seen_cores: set[Path] = set()
+        if core_dir and core_dir.is_dir():
+            self.seen_cores = {p for p in core_dir.iterdir() if p.is_file()}
+
+        self.pg_gucs = {"pg_yaap.enabled": "off"}
+        self.yaap_session_gucs = {"pg_yaap.enabled": "on", **self.yaap_gucs}
+        self.pg_session = self._make_session(self.pg_gucs)
+        self.yaap_session = self._make_session(self.yaap_session_gucs)
+
+        self.stats: Counter[str] = Counter()
+        self.stmt_kinds: Counter[str] = Counter()
+        self.bugs_by_fp: dict[str, BugRecord] = {}
+        self.consecutive_restart_failures = 0
+
+    def _make_session(self, gucs: dict[str, str]):
+        if HAS_PSYCOPG2:
+            return PsycopgSession(self.cluster.pg_conninfo(), gucs)
+        return PsqlSession(self.cluster, gucs)
+
+    def close(self) -> None:
+        self.pg_session.close()
+        self.yaap_session.close()
+
+    def _recover_from_crash(self) -> tuple[str, str]:
+        backtrace, pg_log_tail = capture_crash_artifacts(
+            self.core_dir, self.pg_bin, self.seen_cores, self.cluster
+        )
+        self.pg_session.close()
+        self.yaap_session.close()
+        try:
+            self.cluster.restart(immediate=True)
+            self.pg_session = self._make_session(self.pg_gucs)
+            self.yaap_session = self._make_session(self.yaap_session_gucs)
+            self.consecutive_restart_failures = 0
+        except Exception as exc:
+            self.consecutive_restart_failures += 1
+            pg_log_tail = f"{pg_log_tail}\n[harness restart error]: {exc}"
+        return backtrace, pg_log_tail
+
+    def _recheck_pg_deterministic(self, sql: str, first: SessionResult, ordered: bool) -> bool:
+        second = self.pg_session.execute(sql, timeout_ms=self.timeout_ms, explain=False)
+        if second.crashed or second.timed_out:
+            return False
+        if first.ok != second.ok:
+            return False
+        if not first.ok:
+            return first.sqlstate == second.sqlstate
+        if first.truncated != second.truncated:
+            return False
+        if first.truncated and second.truncated:
+            return True
+        if not first.rows and not second.rows and first.col_type_oids == () and second.col_type_oids == ():
+            return first.rowcount == second.rowcount
+        eq, _ = compare_sqlsmith_results(
+            first.rows,
+            second.rows,
+            col_type_oids=first.col_type_oids,
+            ordered=ordered,
+            numeric_mode=self.numeric_mode,
+        )
+        return eq
+
+    def evaluate_statement(self, sql: str, props: SqlProperties, recover_on_crash: bool = True) -> EvalOutcome:
+        # 1. Observe execution path via EXPLAIN (COSTS OFF) under YAAP
+        exp_res = self.yaap_session.execute(sql, timeout_ms=self.timeout_ms, explain=True)
+        if exp_res.crashed or not self.cluster.is_alive():
+            bt, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
+            return EvalOutcome(
+                category=BUG_CRASH,
+                bug_status=BUG_CRASH,
+                actual_path="explain",
+                detail="PostgreSQL backend crashed during EXPLAIN under pg_yaap",
+                yaap_sqlstate=exp_res.sqlstate,
+                yaap_error=exp_res.error_msg[:500],
+                backtrace=bt,
+                pg_log_tail=log_tail,
+            )
+
+        explain_text = "\n".join(str(r[0]) for r in exp_res.rows if r and r[0] is not None) if exp_res.ok else exp_res.error_msg
+        used_yaap = exp_res.ok and (
+            "Planner: YAAP optimizer" in explain_text or "Compiled Pipelines (" in explain_text
+        )
+        actual_path = "yaap" if used_yaap else ("pg_fallback" if exp_res.ok else "error")
+
+        # 2. Execute on native PostgreSQL (Oracle)
+        pg_res = self.pg_session.execute(sql, timeout_ms=self.timeout_ms, explain=False)
+        if pg_res.crashed or not self.cluster.is_alive():
+            bt, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
+            return EvalOutcome(
+                category=BUG_CRASH,
+                bug_status=BUG_CRASH,
+                actual_path=actual_path,
+                detail="PostgreSQL backend crashed during native oracle execution",
+                pg_sqlstate=pg_res.sqlstate,
+                pg_error=pg_res.error_msg[:500],
+                explain_text=explain_text[:2000],
+                backtrace=bt,
+                pg_log_tail=log_tail,
+            )
+
+        # 3. Execute on pg_yaap
+        yaap_res = self.yaap_session.execute(sql, timeout_ms=self.timeout_ms, explain=False)
+        if yaap_res.crashed or not self.cluster.is_alive():
+            bt, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
+            return EvalOutcome(
+                category=BUG_CRASH,
+                bug_status=BUG_CRASH,
+                actual_path=actual_path,
+                detail="PostgreSQL backend crashed during pg_yaap execution",
+                pg_sqlstate=pg_res.sqlstate,
+                yaap_sqlstate=yaap_res.sqlstate,
+                pg_error=pg_res.error_msg[:500],
+                yaap_error=yaap_res.error_msg[:500],
+                explain_text=explain_text[:2000],
+                backtrace=bt,
+                pg_log_tail=log_tail,
+            )
+
+        # 4. Internal errors (XX000/XX001/XX002) are NEVER ignored
+        if (not yaap_res.ok) and yaap_res.sqlstate.startswith("XX"):
+            if pg_res.ok or pg_res.sqlstate != yaap_res.sqlstate:
+                return EvalOutcome(
+                    category=BUG_INTERNAL_ERROR,
+                    bug_status=BUG_INTERNAL_ERROR,
+                    actual_path=actual_path,
+                    detail=f"YAAP raised internal error SQLSTATE={yaap_res.sqlstate}",
+                    pg_sqlstate=pg_res.sqlstate,
+                    yaap_sqlstate=yaap_res.sqlstate,
+                    pg_error=pg_res.error_msg[:500],
+                    yaap_error=yaap_res.error_msg[:500],
+                    explain_text=explain_text[:2000],
+                )
+
+        # 5. Timeouts / hangs
+        if pg_res.timed_out:
+            return EvalOutcome(category=STATUS_TIMEOUT_ORACLE, actual_path=actual_path)
+
+        if yaap_res.timed_out:
+            if pg_res.ok and pg_res.elapsed_ms < 1000.0:
+                generous_ms = max(self.timeout_ms * 3, 15000)
+                yaap_recheck = self.yaap_session.execute(sql, timeout_ms=generous_ms, explain=False)
+                if yaap_recheck.crashed or not self.cluster.is_alive():
+                    bt, log_tail = self._recover_from_crash() if recover_on_crash else ("", self.cluster.read_log_tail(80))
+                    return EvalOutcome(
+                        category=BUG_CRASH,
+                        bug_status=BUG_CRASH,
+                        actual_path=actual_path,
+                        detail="Backend crashed during timeout re-check",
+                        explain_text=explain_text[:2000],
+                        backtrace=bt,
+                        pg_log_tail=log_tail,
+                    )
+                if yaap_recheck.timed_out:
+                    return EvalOutcome(
+                        category=BUG_HANG_TIMEOUT,
+                        bug_status=BUG_HANG_TIMEOUT,
+                        actual_path=actual_path,
+                        detail=(
+                            f"YAAP timed out after {generous_ms}ms while PG finished in "
+                            f"{pg_res.elapsed_ms:.1f}ms"
+                        ),
+                        explain_text=explain_text[:2000],
+                    )
+            return EvalOutcome(category=STATUS_TIMEOUT_YAAP_SLOW, actual_path=actual_path)
+
+        # 6. GUC introspection under fallback (pg_yaap.enabled itself differs between runs)
+        if props.touches_guc_introspection and actual_path == "pg_fallback":
+            return EvalOutcome(category=STATUS_SKIP_ENV_GUC, actual_path=actual_path)
+
+        # 7. Error parity
+        if (not pg_res.ok) or (not yaap_res.ok):
+            if (not pg_res.ok) and (not yaap_res.ok):
+                same_state = (pg_res.sqlstate == yaap_res.sqlstate) or (
+                    len(pg_res.sqlstate) >= 2
+                    and len(yaap_res.sqlstate) >= 2
+                    and pg_res.sqlstate[:2] == yaap_res.sqlstate[:2]
+                )
+                if same_state:
+                    return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
+
+            if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+
+            # Data-dependent runtime error (22xxx) on unordered LIMIT can legitimately differ
+            has_unordered_limit = props.has_inner_unordered_limit or (
+                (props.top_level_limit is not None or props.has_top_level_limit_expr)
+                and not props.has_top_level_order_by
+            )
+            if has_unordered_limit and (pg_res.ok != yaap_res.ok):
+                err_state = pg_res.sqlstate if not pg_res.ok else yaap_res.sqlstate
+                if err_state.startswith("22"):
+                    return EvalOutcome(category=STATUS_SKIP_UNORDERED_LIMIT, actual_path=actual_path)
+
+            return EvalOutcome(
+                category=BUG_ERROR_MISMATCH,
+                bug_status=BUG_ERROR_MISMATCH,
+                actual_path=actual_path,
+                detail=(
+                    f"Error mismatch: pg_ok={pg_res.ok} ({pg_res.sqlstate}) vs "
+                    f"yaap_ok={yaap_res.ok} ({yaap_res.sqlstate})"
+                ),
+                pg_sqlstate=pg_res.sqlstate,
+                yaap_sqlstate=yaap_res.sqlstate,
+                pg_error=pg_res.error_msg[:500],
+                yaap_error=yaap_res.error_msg[:500],
+                explain_text=explain_text[:2000],
+            )
+
+        # 8. Truncation check (> MAX_COMPARE_ROWS)
+        if pg_res.truncated or yaap_res.truncated:
+            if pg_res.truncated and yaap_res.truncated:
+                return EvalOutcome(category=STATUS_PASS_LARGE_TRUNCATED, actual_path=actual_path)
+            if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+            return EvalOutcome(
+                category=BUG_WRONG_RESULT,
+                bug_status=BUG_WRONG_RESULT,
+                actual_path=actual_path,
+                detail=(
+                    f"Truncated row-count mismatch: pg_rows={len(pg_res.rows)} (trunc={pg_res.truncated}) "
+                    f"vs yaap_rows={len(yaap_res.rows)} (trunc={yaap_res.truncated})"
+                ),
+                explain_text=explain_text[:2000],
+            )
+
+        # 9. DML without RETURNING -> verify affected rowcount when available
+        if (
+            props.stmt_kind in ("insert", "update", "delete", "merge")
+            and not pg_res.rows
+            and not yaap_res.rows
+            and pg_res.col_type_oids == ()
+            and yaap_res.col_type_oids == ()
+        ):
+            if pg_res.rowcount == yaap_res.rowcount:
+                return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
+            if not self._recheck_pg_deterministic(sql, pg_res, ordered=False):
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+            return EvalOutcome(
+                category=BUG_WRONG_RESULT,
+                bug_status=BUG_WRONG_RESULT,
+                actual_path=actual_path,
+                detail=f"DML rowcount mismatch: pg={pg_res.rowcount} vs yaap={yaap_res.rowcount}",
+                explain_text=explain_text[:2000],
+            )
+
+        # 10. Row comparison
+        eq_unordered, diff_unordered = compare_sqlsmith_results(
+            pg_res.rows,
+            yaap_res.rows,
+            col_type_oids=pg_res.col_type_oids,
+            ordered=False,
+            numeric_mode=self.numeric_mode,
+        )
+        if props.has_top_level_order_by:
+            if not eq_unordered:
+                if not self._recheck_pg_deterministic(sql, pg_res, ordered=False):
+                    return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+                return EvalOutcome(
+                    category=BUG_WRONG_RESULT,
+                    bug_status=BUG_WRONG_RESULT,
+                    actual_path=actual_path,
+                    detail=diff_unordered,
+                    explain_text=explain_text[:2000],
+                )
+            eq_ordered, _ = compare_sqlsmith_results(
+                pg_res.rows,
+                yaap_res.rows,
+                col_type_oids=pg_res.col_type_oids,
+                ordered=True,
+                numeric_mode=self.numeric_mode,
+            )
+            if eq_ordered:
+                return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
+            if not self._recheck_pg_deterministic(sql, pg_res, ordered=True):
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+            return EvalOutcome(category=STATUS_SKIP_ORDER_TIE, actual_path=actual_path)
+
+        if eq_unordered:
+            return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
+
+        # Unordered mismatch -> check unordered LIMIT rules before reporting bug
+        if props.has_inner_unordered_limit or props.has_top_level_limit_expr:
+            return EvalOutcome(category=STATUS_SKIP_UNORDERED_LIMIT, actual_path=actual_path)
+        if props.top_level_limit is not None:
+            if len(pg_res.rows) == len(yaap_res.rows) == props.top_level_limit:
+                return EvalOutcome(category=STATUS_SKIP_UNORDERED_LIMIT, actual_path=actual_path)
+
+        # Self-consistency re-check on PG to suppress TABLESAMPLE / random() / volatile fns
+        if not self._recheck_pg_deterministic(sql, pg_res, ordered=False):
+            return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+
+        yaap_recheck = self.yaap_session.execute(sql, timeout_ms=self.timeout_ms, explain=False)
+        intermittent = False
+        if yaap_recheck.ok:
+            eq_yaap, _ = compare_sqlsmith_results(
+                pg_res.rows,
+                yaap_recheck.rows,
+                col_type_oids=pg_res.col_type_oids,
+                ordered=False,
+                numeric_mode=self.numeric_mode,
+            )
+            intermittent = eq_yaap  # differed once, matched on second run -> race/non-deterministic bug
+
+        return EvalOutcome(
+            category=BUG_WRONG_RESULT,
+            bug_status=BUG_WRONG_RESULT,
+            actual_path=actual_path,
+            detail=diff_unordered,
+            explain_text=explain_text[:2000],
+            intermittent=intermittent,
+        )
+
+    def process_query(self, sql: str, query_index: int) -> bool:
+        """Process one SQL statement; returns False if crash cap exceeded."""
+        props = analyze_sql_determinism(sql)
+        self.stats["total_queries"] += 1
+        self.stmt_kinds[props.stmt_kind] += 1
+
+        outcome = self.evaluate_statement(sql, props, recover_on_crash=True)
+        self.stats[f"cat:{outcome.category}"] += 1
+        if outcome.actual_path == "yaap":
+            self.stats["yaap_claimed"] += 1
+        elif outcome.actual_path == "pg_fallback":
+            self.stats["pg_fallback"] += 1
+        elif outcome.actual_path == "error":
+            self.stats["explain_error"] += 1
+
+        if outcome.bug_status:
+            self.stats["bugs_total"] += 1
+            if outcome.bug_status == BUG_CRASH:
+                self.stats["crashes"] += 1
+
+            fp, summary = compute_bug_fingerprint(
+                status=outcome.bug_status,
+                actual_path=outcome.actual_path,
+                pg_sqlstate=outcome.pg_sqlstate,
+                yaap_sqlstate=outcome.yaap_sqlstate,
+                yaap_error=outcome.yaap_error,
+                explain_text=outcome.explain_text,
+                backtrace=outcome.backtrace,
+                pg_log_tail=outcome.pg_log_tail,
+            )
+            existing = self.bugs_by_fp.get(fp)
+            if existing is None:
+                self.bugs_by_fp[fp] = BugRecord(
+                    fingerprint=fp,
+                    status=outcome.bug_status,
+                    summary=summary,
+                    actual_path=outcome.actual_path,
+                    stmt_kind=props.stmt_kind,
+                    count=1,
+                    shard=self.shard_name,
+                    seed=self.seed,
+                    query_index=query_index,
+                    original_sql=sql,
+                    minimized_sql=sql,
+                    pg_sqlstate=outcome.pg_sqlstate,
+                    yaap_sqlstate=outcome.yaap_sqlstate,
+                    pg_error=outcome.pg_error,
+                    yaap_error=outcome.yaap_error,
+                    detail=outcome.detail,
+                    explain_text=outcome.explain_text,
+                    backtrace=outcome.backtrace,
+                    pg_log_tail=outcome.pg_log_tail,
+                    gucs=dict(self.yaap_gucs),
+                    intermittent=outcome.intermittent,
+                )
+            else:
+                existing.count += 1
+                if len(sql) < len(existing.original_sql):
+                    existing.original_sql = sql
+                    existing.minimized_sql = sql
+                    existing.query_index = query_index
+
+            if self.stats["crashes"] >= self.max_crashes or self.consecutive_restart_failures >= 5:
+                return False
+        return True
+
+    def minimize_bugs(self, top_k: int = 10) -> None:
+        """Minimize non-intermittent unique bugs before persisting artifacts."""
+        if top_k <= 0 or not self.cluster.is_alive():
+            return
+        # Prioritize non-crash bugs first (fast, no restarts), then crash bugs
+        ordered_bugs = sorted(
+            self.bugs_by_fp.values(),
+            key=lambda b: (1 if b.status == BUG_CRASH else 0, -b.count, len(b.original_sql)),
+        )
+        minimized = 0
+        for bug in ordered_bugs:
+            if minimized >= top_k:
+                break
+            if bug.intermittent or not self.cluster.is_alive():
+                continue
+
+            def _repro(cand_sql: str) -> bool:
+                c_props = analyze_sql_determinism(cand_sql)
+                res = self.evaluate_statement(cand_sql, c_props, recover_on_crash=True)
+                if res.bug_status != bug.status:
+                    return False
+                if bug.status == BUG_CRASH:
+                    fp2, _ = compute_bug_fingerprint(
+                        status=res.bug_status,
+                        actual_path=res.actual_path,
+                        pg_sqlstate=res.pg_sqlstate,
+                        yaap_sqlstate=res.yaap_sqlstate,
+                        yaap_error=res.yaap_error,
+                        explain_text=res.explain_text,
+                        backtrace=res.backtrace,
+                        pg_log_tail=res.pg_log_tail,
+                    )
+                    return fp2 == bug.fingerprint
+                return True
+
+            sr_probes = 30 if bug.status == BUG_CRASH else 200
+            reduced = minimize_with_sqlreduce(
+                bug.original_sql,
+                _repro,
+                max_probes=sr_probes,
+                max_seconds=45.0,
+            )
+            if reduced:
+                bug.minimized_sql = reduced
+                bug.minimizer = "sqlreduce"
+            else:
+                bi_probes = 12 if bug.status == BUG_CRASH else 35
+                bug.minimized_sql = minimize_sqlsmith_query(
+                    bug.original_sql, _repro, max_probes=bi_probes, max_seconds=15.0
+                )
+                bug.minimizer = "builtin"
+            minimized += 1
+
+
+def write_sqlsmith_artifacts(
+    out_dir: Path,
+    harness: SqlsmithHarness,
+    meta: dict,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bugs_list = [asdict(b) for b in harness.bugs_by_fp.values()]
+    summary_payload = {
+        "meta": meta,
+        "stats": dict(harness.stats),
+        "stmt_kinds": dict(harness.stmt_kinds),
+        "unique_bugs": len(bugs_list),
+        "bugs": bugs_list,
+    }
+    write_json_report(out_dir / "summary.json", summary_payload)
+
+    bugs_dir = out_dir / "bugs"
+    for bug in harness.bugs_by_fp.values():
+        bdir = bugs_dir / bug.fingerprint
+        bdir.mkdir(parents=True, exist_ok=True)
+        write_json_report(bdir / "bug.json", asdict(bug))
+        guc_lines = "\n".join(f"SET {k} = '{v}';" for k, v in bug.gucs.items())
+        (bdir / "repro.sql").write_text(
+            f"-- SQLsmith fingerprint: {bug.fingerprint}\n"
+            f"-- Status: {bug.status} ({bug.actual_path})\n"
+            f"-- Summary: {bug.summary}\n"
+            f"-- Shard: {bug.shard} | Seed: {bug.seed} | QueryIndex: {bug.query_index} | Count: {bug.count}\n\n"
+            f"SET pg_yaap.enabled = on;\n"
+            f"{guc_lines}\n"
+            f"BEGIN;\n"
+            f"{bug.minimized_sql.rstrip(';')};\n"
+            f"ROLLBACK;\n"
+        )
+        (bdir / "original.sql").write_text(bug.original_sql.rstrip(";") + ";\n")
+        if bug.explain_text:
+            (bdir / "explain.txt").write_text(bug.explain_text + "\n")
+        if bug.backtrace:
+            (bdir / "backtrace.txt").write_text(bug.backtrace + "\n")
+        if bug.pg_log_tail:
+            (bdir / "postgres_log_tail.txt").write_text(bug.pg_log_tail + "\n")
+
+    lines = [
+        f"# SQLsmith Differential Fuzz Report (`{harness.shard_name}`)",
+        "",
+        f"- **Commit**: `{meta['git_commit']}`",
+        f"- **PostgreSQL**: `{meta['pg_version']}`",
+        f"- **Backend Driver**: `{'psycopg2' if HAS_PSYCOPG2 else 'psql'}`",
+        f"- **Minimizer**: `{'sqlreduce' if meta.get('sqlreduce_available') else 'builtin'}`",
+        f"- **Duration**: `{meta['elapsed_seconds']:.1f}s`",
+        f"- **Total Queries**: `{harness.stats['total_queries']}`",
+        f"- **YAAP Claimed**: `{harness.stats['yaap_claimed']}` | **PG Fallback**: `{harness.stats['pg_fallback']}` | **Explain Error**: `{harness.stats['explain_error']}`",
+        f"- **Unique Bugs**: `{len(bugs_list)}` (`{harness.stats['bugs_total']}` total hits, `{harness.stats['crashes']}` crashes)",
+        "",
+        "## Category Breakdown",
+        "",
+        "| Category | Count |",
+        "| --- | ---: |",
+    ]
+    for k, v in sorted(harness.stats.items()):
+        if k.startswith("cat:"):
+            lines.append(f"| `{k[4:]}` | {v} |")
+
+    lines += ["", "## Statement Kinds", "", "| Kind | Count |", "| --- | ---: |"]
+    for k, v in sorted(harness.stmt_kinds.items()):
+        lines.append(f"| `{k}` | {v} |")
+
+    if bugs_list:
+        lines += ["", "## Unique Bugs", ""]
+        for b in harness.bugs_by_fp.values():
+            lines += [
+                f"### `{b.fingerprint}` `{b.status}` (`{b.actual_path}`, hits={b.count})",
+                f"- **Summary**: {b.summary}",
+                f"- **Detail**: {b.detail}",
+                "```sql",
+                b.minimized_sql.strip(),
+                "```",
+                "",
+            ]
+
+    report_path = out_dir / "REPORT.md"
+    report_path.write_text("\n".join(lines) + "\n")
+    return report_path
+
+
+def _run_sqlsmith_stream(
+    cluster: DisposablePGCluster,
+    harness: SqlsmithHarness,
+    sqlsmith_bin: Path,
+    base_seed: int,
+    exclude_catalog: bool,
+    duration_seconds: int,
+    max_queries: int,
+) -> None:
+    deadline = time.monotonic() + duration_seconds if duration_seconds > 0 else float("inf")
+    restart_idx = 0
+    empty_runs = 0
+    q_idx = 0
+    conninfo = cluster.pg_conninfo()
+
+    while time.monotonic() < deadline and (max_queries <= 0 or q_idx < max_queries):
+        cur_seed = base_seed + restart_idx
+        cmd = [
+            str(sqlsmith_bin),
+            "--dry-run",
+            f"--target={conninfo}",
+            f"--seed={cur_seed}",
+        ]
+        if exclude_catalog:
+            cmd.append("--exclude-catalog")
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        produced_this_run = 0
+        stop_requested = False
+
+        try:
+            for stmt in iter_sql_statements(proc.stdout, yield_trailing=False):
+                if time.monotonic() >= deadline or (max_queries > 0 and q_idx >= max_queries):
+                    stop_requested = True
+                    break
+                produced_this_run += 1
+                q_idx += 1
+                keep_going = harness.process_query(stmt, query_index=q_idx)
+                if not keep_going:
+                    stop_requested = True
+                    break
+        finally:
+            if stop_requested:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            else:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            stderr_tail = proc.stderr.read() if proc.stderr else ""
+            if proc.stderr:
+                proc.stderr.close()
+
+        if stop_requested:
+            break
+
+        if produced_this_run == 0:
+            if proc.returncode not in (0, None):
+                raise RuntimeError(
+                    f"sqlsmith failed before producing any queries (rc={proc.returncode}): {stderr_tail.strip()}"
+                )
+            empty_runs += 1
+            if empty_runs >= 3:
+                raise RuntimeError(f"sqlsmith produced 0 queries across {empty_runs} runs: {stderr_tail.strip()}")
+        else:
+            empty_runs = 0
+        restart_idx += 1
+        harness.stats["sqlsmith_restarts"] += 1
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="pg_yaap Vanilla SQLsmith Mixed-Workload Differential Fuzzer")
+    parser.add_argument("--pg-bin", default="", help="Path to PostgreSQL bin directory")
+    parser.add_argument("--yaap-lib", default="", help="Path to pg_yaap shared library")
+    parser.add_argument("--sqlsmith-bin", default="sqlsmith", help="Path to sqlsmith binary")
+    parser.add_argument("--sql-file", default="", help="Optional replay/smoke SQL file instead of spawning sqlsmith")
+    parser.add_argument("--shard", default="local", help="Shard identifier")
+    parser.add_argument("--seed", type=int, default=20261209)
+    parser.add_argument("--duration-seconds", type=int, default=300, help="Time budget in seconds (0 = unlimited when --max-queries/--sql-file)")
+    parser.add_argument("--max-queries", type=int, default=0, help="Max statements to evaluate (0 = unlimited)")
+    parser.add_argument("--statement-timeout-ms", type=int, default=5000)
+    parser.add_argument("--exclude-catalog", action="store_true", help="Pass --exclude-catalog to sqlsmith")
+    parser.add_argument("--routing-mode", choices=["auto", "force"], default="force")
+    parser.add_argument("--numeric-mode", choices=["strict", "bounded"], default="strict")
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--leader-participation", choices=["on", "off"], default="off")
+    parser.add_argument("--jit", choices=["auto", "off", "required"], default="auto")
+    parser.add_argument("--memory-limit", type=int, default=256)
+    parser.add_argument("--memory-soft-limit", type=int, default=-1)
+    parser.add_argument("--hash-join-partition-probe", choices=["on", "off"], default="on")
+    parser.add_argument("--core-dir", default="", help="Directory where kernel.core_pattern writes core files")
+    parser.add_argument("--minimize-top-k", type=int, default=10)
+    parser.add_argument("--max-crashes", type=int, default=200)
+    parser.add_argument("--output-dir", default="build/sqlsmith_diff")
+    parser.add_argument("--fail-on-bugs", action="store_true")
+    args = parser.parse_args(argv)
+
+    repo_root = default_repo_root()
+    pg_bin = discover_pg_bin(args.pg_bin or None)
+    yaap_lib = discover_yaap_lib(args.yaap_lib or None, repo_root=repo_root)
+    out_dir = Path(args.output_dir)
+    if not out_dir.is_absolute():
+        out_dir = repo_root / out_dir
+    core_dir = Path(args.core_dir) if args.core_dir else None
+
+    yaap_gucs = {
+        "pg_yaap.routing_mode": args.routing_mode,
+        "pg_yaap.numeric_mode": args.numeric_mode,
+        "pg_yaap.parallel_max_workers": str(args.workers),
+        "pg_yaap.leader_participation": args.leader_participation,
+        "pg_yaap.jit": args.jit,
+        "pg_yaap.memory_limit": str(args.memory_limit),
+        "pg_yaap.memory_soft_limit": str(args.memory_soft_limit),
+        "pg_yaap.hash_join_partition_probe": args.hash_join_partition_probe,
+    }
+
+    pg_ver = subprocess.check_output([str(pg_bin / "postgres"), "--version"], text=True).strip()
+    t_start = time.monotonic()
+
+    print(
+        f"[sqlsmith-diff] shard={args.shard} seed={args.seed} duration={args.duration_seconds}s "
+        f"driver={'psycopg2' if HAS_PSYCOPG2 else 'psql'} "
+        f"minimizer={'sqlreduce' if HAS_SQLREDUCE else 'builtin'} gucs={yaap_gucs}"
+    )
+
+    with DisposablePGCluster(
+        pg_bin=pg_bin,
+        yaap_lib=yaap_lib,
+        shared_preload=True,
+        extra_pg_opts=["-c max_locks_per_transaction=256"],
+        prefix=f"pg_yaap_smith_{args.shard}_",
+    ) as cluster:
+        init_res = cluster.exec_sql(CORPUS_SCHEMA_SQL + "\n" + SQLSMITH_EXTRA_SCHEMA_SQL, timeout=60.0)
+        if not init_res.ok:
+            raise RuntimeError(f"Failed to initialize sqlsmith schema:\n{init_res.stderr}")
+
+        harness = SqlsmithHarness(
+            cluster=cluster,
+            pg_bin=pg_bin,
+            yaap_gucs=yaap_gucs,
+            numeric_mode=args.numeric_mode,
+            timeout_ms=args.statement_timeout_ms,
+            core_dir=core_dir,
+            shard_name=args.shard,
+            seed=args.seed,
+            out_dir=out_dir,
+            max_crashes=args.max_crashes,
+        )
+        try:
+            if args.sql_file:
+                with open(args.sql_file, "r", encoding="utf-8", errors="replace") as fh:
+                    for idx, stmt in enumerate(iter_sql_statements(fh, yield_trailing=True), 1):
+                        if args.max_queries > 0 and idx > args.max_queries:
+                            break
+                        if args.duration_seconds > 0 and (time.monotonic() - t_start) >= args.duration_seconds:
+                            break
+                        if not harness.process_query(stmt, query_index=idx):
+                            break
+            else:
+                _run_sqlsmith_stream(
+                    cluster=cluster,
+                    harness=harness,
+                    sqlsmith_bin=Path(args.sqlsmith_bin),
+                    base_seed=args.seed,
+                    exclude_catalog=args.exclude_catalog,
+                    duration_seconds=args.duration_seconds,
+                    max_queries=args.max_queries,
+                )
+
+            if harness.bugs_by_fp and args.minimize_top_k > 0:
+                print(f"[sqlsmith-diff] Minimizing up to {args.minimize_top_k} unique bug(s)...")
+                harness.minimize_bugs(top_k=args.minimize_top_k)
+        finally:
+            harness.close()
+
+        elapsed_s = time.monotonic() - t_start
+        meta = {
+            "shard": args.shard,
+            "seed": args.seed,
+            "git_commit": git_commit_sha(repo_root),
+            "pg_version": pg_ver,
+            "yaap_lib": str(yaap_lib),
+            "driver": "psycopg2" if HAS_PSYCOPG2 else "psql",
+            "sqlreduce_available": HAS_SQLREDUCE,
+            "exclude_catalog": args.exclude_catalog,
+            "duration_budget_seconds": args.duration_seconds,
+            "elapsed_seconds": round(elapsed_s, 2),
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "gucs": yaap_gucs,
+        }
+        report_path = write_sqlsmith_artifacts(out_dir, harness, meta)
+
+    print(
+        f"[sqlsmith-diff] Done shard={args.shard}: total={harness.stats['total_queries']} "
+        f"yaap={harness.stats['yaap_claimed']} fallback={harness.stats['pg_fallback']} "
+        f"unique_bugs={len(harness.bugs_by_fp)} report={report_path}"
+    )
+    if args.fail_on_bugs and harness.bugs_by_fp:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

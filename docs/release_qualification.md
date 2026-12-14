@@ -54,3 +54,24 @@ Each run writes to `--output-dir`:
 - `junit.xml` — JUnit XML for GitHub Actions / CI dashboards
 - `failures/<case_id>/` — standalone `repro.sql`, `case.json`, and `postgres_log_tail.txt`
 - `regressions/<case_id>.sql` — auto-minimized SQL regression cases (when `--minimize-failures` is enabled)
+
+## Nightly SQLsmith Differential Fuzzing
+
+In addition to the PR/Release qualification gates above, `.github/workflows/nightly-sqlsmith.yml` runs a standalone nightly mixed-workload differential fuzzing campaign (daily at `18:00 UTC` / `02:00 UTC+8`, plus `workflow_dispatch`):
+
+- **Upstream Vanilla SQLsmith (`anse1/sqlsmith`)**: Streams realistic mixed workloads (`SELECT`, `WITH`, `SELECT ... FOR UPDATE`, `INSERT`, `UPSERT`, `UPDATE ... RETURNING`, `DELETE ... RETURNING`, `MERGE`, `TABLESAMPLE`, `LIMIT`, and catalog queries) via `sqlsmith --dry-run` into [`tests/release_qualification/sqlsmith_diff.py`](../tests/release_qualification/sqlsmith_diff.py).
+- **Zero YAAP-only filtering**: Every statement executes inside a rolled-back `BEGIN; ...; ROLLBACK;` transaction against both `pg_yaap.enabled = off` (PostgreSQL 18 oracle) and `pg_yaap.enabled = on`. All shards run with `pg_yaap.routing_mode = 'force'` (which skips `auto`'s OLTP/single-table heuristics so YAAP claims every supported `SELECT`, while DML / `FOR UPDATE` / unsupported features still fall back to PostgreSQL).
+- **4-Shard Matrix (`270` min fuzzing per shard, safely within GitHub's 6h job limit)**:
+  - `force_strict`: Release+JIT, `routing_mode=force`, `numeric_mode=strict`, `workers=2`, `leader_participation=off`, `hash_join_partition_probe=on`, `--exclude-catalog`
+  - `force_parallel_jit`: Release+JIT, `routing_mode=force`, `numeric_mode=strict`, `workers=4`, `leader_participation=on`, `hash_join_partition_probe=on`, `--exclude-catalog`
+  - `force_spill_bounded`: Release+JIT, `routing_mode=force`, `numeric_mode=bounded`, `workers=4`, `leader_participation=off`, `memory_limit=64`, `memory_soft_limit=1`, `hash_join_partition_probe=off`, `--exclude-catalog`
+  - `force_catalog_debug`: Debug+Assertions, `routing_mode=force`, `numeric_mode=strict`, `workers=2`, `leader_participation=on`, `jit=off`, `hash_join_partition_probe=on`, includes `pg_catalog`
+- **AST minimization, crash recovery & issue deduplication**: Uses `credativ/sqlreduce` (`pglast` AST reducer) hooked to our differential callback with probe/time budgets (automatically falling back to the built-in structural reducer when unavailable). Backend crashes capture `gdb` backtraces and restart the disposable PG cluster to finish the time budget. [`scripts/report_sqlsmith_issues.py`](../scripts/report_sqlsmith_issues.py) aggregates shard summaries, deduplicates failures by fingerprint (`<!-- sqlsmith-fingerprint: ... -->`), and creates up to `--max-new-issues 5` GitHub issues per run labeled `sqlsmith` without duplicating already-open issues.
+
+```bash
+# Run locally with a custom SQL file or installed sqlsmith binary
+python3 -m tests.release_qualification.sqlsmith_diff \
+  --sql-file path/to/mixed_queries.sql \
+  --routing-mode force \
+  --output-dir build/sqlsmith_local
+```

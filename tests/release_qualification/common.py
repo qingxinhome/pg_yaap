@@ -168,28 +168,7 @@ class DisposablePGCluster:
         self.log_file = self.base_dir / "postgres.log"
         self.started = False
 
-    def start(self) -> "DisposablePGCluster":
-        self.sock_dir.mkdir(parents=True, exist_ok=True)
-        initdb = str(self.pg_bin / "initdb")
-        pg_ctl = str(self.pg_bin / "pg_ctl")
-
-        init_cmd = [
-            initdb,
-            "-D",
-            str(self.data_dir),
-            "-U",
-            "postgres",
-            "--no-locale",
-            "--encoding=UTF8",
-        ]
-        # Avoid SysV shm EPERM in macOS sandboxes / constrained CI containers
-        if platform.system() == "Darwin":
-            init_cmd += ["-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap"]
-
-        res = subprocess.run(init_cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"initdb failed:\n{res.stdout}\n{res.stderr}")
-
+    def _pg_start_opts(self) -> list[str]:
         opts = [
             f"-p {self.port}",
             f"-k {self.sock_dir}",
@@ -209,7 +188,11 @@ class DisposablePGCluster:
         if self.shared_preload:
             opts.append(f"-c shared_preload_libraries='{self.yaap_lib}'")
         opts.extend(self.extra_pg_opts)
+        return opts
 
+    def start_server(self) -> None:
+        pg_ctl = str(self.pg_bin / "pg_ctl")
+        opts = self._pg_start_opts()
         start_cmd = [
             pg_ctl,
             "-D",
@@ -230,7 +213,53 @@ class DisposablePGCluster:
                 f"pg_ctl start failed:\n{res.stdout}\n{res.stderr}\n--- PG LOG ---\n{log_tail}"
             )
         self.started = True
+
+    def start(self) -> "DisposablePGCluster":
+        self.sock_dir.mkdir(parents=True, exist_ok=True)
+        initdb = str(self.pg_bin / "initdb")
+
+        init_cmd = [
+            initdb,
+            "-D",
+            str(self.data_dir),
+            "-U",
+            "postgres",
+            "--no-locale",
+            "--encoding=UTF8",
+        ]
+        # Avoid SysV shm EPERM in macOS sandboxes / constrained CI containers
+        if platform.system() == "Darwin":
+            init_cmd += ["-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap"]
+
+        res = subprocess.run(init_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"initdb failed:\n{res.stdout}\n{res.stderr}")
+
+        self.start_server()
         return self
+
+    def restart(self, immediate: bool = True) -> None:
+        """Stop and restart PostgreSQL on the same data directory (e.g., after a crash)."""
+        pg_ctl = str(self.pg_bin / "pg_ctl")
+        mode = "immediate" if immediate else "fast"
+        subprocess.run(
+            [pg_ctl, "-D", str(self.data_dir), "-m", mode, "-w", "-t", "15", "stop"],
+            capture_output=True,
+            text=True,
+        )
+        status_res = subprocess.run(
+            [pg_ctl, "-D", str(self.data_dir), "status"],
+            capture_output=True,
+            text=True,
+        )
+        pid_file = self.data_dir / "postmaster.pid"
+        if status_res.returncode != 0 and pid_file.exists():
+            pid_file.unlink(missing_ok=True)
+        self.started = False
+        self.start_server()
+
+    def pg_conninfo(self, dbname: str = "postgres", user: str = "postgres") -> str:
+        return f"host={self.sock_dir} port={self.port} dbname={dbname} user={user}"
 
     def stop(self, immediate: bool = False) -> None:
         if self.started:

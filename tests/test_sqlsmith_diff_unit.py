@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Unit tests for SQLsmith mixed-workload differential fuzzing & issue reporter."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import report_sqlsmith_issues as rsi  # noqa: E402
+from tests.release_qualification.sqlsmith_diff import (  # noqa: E402
+    BUG_CRASH,
+    BUG_ERROR_MISMATCH,
+    BUG_WRONG_RESULT,
+    FLOAT8OID,
+    NUMERICOID,
+    analyze_sql_determinism,
+    compare_sqlsmith_results,
+    compute_bug_fingerprint,
+    iter_sql_statements,
+    minimize_sqlsmith_query,
+    minimize_with_sqlreduce,
+)
+
+
+class TestSqlStreamLexer(unittest.TestCase):
+    def test_splits_complex_statements_safely(self) -> None:
+        stream = io.StringIO(
+            """
+            -- comment with ; inside
+            SELECT 'a;b''c;' AS s1, "col;name""x" FROM rq.one_t;
+            /* outer /* nested ; comment */ still comment ; */
+            WITH c AS (SELECT $tag$hello; world;$tag$ AS v)
+            INSERT INTO rq.one_t VALUES (99, 1, 2, 'x');
+            UPDATE rq.one_t SET txt = 'updated' RETURNING id;
+            DELETE FROM rq.one_t WHERE id = 1 RETURNING *;
+            SELECT incomplete_without_semicolon
+            """
+        )
+        stmts_no_trail = list(iter_sql_statements(stream, yield_trailing=False))
+        self.assertEqual(len(stmts_no_trail), 4)
+        self.assertIn("'a;b''c;'", stmts_no_trail[0])
+        self.assertIn("$tag$hello; world;$tag$", stmts_no_trail[1])
+        self.assertTrue(stmts_no_trail[2].startswith("UPDATE"))
+        self.assertTrue(stmts_no_trail[3].startswith("DELETE"))
+
+        stream.seek(0)
+        stmts_with_trail = list(iter_sql_statements(stream, yield_trailing=True))
+        self.assertEqual(len(stmts_with_trail), 5)
+        self.assertEqual(stmts_with_trail[4], "SELECT incomplete_without_semicolon")
+
+
+class TestDeterminismAnalyzer(unittest.TestCase):
+    def test_statement_kinds_and_limit_rules(self) -> None:
+        p1 = analyze_sql_determinism("SELECT ROW_NUMBER() OVER (ORDER BY id), id FROM rq.chunk_2048 LIMIT 25")
+        self.assertEqual(p1.stmt_kind, "select")
+        self.assertFalse(p1.has_top_level_order_by)
+        self.assertEqual(p1.top_level_limit, 25)
+        self.assertFalse(p1.has_inner_unordered_limit)
+
+        p2 = analyze_sql_determinism("SELECT id FROM rq.chunk_2048 ORDER BY id LIMIT 25")
+        self.assertTrue(p2.has_top_level_order_by)
+        self.assertEqual(p2.top_level_limit, 25)
+
+        p3 = analyze_sql_determinism("SELECT * FROM (SELECT id FROM rq.chunk_2048 LIMIT 10) sub")
+        self.assertTrue(p3.has_inner_unordered_limit)
+        self.assertIsNone(p3.top_level_limit)
+
+        p4 = analyze_sql_determinism("SELECT * FROM (SELECT id FROM rq.chunk_2048 ORDER BY id LIMIT 10) sub")
+        self.assertFalse(p4.has_inner_unordered_limit)
+
+        p5 = analyze_sql_determinism("SELECT id FROM rq.chunk_2048 TABLESAMPLE bernoulli(10)")
+        self.assertTrue(p5.has_tablesample)
+
+        p6 = analyze_sql_determinism("SELECT name, setting FROM pg_settings WHERE name = 'pg_yaap.enabled'")
+        self.assertTrue(p6.touches_guc_introspection)
+
+        p7 = analyze_sql_determinism("MERGE INTO rq.one_t t USING rq.chunk_2048 s ON t.id = s.id WHEN MATCHED THEN DELETE")
+        self.assertEqual(p7.stmt_kind, "merge")
+
+
+class TestResultComparator(unittest.TestCase):
+    def test_strict_38_digit_decimal_precision(self) -> None:
+        a = [("12345678901234567890123456789012.123456",)]
+        b = [("12345678901234567890123456789012.123457",)]
+        eq, _ = compare_sqlsmith_results(a, b, col_type_oids=(NUMERICOID,), numeric_mode="strict")
+        self.assertFalse(eq)
+
+        eq_norm, _ = compare_sqlsmith_results(
+            [("1.500",), ("-0.00",), ("NaN",), ("Infinity",)],
+            [("1.5",), ("0",), ("NaN",), ("Infinity",)],
+            col_type_oids=(NUMERICOID,),
+            ordered=True,
+            numeric_mode="strict",
+        )
+        self.assertTrue(eq_norm)
+
+    def test_bounded_numeric_and_float_tolerance(self) -> None:
+        eq_bounded, _ = compare_sqlsmith_results(
+            [("0.3333333333",)],
+            [("0.333",)],
+            col_type_oids=(NUMERICOID,),
+            numeric_mode="bounded",
+        )
+        self.assertTrue(eq_bounded)
+
+        eq_float, _ = compare_sqlsmith_results(
+            [("NaN",), ("-Infinity",), ("1.000001",), (None,)],
+            [("NaN",), ("-Infinity",), ("1.000002",), (None,)],
+            col_type_oids=(FLOAT8OID,),
+            ordered=True,
+        )
+        self.assertTrue(eq_float)
+
+        neq_null, _ = compare_sqlsmith_results([(None,)], [("",)], ordered=True)
+        self.assertFalse(neq_null)
+
+
+class TestFingerprintAndMinimization(unittest.TestCase):
+    def test_fingerprint_stability(self) -> None:
+        fp1, sum1 = compute_bug_fingerprint(
+            BUG_CRASH,
+            "yaap",
+            backtrace="#0 raise\n#1 abort\n#2 yaap_eval_expr\n#3 ExecScan\n#4 standard_ExecutorRun",
+        )
+        fp2, _ = compute_bug_fingerprint(
+            BUG_CRASH,
+            "yaap",
+            backtrace="#0 __GI_raise\n#1 ExceptionalCondition\n#2 yaap_eval_expr\n#3 ExecScan\n#4 standard_ExecutorRun",
+        )
+        self.assertEqual(fp1, fp2)
+        self.assertIn("yaap_eval_expr", sum1)
+
+        efp1, _ = compute_bug_fingerprint(
+            BUG_ERROR_MISMATCH, "yaap", pg_sqlstate="22012", yaap_sqlstate="", yaap_error='ERROR: col "x1" = 42'
+        )
+        efp2, _ = compute_bug_fingerprint(
+            BUG_ERROR_MISMATCH, "yaap", pg_sqlstate="22012", yaap_sqlstate="", yaap_error='ERROR: col "y9" = 999'
+        )
+        self.assertEqual(efp1, efp2)
+
+        wfp, wsum = compute_bug_fingerprint(
+            BUG_WRONG_RESULT,
+            "yaap",
+            explain_text="Custom Scan (YAAP)\n  Planner: YAAP optimizer\n  -> HashJoin\n    -> SeqScan",
+        )
+        self.assertEqual(len(wfp), 12)
+        self.assertIn("HashJoin", wsum)
+
+    def test_minimize_sqlsmith_query(self) -> None:
+        sql = (
+            "WITH cte1 AS (SELECT id FROM rq.one_t), cte2 AS (SELECT id FROM rq.chunk_2048) "
+            "SELECT a, b, special_col, c FROM rq.chunk_2048 "
+            "WHERE a > 0 AND bad_pred = 1 AND c < 10 "
+            "ORDER BY a LIMIT 5 FOR UPDATE"
+        )
+        minimized = minimize_sqlsmith_query(
+            sql,
+            repro_fn=lambda q: ("special_col" in q and "bad_pred" in q),
+            max_probes=40,
+            max_seconds=5.0,
+        )
+        self.assertLess(len(minimized), len(sql))
+        self.assertIn("special_col", minimized)
+        self.assertIn("bad_pred", minimized)
+        self.assertNotIn("FOR UPDATE", minimized)
+        self.assertNotIn("cte1", minimized)
+
+    def test_minimize_with_sqlreduce_happy_path_and_restore(self) -> None:
+        class FakePglast:
+            @staticmethod
+            def parse_sql(sql: str) -> dict[str, str]:
+                return {"sql": sql.strip()}
+
+        class FakeRawStream:
+            def __call__(self, tree: dict[str, str]) -> str:
+                return tree["sql"]
+
+        orig_sentinel = object()
+
+        class FakeSqlreduce:
+            run_query = orig_sentinel
+
+            @classmethod
+            def reduce_loop(cls, state: dict) -> None:
+                for cand in (
+                    "SELECT unrelated FROM t",
+                    "SELECT bad_col FROM t",
+                    "SELECT bad_col",
+                ):
+                    if cls.run_query(state, cand) == state["expected_error"]:
+                        state["parsetree"] = {"sql": cand}
+
+        calls: list[str] = []
+
+        def repro(q: str) -> bool:
+            calls.append(q)
+            return "bad_col" in q and "FROM t" in q
+
+        reduced = minimize_with_sqlreduce(
+            "SELECT a, bad_col, b FROM t WHERE x = 1;",
+            repro_fn=repro,
+            max_probes=20,
+            max_seconds=5.0,
+            sqlreduce_mod=FakeSqlreduce,
+            pglast_mod=FakePglast,
+            raw_stream_cls=FakeRawStream,
+        )
+        self.assertEqual(reduced, "SELECT bad_col FROM t")
+        self.assertIs(FakeSqlreduce.run_query, orig_sentinel)
+        self.assertEqual(len(calls), 4)  # 1 initial check + 3 loop probes
+
+    def test_minimize_with_sqlreduce_budget_cap(self) -> None:
+        class FakePglast:
+            @staticmethod
+            def parse_sql(sql: str) -> dict[str, str]:
+                return {"sql": sql}
+
+        class FakeRawStream:
+            def __call__(self, tree: dict[str, str]) -> str:
+                return tree["sql"]
+
+        orig_sentinel = object()
+
+        class FakeSqlreduce:
+            run_query = orig_sentinel
+
+            @classmethod
+            def reduce_loop(cls, state: dict) -> None:
+                for i in range(1, 10):
+                    cand = f"SELECT step_{i}"
+                    if cls.run_query(state, cand) == state["expected_error"]:
+                        state["parsetree"] = {"sql": cand}
+
+        reduced = minimize_with_sqlreduce(
+            "SELECT step_0",
+            repro_fn=lambda q: True,
+            max_probes=3,
+            max_seconds=10.0,
+            sqlreduce_mod=FakeSqlreduce,
+            pglast_mod=FakePglast,
+            raw_stream_cls=FakeRawStream,
+        )
+        self.assertEqual(reduced, "SELECT step_3")
+        self.assertIs(FakeSqlreduce.run_query, orig_sentinel)
+
+    def test_minimize_with_sqlreduce_fallback_on_error_or_missing(self) -> None:
+        self.assertIsNone(
+            minimize_with_sqlreduce(
+                "SELECT 1",
+                lambda q: True,
+                sqlreduce_mod=None,
+                pglast_mod=None,
+                raw_stream_cls=None,
+            )
+        )
+
+        class BrokenPglast:
+            @staticmethod
+            def parse_sql(_sql: str):
+                raise ValueError("syntax error")
+
+        class FakeRawStream:
+            def __call__(self, tree: dict[str, str]) -> str:
+                return tree["sql"]
+
+        class FakeSqlreduce:
+            run_query = None
+
+            @staticmethod
+            def reduce_loop(_state: dict) -> None:
+                raise AssertionError("should not run when parse fails")
+
+        self.assertIsNone(
+            minimize_with_sqlreduce(
+                "SELECT ???",
+                lambda q: True,
+                sqlreduce_mod=FakeSqlreduce,
+                pglast_mod=BrokenPglast,
+                raw_stream_cls=FakeRawStream,
+            )
+        )
+
+        class OkPglast:
+            @staticmethod
+            def parse_sql(sql: str) -> dict[str, str]:
+                return {"sql": sql}
+
+        self.assertIsNone(
+            minimize_with_sqlreduce(
+                "SELECT 1",
+                lambda q: False,
+                sqlreduce_mod=FakeSqlreduce,
+                pglast_mod=OkPglast,
+                raw_stream_cls=FakeRawStream,
+            )
+        )
+
+
+class TestIssueReporter(unittest.TestCase):
+    def test_cross_shard_merge_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            results = root / "results"
+            (results / "shard1").mkdir(parents=True)
+            (results / "shard2").mkdir(parents=True)
+
+            s1 = {
+                "meta": {"shard": "auto_strict", "driver": "psycopg2", "elapsed_seconds": 12.3},
+                "stats": {"total_queries": 100, "yaap_claimed": 45, "pg_fallback": 55, "crashes": 1},
+                "bugs": [
+                    {
+                        "fingerprint": "aaaa1111bbbb",
+                        "status": "CRASH",
+                        "summary": "yaap_crash_fn",
+                        "actual_path": "yaap",
+                        "stmt_kind": "select",
+                        "count": 2,
+                        "shard": "auto_strict",
+                        "seed": 1,
+                        "query_index": 10,
+                        "original_sql": "SELECT 1, 2 FROM rq.chunk_2048",
+                        "minimized_sql": "SELECT 1, 2 FROM rq.chunk_2048",
+                        "backtrace": "#0 yaap_crash_fn",
+                        "gucs": {"pg_yaap.routing_mode": "auto"},
+                    },
+                    {
+                        "fingerprint": "cccc2222dddd",
+                        "status": "WRONG_RESULT",
+                        "summary": "already open bug",
+                        "actual_path": "yaap",
+                        "stmt_kind": "select",
+                        "count": 5,
+                        "shard": "auto_strict",
+                        "seed": 1,
+                        "query_index": 20,
+                        "original_sql": "SELECT COUNT(*) FROM rq.one_t",
+                        "minimized_sql": "SELECT COUNT(*) FROM rq.one_t",
+                        "gucs": {"pg_yaap.routing_mode": "auto"},
+                    },
+                ],
+            }
+            s2 = {
+                "meta": {"shard": "force_parallel_jit", "driver": "psycopg2", "elapsed_seconds": 10.0},
+                "stats": {"total_queries": 80, "yaap_claimed": 75, "pg_fallback": 5, "crashes": 1},
+                "bugs": [
+                    {
+                        "fingerprint": "aaaa1111bbbb",
+                        "status": "CRASH",
+                        "summary": "yaap_crash_fn",
+                        "actual_path": "yaap",
+                        "stmt_kind": "select",
+                        "count": 3,
+                        "shard": "force_parallel_jit",
+                        "seed": 1001,
+                        "query_index": 4,
+                        "original_sql": "SELECT 1 FROM rq.chunk_2048",
+                        "minimized_sql": "SELECT 1 FROM rq.chunk_2048",
+                        "gucs": {"pg_yaap.routing_mode": "force"},
+                    }
+                ],
+            }
+            (results / "shard1" / "summary.json").write_text(json.dumps(s1))
+            (results / "shard2" / "summary.json").write_text(json.dumps(s2))
+
+            existing_json = root / "open_issues.json"
+            existing_json.write_text(
+                json.dumps(
+                    [
+                        {
+                            "number": 77,
+                            "title": "[SQLsmith] WRONG_RESULT: old",
+                            "body": "<!-- sqlsmith-fingerprint: cccc2222dddd -->\ninfo",
+                        }
+                    ]
+                )
+            )
+            plan_out = root / "plan.json"
+            summary_md = root / "summary.md"
+
+            rc = rsi.main(
+                [
+                    "--results-dir",
+                    str(results),
+                    "--summary-out",
+                    str(summary_md),
+                    "--plan-out",
+                    str(plan_out),
+                    "--commit",
+                    "abc1234",
+                    "--create-issues",
+                    "--dry-run",
+                    "--existing-issues-json",
+                    str(existing_json),
+                    "--max-new-issues",
+                    "5",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            actions = json.loads(plan_out.read_text())
+            by_fp = {a["fingerprint"]: a for a in actions}
+            self.assertEqual(by_fp["aaaa1111bbbb"]["action"], "would_create")
+            self.assertEqual(by_fp["cccc2222dddd"]["action"], "skipped_duplicate")
+            self.assertEqual(by_fp["cccc2222dddd"]["existing_issue"], 77)
+            self.assertIn("total hits: 5", by_fp["aaaa1111bbbb"]["body"])
+            self.assertIn("SELECT 1 FROM rq.chunk_2048", by_fp["aaaa1111bbbb"]["body"])
+
+
+if __name__ == "__main__":
+    unittest.main()
