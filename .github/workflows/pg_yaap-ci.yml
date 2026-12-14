@@ -19,7 +19,18 @@ jobs:
     - name: Install PGDG PostgreSQL 18 (with JIT) and build dependencies
       run: |
         set -euo pipefail
-        sudo apt-get update
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+        apt_update() {
+          for attempt in 1 2 3; do
+            if sudo apt-get update; then
+              return 0
+            fi
+            echo "apt-get update failed (attempt ${attempt}/3); retrying in 5s..." >&2
+            sleep 5
+          done
+          return 1
+        }
+        apt_update
         sudo apt-get install -y \
           build-essential \
           meson \
@@ -44,7 +55,7 @@ jobs:
         echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
           sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
 
-        sudo apt-get update
+        apt_update
         sudo apt-get install -y \
           "postgresql-${PG_MAJOR}" \
           "postgresql-server-dev-${PG_MAJOR}" \
@@ -160,7 +171,18 @@ jobs:
     - name: Install PGDG PostgreSQL 18 (no JIT) and build dependencies
       run: |
         set -euo pipefail
-        sudo apt-get update
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+        apt_update() {
+          for attempt in 1 2 3; do
+            if sudo apt-get update; then
+              return 0
+            fi
+            echo "apt-get update failed (attempt ${attempt}/3); retrying in 5s..." >&2
+            sleep 5
+          done
+          return 1
+        }
+        apt_update
         sudo apt-get install -y \
           build-essential \
           meson \
@@ -185,7 +207,7 @@ jobs:
         echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
           sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
 
-        sudo apt-get update
+        apt_update
         sudo apt-get install -y \
           "postgresql-${PG_MAJOR}" \
           "postgresql-server-dev-${PG_MAJOR}"

@@ -244,6 +244,55 @@ class TestFalsePositiveGuards(unittest.TestCase):
             self.assertEqual(out_err.category, BUG_ERROR_MISMATCH)
             self.assertEqual(out_err.bug_status, BUG_ERROR_MISMATCH)
 
+    def test_skips_non_deterministic_pg_fallback_xx000_only(self) -> None:
+        exp_pg = SessionResult(ok=True, rows=[("Sample Scan on nation sample_0",)])
+        exp_yaap = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+
+        # pg_fallback + non-repeatable TABLESAMPLE + PG's own XX000 (acldefault) -> skipped
+        sql_ts = (
+            "SELECT pg_catalog.acldefault(pg_catalog.char(n_regionkey), 0) "
+            "FROM rq.nation TABLESAMPLE bernoulli(2.7)"
+        )
+        h_skip = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="unrecognized object type abbreviation:"),
+            explain_res=exp_pg,
+        )
+        out_skip = h_skip.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
+        self.assertEqual(out_skip.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_skip.bug_status)
+
+        # Same query executed by YAAP must still report BUG_INTERNAL_ERROR
+        h_yaap = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="unrecognized object type abbreviation:"),
+            explain_res=exp_yaap,
+        )
+        out_yaap = h_yaap.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
+        self.assertEqual(out_yaap.category, BUG_INTERNAL_ERROR)
+        self.assertEqual(out_yaap.bug_status, BUG_INTERNAL_ERROR)
+
+        # pg_fallback with pg_yaap-originated XX000 must still report BUG_INTERNAL_ERROR
+        h_hook = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="pg_yaap: unexpected hook state"),
+            explain_res=exp_pg,
+        )
+        out_hook = h_hook.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
+        self.assertEqual(out_hook.category, BUG_INTERNAL_ERROR)
+        self.assertEqual(out_hook.bug_status, BUG_INTERNAL_ERROR)
+
+        # Deterministic pg_fallback query (no TABLESAMPLE/volatile/unordered LIMIT) still reports XX000
+        sql_det = "SELECT pg_catalog.acldefault('x', 0) FROM rq.nation"
+        h_det = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="unrecognized object type abbreviation:"),
+            explain_res=exp_pg,
+        )
+        out_det = h_det.evaluate_statement(sql_det, analyze_sql_determinism(sql_det), recover_on_crash=False)
+        self.assertEqual(out_det.category, BUG_INTERNAL_ERROR)
+        self.assertEqual(out_det.bug_status, BUG_INTERNAL_ERROR)
+
 
 class TestResultComparator(unittest.TestCase):
     def test_strict_38_digit_decimal_precision(self) -> None:

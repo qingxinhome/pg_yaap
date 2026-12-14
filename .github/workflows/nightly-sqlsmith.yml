@@ -2,8 +2,11 @@ name: Nightly SQLsmith Differential Fuzzing
 
 on:
   schedule:
-    # Run daily at 02:00 UTC+8 (18:00 UTC)
-    - cron: '0 18 * * *'
+    # Twice daily (6h apart, offset :15 to avoid GitHub's :00 cron spike):
+    # - Round 1: 10:15 UTC (18:15 UTC+8, finishes ~23:30 UTC+8)
+    # - Round 2: 16:15 UTC (00:15 UTC+8, finishes ~05:30 UTC+8)
+    - cron: '15 10 * * *'
+    - cron: '15 16 * * *'
   workflow_dispatch:
     inputs:
       duration_minutes:
@@ -12,7 +15,7 @@ on:
         default: '270'
         type: string
       seed:
-        description: 'Base integer seed (empty uses UTC YYYYMMDD)'
+        description: 'Base integer seed (empty uses UTC hourly epoch * 100 so multiple daily runs never collide)'
         required: false
         default: ''
         type: string
@@ -42,14 +45,39 @@ jobs:
     name: Build pg_yaap (Release+JIT & Debug) and SQLsmith
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      base_seed: ${{ steps.resolve-seed.outputs.base_seed }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve base seed for all shards
+        id: resolve-seed
+        run: |
+          set -euo pipefail
+          RAW_SEED="${{ inputs.seed || '' }}"
+          if [[ -z "$RAW_SEED" ]]; then
+            # UTC hourly epoch (~500k) * 100 stays well below INT32_MAX (~50M)
+            # and guarantees unique seeds across multiple runs/day and 16 shards.
+            RAW_SEED="$(( ($(date -u +%s) / 3600) * 100 ))"
+          fi
+          echo "base_seed=${RAW_SEED}" >> "$GITHUB_OUTPUT"
+          echo "Resolved base_seed=${RAW_SEED}"
 
       - name: Install PostgreSQL 18, LLVM/Clang & SQLsmith build deps
         run: |
           set -euo pipefail
-          sudo rm -f /etc/apt/sources.list.d/microsoft*.list
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          apt_update() {
+            for attempt in 1 2 3; do
+              if sudo apt-get update; then
+                return 0
+              fi
+              echo "apt-get update failed (attempt ${attempt}/3); retrying in 5s..." >&2
+              sleep 5
+            done
+            return 1
+          }
+          apt_update
           sudo apt-get install -y \
             build-essential \
             meson \
@@ -78,7 +106,7 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
             sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
 
-          sudo apt-get update
+          apt_update
           sudo apt-get install -y \
             "postgresql-${PG_MAJOR}" \
             "postgresql-server-dev-${PG_MAJOR}" \
@@ -152,9 +180,23 @@ jobs:
     timeout-minutes: 340
     strategy:
       fail-fast: false
+      max-parallel: 16
       matrix:
         include:
-          - shard: force_strict
+          # Group 1: Core Release + force + strict (4 shards)
+          - shard: force_strict_w1
+            build_kind: release
+            routing_mode: force
+            numeric_mode: strict
+            workers: '1'
+            leader_participation: 'on'
+            jit: 'off'
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '0'
+          - shard: force_strict_w2
             build_kind: release
             routing_mode: force
             numeric_mode: strict
@@ -165,8 +207,8 @@ jobs:
             memory_soft_limit: '-1'
             hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
-            seed_offset: '0'
-          - shard: force_parallel_jit
+            seed_offset: '1'
+          - shard: force_strict_w4_leader
             build_kind: release
             routing_mode: force
             numeric_mode: strict
@@ -177,8 +219,57 @@ jobs:
             memory_soft_limit: '-1'
             hash_join_partition_probe: 'on'
             exclude_catalog: 'true'
-            seed_offset: '1000'
-          - shard: force_spill_bounded
+            seed_offset: '2'
+          - shard: force_strict_w4_nopp
+            build_kind: release
+            routing_mode: force
+            numeric_mode: strict
+            workers: '4'
+            leader_participation: 'off'
+            jit: auto
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'off'
+            exclude_catalog: 'true'
+            seed_offset: '3'
+          # Group 2: Tight Spill & Memory Pressure (4 shards)
+          - shard: force_spill_strict_w1
+            build_kind: release
+            routing_mode: force
+            numeric_mode: strict
+            workers: '1'
+            leader_participation: 'on'
+            jit: 'off'
+            memory_limit: '64'
+            memory_soft_limit: '1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '4'
+          - shard: force_spill_strict_w4
+            build_kind: release
+            routing_mode: force
+            numeric_mode: strict
+            workers: '4'
+            leader_participation: 'on'
+            jit: auto
+            memory_limit: '64'
+            memory_soft_limit: '1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '5'
+          - shard: force_spill_bounded_w2
+            build_kind: release
+            routing_mode: force
+            numeric_mode: bounded
+            workers: '2'
+            leader_participation: 'on'
+            jit: auto
+            memory_limit: '64'
+            memory_soft_limit: '1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '6'
+          - shard: force_spill_bounded_w4_nopp
             build_kind: release
             routing_mode: force
             numeric_mode: bounded
@@ -189,8 +280,45 @@ jobs:
             memory_soft_limit: '1'
             hash_join_partition_probe: 'off'
             exclude_catalog: 'true'
-            seed_offset: '2000'
-          - shard: force_catalog_debug
+            seed_offset: '7'
+          # Group 3: Debug + Assertions (4 shards)
+          - shard: debug_strict_w2
+            build_kind: debug
+            routing_mode: force
+            numeric_mode: strict
+            workers: '2'
+            leader_participation: 'off'
+            jit: 'off'
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '8'
+          - shard: debug_strict_w4_spill
+            build_kind: debug
+            routing_mode: force
+            numeric_mode: strict
+            workers: '4'
+            leader_participation: 'on'
+            jit: 'off'
+            memory_limit: '64'
+            memory_soft_limit: '1'
+            hash_join_partition_probe: 'off'
+            exclude_catalog: 'true'
+            seed_offset: '9'
+          - shard: debug_bounded_w2
+            build_kind: debug
+            routing_mode: force
+            numeric_mode: bounded
+            workers: '2'
+            leader_participation: 'on'
+            jit: 'off'
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '10'
+          - shard: debug_catalog_w2
             build_kind: debug
             routing_mode: force
             numeric_mode: strict
@@ -201,7 +329,56 @@ jobs:
             memory_soft_limit: '-1'
             hash_join_partition_probe: 'on'
             exclude_catalog: 'false'
-            seed_offset: '3000'
+            seed_offset: '11'
+          # Group 4: Bounded Numeric, Release Catalog & Auto Routing (4 shards)
+          - shard: force_bounded_w2
+            build_kind: release
+            routing_mode: force
+            numeric_mode: bounded
+            workers: '2'
+            leader_participation: 'off'
+            jit: auto
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '12'
+          - shard: force_bounded_w4_nopp
+            build_kind: release
+            routing_mode: force
+            numeric_mode: bounded
+            workers: '4'
+            leader_participation: 'on'
+            jit: auto
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'off'
+            exclude_catalog: 'true'
+            seed_offset: '13'
+          - shard: force_catalog_release_w4
+            build_kind: release
+            routing_mode: force
+            numeric_mode: strict
+            workers: '4'
+            leader_participation: 'on'
+            jit: auto
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'false'
+            seed_offset: '14'
+          - shard: auto_strict_w4
+            build_kind: release
+            routing_mode: auto
+            numeric_mode: strict
+            workers: '4'
+            leader_participation: 'on'
+            jit: auto
+            memory_limit: '256'
+            memory_soft_limit: '-1'
+            hash_join_partition_probe: 'on'
+            exclude_catalog: 'true'
+            seed_offset: '15'
 
     steps:
       - uses: actions/checkout@v4
@@ -215,8 +392,18 @@ jobs:
       - name: Install PostgreSQL 18 runtime, gdb, psycopg2 & sqlreduce
         run: |
           set -euo pipefail
-          sudo rm -f /etc/apt/sources.list.d/microsoft*.list
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          apt_update() {
+            for attempt in 1 2 3; do
+              if sudo apt-get update; then
+                return 0
+              fi
+              echo "apt-get update failed (attempt ${attempt}/3); retrying in 5s..." >&2
+              sleep 5
+            done
+            return 1
+          }
+          apt_update
           sudo apt-get install -y \
             curl \
             ca-certificates \
@@ -236,7 +423,7 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | \
             sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
 
-          sudo apt-get update
+          apt_update
           sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-${PG_MAJOR}-jit" python3-pglast
           sudo apt-get install -y sqlreduce || true
           if ! python3 -c "import sqlreduce" 2>/dev/null; then
@@ -260,11 +447,8 @@ jobs:
           DURATION_MIN="${{ inputs.duration_minutes || '270' }}"
           DURATION_SEC=$((DURATION_MIN * 60))
 
-          RAW_SEED="${{ inputs.seed || '' }}"
-          if [[ -z "$RAW_SEED" ]]; then
-            RAW_SEED="$(date -u +%Y%m%d)"
-          fi
-          SHARD_SEED=$((RAW_SEED + ${{ matrix.seed_offset }}))
+          BASE_SEED="${{ needs.build.outputs.base_seed }}"
+          SHARD_SEED=$((BASE_SEED + ${{ matrix.seed_offset }}))
 
           YAAP_LIB="$PWD/sqlsmith-bundle/${{ matrix.build_kind }}/pg_yaap.so"
           EXTRA_ARGS=()

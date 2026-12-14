@@ -1754,9 +1754,38 @@ class SqlsmithHarness:
                 pg_log_tail=log_tail,
             )
 
-        # 4. Internal errors (XX000/XX001/XX002) are NEVER ignored
+        # 4. Internal errors (XX000/XX001/XX002) are NEVER ignored on YAAP paths
         if (not yaap_res.ok) and yaap_res.sqlstate.startswith("XX"):
             if pg_res.ok or pg_res.sqlstate != yaap_res.sqlstate:
+                has_unordered_limit = props.has_inner_unordered_limit or (
+                    (props.top_level_limit is not None or props.has_top_level_limit_expr)
+                    and not props.has_top_level_order_by
+                )
+                # On pg_fallback (vanilla PG plan, YAAP did not execute the query),
+                # non-deterministic TABLESAMPLE/volatility/unordered LIMIT can cause
+                # PG's own internal functions (e.g. acldefault() -> elog(ERROR) XX000)
+                # to run on one execution and not the other.
+                if (
+                    actual_path == "pg_fallback"
+                    and "yaap" not in yaap_res.error_msg.lower()
+                    and (
+                        props.has_non_repeatable_tablesample
+                        or props.has_volatile_hint
+                        or has_unordered_limit
+                    )
+                ):
+                    return EvalOutcome(
+                        category=(
+                            STATUS_SKIP_UNORDERED_LIMIT
+                            if (
+                                has_unordered_limit
+                                and not props.has_non_repeatable_tablesample
+                                and not props.has_volatile_hint
+                            )
+                            else STATUS_SKIP_NON_DETERMINISTIC
+                        ),
+                        actual_path=actual_path,
+                    )
                 return EvalOutcome(
                     category=BUG_INTERNAL_ERROR,
                     bug_status=BUG_INTERNAL_ERROR,
