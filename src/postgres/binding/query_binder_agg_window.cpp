@@ -492,7 +492,9 @@ ExtractFrameOffsetConst(::Node *offset_node, int64_t &out_val)
 {
 	if (!offset_node)
 		return false;
-	::Node *folded = eval_const_expressions(nullptr, offset_node);
+	::Node *folded = InvokePgKernelCall([&]() {
+		return eval_const_expressions(nullptr, offset_node);
+	});
 	if (folded == nullptr || !IsA(folded, Const))
 		return false;
 	auto *c = reinterpret_cast<Const *>(folded);
@@ -519,7 +521,9 @@ ExtractRangeOffsetConst(::Node *offset_node, yaap::WindowRangeOffset &out)
 	if (!offset_node)
 		return false;
 
-	::Node *folded = eval_const_expressions(nullptr, offset_node);
+	::Node *folded = InvokePgKernelCall([&]() {
+		return eval_const_expressions(nullptr, offset_node);
+	});
 	if (folded == nullptr || !IsA(folded, Const))
 		return false;
 

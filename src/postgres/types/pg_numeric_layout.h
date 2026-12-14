@@ -327,7 +327,6 @@ TryFastNumericToScaledWideInt(Datum value,
 
 	const bool is_neg = PgNumericNegative(datum_ptr);
 
-#if defined(__SIZEOF_INT128__)
 	constexpr unsigned __int128 kMaxAbsWidePos = (static_cast<unsigned __int128>(1) << 127) - 1u;
 	const unsigned __int128 max_mag = is_neg ? (kMaxAbsWidePos + 1u) : kMaxAbsWidePos;
 
@@ -406,10 +405,6 @@ TryFastNumericToScaledWideInt(Datum value,
 	if (yaap::core::IsDecimalSpecial(*out))
 		return false;
 	return true;
-#else
-	(void) is_neg;
-	return false;
-#endif
 }
 
 /* PostgreSQL's NUMERIC NaN / Infinity, as numeric_in builds it. */
@@ -437,7 +432,6 @@ WideIntToNumeric(yaap::core::NumericWideInt value, int scale)
 	char digits[48];
 	int ndigits = 0;
 	const bool neg = value < yaap::core::WideIntFromInt64(0);
-#if defined(__SIZEOF_INT128__)
 	unsigned __int128 mag = neg
 		? (unsigned __int128) (-(value + (yaap::core::NumericWideInt) 1)) + (unsigned __int128) 1u
 		: (unsigned __int128) value;
@@ -453,31 +447,6 @@ WideIntToNumeric(yaap::core::NumericWideInt value, int scale)
 			mag /= 10u;
 		}
 	}
-#else
-	yaap::core::NumericWideInt abs_val = neg ? -value : value;
-	uint64_t hi = (uint64_t) abs_val.hi;
-	uint64_t lo = abs_val.lo;
-	if (hi == 0 && lo == 0)
-	{
-		digits[ndigits++] = '0';
-	}
-	else
-	{
-		while (hi != 0 || lo != 0)
-		{
-			uint64_t rem = hi % 10u;
-			hi /= 10u;
-			uint64_t hi_word = (rem << 32) | (lo >> 32);
-			uint64_t q_hi = hi_word / 10u;
-			rem = hi_word % 10u;
-			uint64_t lo_word = (rem << 32) | (lo & 0xFFFFFFFFULL);
-			uint64_t q_lo = lo_word / 10u;
-			rem = lo_word % 10u;
-			lo = (q_hi << 32) | q_lo;
-			digits[ndigits++] = (char) ('0' + (int) rem);
-		}
-	}
-#endif
 	int pos = 0;
 	if (neg)
 		buf[pos++] = '-';

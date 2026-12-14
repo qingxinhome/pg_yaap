@@ -96,13 +96,13 @@ public:
 
 private:
 	int sqlstate_;
-	char msg_[512];
+	char msg_[2048];
 };
 
 [[noreturn]] __attribute__((format(printf, 2, 3))) inline void
 YaapThrowPgError(int sqlstate, const char *fmt, ...)
 {
-	char buf[512];
+	char buf[2048];
 	va_list ap;
 	va_start(ap, fmt);
 	std::vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -282,7 +282,7 @@ InvokeWithCppToPgBridge(Fn &&fn)
 	ErrorData *rethrow_edata = nullptr;
 	bool caught_cpp = false;
 	int sqlstate = ERRCODE_INTERNAL_ERROR;
-	char err_msg[512];
+	char err_msg[2048];
 	err_msg[0] = '\0';
 
 	if constexpr (std::is_void_v<RetT>)

@@ -50,8 +50,10 @@ HavingClauseBlocksWhereTransfer(::Node *node, ::Query *query)
 			auto *rte = static_cast<::RangeTblEntry *>(list_nth(query->rtable, var->varno - 1));
 			if (::Node *gexpr = pg_yaap_compat_rte_group_expr(rte, var->varattno))
 			{
-				if (contain_agg_clause(gexpr) ||
-					contain_volatile_functions(gexpr) ||
+				const bool has_agg_or_volatile = InvokePgKernelCall([gexpr]() {
+					return contain_agg_clause(gexpr) || contain_volatile_functions(gexpr);
+				});
+				if (has_agg_or_volatile ||
 					HavingClauseBlocksWhereTransfer(gexpr, query))
 					return true;
 			}

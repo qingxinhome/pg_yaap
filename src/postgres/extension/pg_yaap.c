@@ -261,6 +261,7 @@ yaap_plan_exec_custom_scan(CustomScanState *node)
 		MemoryContextSwitchTo(oldcontext);
 	}
 
+	CHECK_FOR_INTERRUPTS();
 	ExecClearTuple(scan->slot);
 	if (scan->store != NULL &&
 		tuplestore_gettupleslot(scan->store, true, false, scan->slot))
@@ -2322,6 +2323,7 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 					while ((count == 0 || receiver.rows < count) &&
 						   tuplestore_gettupleslot(scan->store, true, false, scan->slot))
 					{
+						CHECK_FOR_INTERRUPTS();
 						if (!yaap_receive_slot(scan->slot, &receiver.receiver))
 							break;
 						ExecClearTuple(scan->slot);
