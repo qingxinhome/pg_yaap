@@ -359,7 +359,7 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	: HostScalarFunction(properties),
 	  payload_(payload)
 {
-	MemoryContext target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
+	MemoryContext volatile target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
 	Oid fn_oid = static_cast<Oid>(payload_.func_oid);
 	FmgrInfo *volatile flinfo_ptr = &flinfo_;
 	volatile bool pg_err = false;
@@ -698,7 +698,7 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	: HostScalarFunction(properties),
 	  payload_(payload)
 {
-	MemoryContext target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
+	MemoryContext volatile target_mcxt = (bind_mcxt != nullptr) ? bind_mcxt : CurrentMemoryContext;
 	Oid fn_oid = static_cast<Oid>(payload_.op_func_oid);
 	FmgrInfo *volatile flinfo_ptr = &flinfo_;
 	int16 *volatile typlen_ptr = &typlen_;
