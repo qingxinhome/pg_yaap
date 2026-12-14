@@ -131,6 +131,25 @@ YaapBufferGlobalResidentBytes(void)
 	return pg_atomic_read_u64(&g_global_budget_seg->active_resident_bytes);
 }
 
+uint64_t
+YaapBufferEffectiveHardLimit(const YaapBufferSharedState *state)
+{
+	if (state == nullptr)
+		return 0;
+	uint64_t eff = state->hard_limit;
+	if (state->global_hard_limit > 0 && g_global_budget_seg != nullptr)
+	{
+		const uint64_t local_res = YaapBufferResidentBytes(state);
+		const uint64_t global_res = YaapBufferGlobalResidentBytes();
+		const uint64_t global_free =
+			(state->global_hard_limit > global_res) ? (state->global_hard_limit - global_res) : 0;
+		const uint64_t dyn_cap = local_res + global_free;
+		if (dyn_cap < eff)
+			eff = dyn_cap;
+	}
+	return eff;
+}
+
 void
 YaapBufferReleaseAllGlobalBytes(YaapBufferSharedState *state)
 {
@@ -149,6 +168,15 @@ YaapBufferSharedStateInit(YaapBufferSharedState *state,
 {
 	if (state == nullptr || hard_limit == 0 || soft_limit > hard_limit)
 		ereport(ERROR, (errmsg("pg_yaap: invalid shared buffer limits")));
+	if (global_hard_limit > 0 && global_hard_limit < hard_limit)
+	{
+		hard_limit = global_hard_limit;
+		const uint64_t global_soft_cap = (global_hard_limit / 4u) * 3u;
+		if (soft_limit > global_soft_cap)
+			soft_limit = global_soft_cap;
+		if (soft_limit > hard_limit)
+			soft_limit = hard_limit;
+	}
 	state->hard_limit = hard_limit;
 	state->soft_limit = soft_limit;
 	state->global_hard_limit = global_hard_limit;

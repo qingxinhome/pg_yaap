@@ -86,7 +86,7 @@ pg_yaap_jit_store_stringref_fallback(const char *ptr, void *dst)
 {
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		struct varlena *v = (struct varlena *) ptr;
-		struct varlena *detoasted = VARATT_IS_EXTENDED(v)
+		struct varlena *detoasted = (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v))
 			? yaap::postgres::InvokePgKernelCall([&]() { return pg_detoast_datum_packed(v); })
 			: v;
 		yaap::postgres::ScopedPallocPtr<struct varlena> guard(detoasted, v);
@@ -113,7 +113,7 @@ pg_yaap_jit_store_stringref_owned(const char *ptr, void *dst, void *chunk_ptr)
 	/* Never allow a C++ exception to unwind across a raw LLVM JIT frame. */
 	yaap::postgres::InvokeWithCppToPgBridge([&]() {
 		struct varlena *v = (struct varlena *) ptr;
-		struct varlena *detoasted = VARATT_IS_EXTENDED(v)
+		struct varlena *detoasted = (VARATT_IS_EXTERNAL(v) || VARATT_IS_COMPRESSED(v))
 			? yaap::postgres::InvokePgKernelCall([&]() { return pg_detoast_datum_packed(v); })
 			: v;
 		yaap::postgres::ScopedPallocPtr<struct varlena> guard(detoasted, v);

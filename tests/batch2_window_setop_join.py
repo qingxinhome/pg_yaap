@@ -136,10 +136,10 @@ ANALYZE {t};
         ]
 
         for name, sql in cases:
-            plan = run_psql(f"LOAD 'pg_yaap'; SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; EXPLAIN (COSTS OFF) {sql};")
+            plan = run_psql(f"LOAD 'pg_yaap'; SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; SET pg_yaap.numeric_mode = 'bounded'; EXPLAIN (COSTS OFF) {sql};")
             if 'Planner: YAAP optimizer' not in plan:
                 raise AssertionError(f'[{name}] did not use YAAP optimizer:\n{plan}')
-            yaap_rows = strip_meta(run_psql(f"LOAD 'pg_yaap'; SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; {sql};", tuples_only=True))
+            yaap_rows = strip_meta(run_psql(f"LOAD 'pg_yaap'; SET pg_yaap.enabled = on; SET pg_yaap.routing_mode = 'force'; SET pg_yaap.numeric_mode = 'bounded'; {sql};", tuples_only=True))
             pg_rows = strip_meta(run_psql(f"{sql};", tuples_only=True))
             if yaap_rows != pg_rows:
                 raise AssertionError(f'[{name}] mismatch:\nYAAP: {yaap_rows}\nPG  : {pg_rows}')

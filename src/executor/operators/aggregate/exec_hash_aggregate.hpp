@@ -95,6 +95,7 @@ public:
 	uint64_t             topn_cached_bound = UINT64_MAX;
 	bool                 topn_can_record = true;
 	bool                 topn_seen_w0_seeded = false;
+	bool                 can_single_state_filtered_fast_path = false;
 
 };
 

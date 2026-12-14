@@ -1159,87 +1159,8 @@ IsSubqueryProvablyAtMostOneRow(const yaap::LogicalOperator *op)
 static bool
 IsGuaranteedNonThrowingExpr(const yaap::Expression *expr) noexcept
 {
-	if (!expr)
-		return true;
-	switch (expr->type)
-	{
-		case yaap::ExpressionType::BOUND_COLUMN_REF:
-		case yaap::ExpressionType::BOUND_CONSTANT:
-		case yaap::ExpressionType::BOUND_PARAM:
-		case yaap::ExpressionType::BOUND_SQL_VALUE:
-			return true;
-		case yaap::ExpressionType::BOUND_CONJUNCTION:
-			for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(expr)->children)
-				if (!IsGuaranteedNonThrowingExpr(ch.get()))
-					return false;
-			return true;
-		case yaap::ExpressionType::BOUND_CASE:
-		{
-			const auto *c = static_cast<const yaap::BoundCaseExpression *>(expr);
-			for (const auto &chk : c->case_checks)
-			{
-				if (!IsGuaranteedNonThrowingExpr(chk.when_expr.get()) ||
-					!IsGuaranteedNonThrowingExpr(chk.then_expr.get()))
-					return false;
-			}
-			return IsGuaranteedNonThrowingExpr(c->else_expr.get());
-		}
-		case yaap::ExpressionType::BOUND_FUNCTION:
-		{
-			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
-			if (fn->bound_fn.provider != yaap::core::FunctionProviderKind::NATIVE)
-				return false;
-			switch (fn->bound_fn.native_kernel_id)
-			{
-				case yaap::core::NativeKernelId::kCmpU8:
-				case yaap::core::NativeKernelId::kCmpI16:
-				case yaap::core::NativeKernelId::kCmpI32:
-				case yaap::core::NativeKernelId::kCmpI64:
-				case yaap::core::NativeKernelId::kCmpU32:
-				case yaap::core::NativeKernelId::kCmpDec:
-				case yaap::core::NativeKernelId::kCmpF32:
-				case yaap::core::NativeKernelId::kCmpF64:
-				case yaap::core::NativeKernelId::kCmpStrEqNe:
-				case yaap::core::NativeKernelId::kCmpBytesEqNe:
-				case yaap::core::NativeKernelId::kCmpInterval:
-				case yaap::core::NativeKernelId::kCmpTimetz:
-				case yaap::core::NativeKernelId::kIsNull:
-				case yaap::core::NativeKernelId::kIsNotNull:
-				case yaap::core::NativeKernelId::kCoalesce:
-				case yaap::core::NativeKernelId::kCopySlot:
-					break;
-				default:
-					return false;
-			}
-			for (const auto &ch : fn->children)
-				if (!IsGuaranteedNonThrowingExpr(ch.get()))
-					return false;
-			return IsGuaranteedNonThrowingExpr(fn->filter_expr.get());
-		}
-		case yaap::ExpressionType::BOUND_AGGREGATE:
-		{
-			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
-			if (!agg->bound_agg.IsCountStar() &&
-				!agg->bound_agg.IsCount() &&
-				!agg->bound_agg.IsMin() &&
-				!agg->bound_agg.IsMax())
-				return false;
-			for (const auto &ch : agg->children)
-				if (!IsGuaranteedNonThrowingExpr(ch.get()))
-					return false;
-			if (!IsGuaranteedNonThrowingExpr(agg->filter_expr.get()))
-				return false;
-			for (const auto &ok : agg->order_by)
-				if (!IsGuaranteedNonThrowingExpr(ok.expr.get()))
-					return false;
-			for (const auto &da : agg->direct_args)
-				if (!IsGuaranteedNonThrowingExpr(da.get()))
-					return false;
-			return true;
-		}
-		default:
-			return false;
-	}
+	return yaap::core::IsGuaranteedNonThrowingExpr(
+		expr, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
 }
 
 static bool

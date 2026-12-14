@@ -348,7 +348,7 @@ DecodeDeformTarget(TupleDesc desc,
 		case PgDeformKind::kVarlenaRaw:
 		{
 			const struct varlena *vl = (const struct varlena *) attptr;
-			struct varlena *detoasted = VARATT_IS_EXTENDED(vl)
+			struct varlena *detoasted = (VARATT_IS_EXTERNAL(vl) || VARATT_IS_COMPRESSED(vl))
 				? yaap::postgres::InvokePgKernelCall([&]() {
 					  return pg_detoast_datum_packed(const_cast<struct varlena *>(vl));
 				  })

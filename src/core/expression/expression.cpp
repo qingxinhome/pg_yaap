@@ -951,4 +951,240 @@ MakeBoundBinaryArith(const std::string &op_symbol,
 	return fn;
 }
 
+namespace core {
+
+bool
+IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
+							bool allow_window_ref,
+							bool allow_single_table_i16_sum_i64) noexcept
+{
+	if (!expr)
+		return true;
+	switch (expr->type)
+	{
+		case yaap::ExpressionType::BOUND_COLUMN_REF:
+		case yaap::ExpressionType::BOUND_CONSTANT:
+		case yaap::ExpressionType::BOUND_PARAM:
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
+			return true;
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(expr)->children)
+				if (!IsGuaranteedNonThrowingExpr(ch.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+					return false;
+			return true;
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const yaap::BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				if (!IsGuaranteedNonThrowingExpr(chk.when_expr.get(), allow_window_ref, allow_single_table_i16_sum_i64) ||
+					!IsGuaranteedNonThrowingExpr(chk.then_expr.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+					return false;
+			}
+			return IsGuaranteedNonThrowingExpr(c->else_expr.get(), allow_window_ref, allow_single_table_i16_sum_i64);
+		}
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
+			if (!allow_window_ref && fn->winref != 0)
+				return false;
+			if (fn->bound_fn.provider != FunctionProviderKind::NATIVE)
+				return false;
+			switch (fn->bound_fn.native_kernel_id)
+			{
+				case NativeKernelId::kCmpU8:
+				case NativeKernelId::kCmpI16:
+				case NativeKernelId::kCmpI32:
+				case NativeKernelId::kCmpI64:
+				case NativeKernelId::kCmpU32:
+				case NativeKernelId::kCmpDec:
+				case NativeKernelId::kCmpF32:
+				case NativeKernelId::kCmpF64:
+				case NativeKernelId::kCmpStrEqNe:
+				case NativeKernelId::kCmpBytesEqNe:
+				case NativeKernelId::kCmpInterval:
+				case NativeKernelId::kCmpTimetz:
+				case NativeKernelId::kInConstSet:
+				case NativeKernelId::kBoolAnd:
+				case NativeKernelId::kBoolOr:
+				case NativeKernelId::kBoolNot:
+				case NativeKernelId::kIsNull:
+				case NativeKernelId::kIsNotNull:
+				case NativeKernelId::kIsFalse:
+				case NativeKernelId::kIsNotFalse:
+				case NativeKernelId::kCoalesce:
+				case NativeKernelId::kCopySlot:
+					break;
+				default:
+					return false;
+			}
+			for (const auto &ch : fn->children)
+				if (!IsGuaranteedNonThrowingExpr(ch.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+					return false;
+			return IsGuaranteedNonThrowingExpr(fn->filter_expr.get(), allow_window_ref, allow_single_table_i16_sum_i64);
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const yaap::BoundCastExpression *>(expr);
+			if (!cast->child ||
+				!IsGuaranteedNonThrowingExpr(cast->child.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+				return false;
+			if (cast->try_cast)
+				return true;
+			const auto &src = cast->child->return_type;
+			const auto &dst = cast->return_type;
+			if (!src.IsValid() || !dst.IsValid())
+				return false;
+			if (!cast->bound_fn.IsValid())
+				return src.ExactEquals(dst);
+			if (cast->bound_fn.provider != FunctionProviderKind::NATIVE)
+				return false;
+			switch (cast->bound_fn.native_kernel_id)
+			{
+				case NativeKernelId::kCopySlot:
+				case NativeKernelId::kCastReinterpret:
+				case NativeKernelId::kChar1ByteToStr:
+					return true;
+				case NativeKernelId::kCastIntToInt:
+					if (src.id == LogicalTypeId::BOOLEAN ||
+						dst.id == LogicalTypeId::BOOLEAN)
+						return false;
+					return (src.id == LogicalTypeId::SMALLINT &&
+							(dst.id == LogicalTypeId::SMALLINT ||
+							 dst.id == LogicalTypeId::INTEGER ||
+							 dst.id == LogicalTypeId::BIGINT)) ||
+						   (src.id == LogicalTypeId::INTEGER &&
+							(dst.id == LogicalTypeId::INTEGER ||
+							 dst.id == LogicalTypeId::BIGINT)) ||
+						   (src.id == LogicalTypeId::BIGINT &&
+							dst.id == LogicalTypeId::BIGINT);
+				case NativeKernelId::kCastIntToDec:
+					return src.IsSignedIntegral() &&
+						   dst.id == LogicalTypeId::DECIMAL &&
+						   dst.scale >= 0 &&
+						   (static_cast<int>(dst.precision) - static_cast<int>(dst.scale)) >= 20;
+				case NativeKernelId::kCastDecToDec:
+					if (src.id != LogicalTypeId::DECIMAL ||
+						dst.id != LogicalTypeId::DECIMAL ||
+						src.IsUnconstrainedDecimal() ||
+						src.precision == 0 || dst.precision == 0)
+						return false;
+					if (cast->bound_fn.bind_data.kind == BindDataKind::NUMERIC_TYPMOD)
+					{
+						const int tp = static_cast<int>(cast->bound_fn.bind_data.AsNumericTypmodPrecision());
+						const int ts = static_cast<int>(cast->bound_fn.bind_data.scale);
+						if (ts < static_cast<int>(src.scale) ||
+							(tp - ts) < (static_cast<int>(src.precision) - static_cast<int>(src.scale)))
+							return false;
+					}
+					return dst.scale >= src.scale &&
+						   (static_cast<int>(dst.precision) - static_cast<int>(dst.scale)) >=
+							   (static_cast<int>(src.precision) - static_cast<int>(src.scale));
+				default:
+					return false;
+			}
+		}
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
+			bool agg_safe = agg->bound_agg.IsCountStar() ||
+							agg->bound_agg.IsCount() ||
+							agg->bound_agg.IsMin() ||
+							agg->bound_agg.IsMax();
+			if (!agg_safe && agg->children.size() == 1 && agg->children[0] != nullptr)
+			{
+				const auto &arg_lt = agg->children[0]->return_type;
+				const auto &ret_lt = agg->return_type;
+				const int max_ret_digits =
+					(ret_lt.physical_type == PhysicalType::INT128) ? 38 : 18;
+				if (agg->bound_agg.IsAvg() &&
+					ret_lt.id == LogicalTypeId::DECIMAL &&
+					ret_lt.scale >= 0)
+				{
+					/* DecimalAccum192 accumulates exact 192-bit sums (never overflowing
+					 * for <= 2^61-1 rows of <= 128-bit inputs), and TryAverage192 divides
+					 * by count before scaling by 10^max(0, s_out - s_in). */
+					if ((arg_lt.id == LogicalTypeId::SMALLINT ||
+						 arg_lt.id == LogicalTypeId::INTEGER ||
+						 arg_lt.id == LogicalTypeId::BIGINT) &&
+						19 + static_cast<int>(ret_lt.scale) <= max_ret_digits)
+					{
+						agg_safe = true;
+					}
+					else if (arg_lt.id == LogicalTypeId::DECIMAL &&
+							 !arg_lt.IsUnconstrainedDecimal() &&
+							 arg_lt.precision >= 1 && arg_lt.precision <= 38 &&
+							 arg_lt.scale >= 0 &&
+							 static_cast<int>(arg_lt.precision) +
+								 std::max(0, static_cast<int>(ret_lt.scale) - static_cast<int>(arg_lt.scale)) <=
+								 max_ret_digits)
+					{
+						agg_safe = true;
+					}
+				}
+				else if (agg->bound_agg.IsSum())
+				{
+					if (allow_single_table_i16_sum_i64 &&
+						arg_lt.id == LogicalTypeId::SMALLINT &&
+						ret_lt.id == LogicalTypeId::BIGINT)
+					{
+						/* Single-table scan (<= ~2^37 tuples on PostgreSQL) of int16 (+/-32768)
+						 * fits inside signed int64 (+/-9.22e18). */
+						agg_safe = true;
+					}
+					else if (ret_lt.id == LogicalTypeId::DECIMAL &&
+							 ret_lt.physical_type == PhysicalType::INT128 &&
+							 ret_lt.scale >= 0)
+					{
+						/* 128-bit DECIMAL holds +/-1.70e38; up to 10^19 rows of 64-bit signed
+						 * integers or constrained DECIMAL(p<=18, s) cannot overflow INT128. */
+						if ((arg_lt.id == LogicalTypeId::SMALLINT ||
+							 arg_lt.id == LogicalTypeId::INTEGER ||
+							 arg_lt.id == LogicalTypeId::BIGINT) &&
+							ret_lt.scale == 0)
+						{
+							agg_safe = true;
+						}
+						else if (arg_lt.id == LogicalTypeId::DECIMAL &&
+								 !arg_lt.IsUnconstrainedDecimal() &&
+								 arg_lt.precision >= 1 && arg_lt.precision <= 18 &&
+								 ret_lt.scale == arg_lt.scale)
+						{
+							agg_safe = true;
+						}
+					}
+				}
+			}
+			if (!agg_safe)
+				return false;
+			for (const auto &ch : agg->children)
+				if (!IsGuaranteedNonThrowingExpr(ch.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+					return false;
+			if (!IsGuaranteedNonThrowingExpr(agg->filter_expr.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+				return false;
+			for (const auto &ok : agg->order_by)
+				if (!IsGuaranteedNonThrowingExpr(ok.expr.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+					return false;
+			for (const auto &da : agg->direct_args)
+				if (!IsGuaranteedNonThrowingExpr(da.get(), allow_window_ref, allow_single_table_i16_sum_i64))
+					return false;
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
+IsFusionSafeAggregateExpr(const yaap::BoundAggregateExpression *agg) noexcept
+{
+	if (!agg || agg->is_distinct || agg->is_ordered_set ||
+		!agg->order_by.empty() || !agg->direct_args.empty())
+		return false;
+	return IsGuaranteedNonThrowingExpr(
+		agg, /*allow_window_ref=*/false, /*allow_single_table_i16_sum_i64=*/true);
+}
+
+}  // namespace core
+
 }  // namespace yaap

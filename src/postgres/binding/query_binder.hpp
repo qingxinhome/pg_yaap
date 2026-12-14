@@ -68,6 +68,8 @@ private:
 	std::unique_ptr<yaap::LogicalOperator> BindFromNode(::Node *pg_node);
 	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(::Query *pg_query, ::Node *setop_node);
 	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
+	void VerifyImmutableConstNumericFits128Bit(
+		::Node *pg_expr, uint32_t func_oid, uint32_t result_type_oid, const ::List *args);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
@@ -113,6 +115,7 @@ private:
 	size_t next_table_index_ = 0;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
 	std::set<int> nullable_rtis_;
+	std::set<const ::Node *> verified_const_numeric_nodes_;
 	std::vector<uint32_t> owned_referenced_relids_;
 	std::vector<uint32_t> *referenced_relids_ = &owned_referenced_relids_;
 	bool owned_uses_temp_table_ = false;

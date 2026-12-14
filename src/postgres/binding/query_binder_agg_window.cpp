@@ -1,4 +1,5 @@
 #include "postgres/binding/query_binder_internal.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 
 namespace yaap::postgres {
 
@@ -289,9 +290,14 @@ CollectExprColRefs(const yaap::Expression *expr,
 			break;
 		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
-			for (const auto &ch : static_cast<const yaap::BoundFunctionExpression *>(expr)->children)
+		{
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(expr);
+			for (const auto &ch : fn->children)
 				CollectExprColRefs(ch.get(), out, seen);
+			if (fn->filter_expr)
+				CollectExprColRefs(fn->filter_expr.get(), out, seen);
 			break;
+		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:
 		{
 			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
@@ -358,6 +364,8 @@ CloneExprWithBindingMap(const yaap::Expression *expr,
 			auto copy = fn->CloneHeader();
 			for (const auto &ch : fn->children)
 				copy->children.push_back(CloneExprWithBindingMap(ch.get(), bmap));
+			if (fn->filter_expr)
+				copy->filter_expr = CloneExprWithBindingMap(fn->filter_expr.get(), bmap);
 			return copy;
 		}
 		case yaap::ExpressionType::BOUND_AGGREGATE:
@@ -842,8 +850,30 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 					!agg->order_by.empty() ||
 					agg->is_ordered_set ||
 					!agg->direct_args.empty() ||
-					agg->children.size() != 1)
+					agg->children.size() != 1 ||
+					agg->children[0] == nullptr)
 					return false;
+				if (agg->bound_agg.IsAvg())
+				{
+					if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT)
+						return false;
+					if (agg->return_type.id != LogicalTypeId::DECIMAL ||
+						agg->return_type.scale < 0 ||
+						agg->return_type.scale > 17)
+						return false;
+					const LogicalType &arg_lt = agg->children[0]->return_type;
+					const bool ok_int = arg_lt.IsSignedIntegral();
+					const bool ok_dec =
+						(arg_lt.id == LogicalTypeId::DECIMAL &&
+						 !arg_lt.IsUnconstrainedDecimal() &&
+						 arg_lt.precision >= 1 &&
+						 arg_lt.precision <= 18 &&
+						 arg_lt.scale >= 0 &&
+						 arg_lt.scale <= 12);
+					if (!ok_int && !ok_dec)
+						return false;
+					continue;
+				}
 				if (!agg->bound_agg.IsSum() &&
 					!agg->bound_agg.IsMin() &&
 					!agg->bound_agg.IsMax())
@@ -913,10 +943,8 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 					const LogicalType &arg_lt = agg->children[0]->return_type;
 					if (arg_lt.id == LogicalTypeId::DECIMAL)
 						agg_plans[a].sum_type = LogicalType::Decimal(38, arg_lt.scale);
-					else if (arg_lt.id == LogicalTypeId::BIGINT)
-						agg_plans[a].sum_type = LogicalType::Decimal(38, 0);
 					else if (arg_lt.IsIntegral())
-						agg_plans[a].sum_type = LogicalType::Bigint();
+						agg_plans[a].sum_type = LogicalType::Decimal(38, 0);
 					else
 						agg_plans[a].sum_type = LogicalType::Double();
 					agg_plans[a].combine_agg = yaap::core::AggregateRegistry::Instance().Resolve(
@@ -927,8 +955,10 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 				else
 				{
 					agg_plans[a].combine_fn = agg->function_name;
-					agg_plans[a].combine_agg = agg->bound_agg;
 					agg_plans[a].sum_type = agg->return_type;
+					auto resolved = yaap::core::AggregateRegistry::Instance().Resolve(
+						agg->function_name, {agg_plans[a].sum_type}, false, agg_plans[a].sum_type);
+					agg_plans[a].combine_agg = resolved.IsValid() ? std::move(resolved) : agg->bound_agg;
 					agg_plans[a].sum_idx = n_partial_aggs++;
 				}
 			}
@@ -1178,20 +1208,45 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						nullif_fn->children.push_back(std::move(cnt_ref));
 						nullif_fn->children.push_back(std::move(zero_i8));
 						std::unique_ptr<yaap::Expression> num_expr = std::move(sum_ref);
-						if (plan.final_type.id == LogicalTypeId::DECIMAL &&
-							num_expr->return_type.IsIntegral())
+						std::unique_ptr<yaap::Expression> den_expr = std::move(nullif_fn);
+						if (plan.final_type.id == LogicalTypeId::DECIMAL)
 						{
-							num_expr = FunctionBinder::MakeExplicitCast(
-								std::move(num_expr), LogicalType::Decimal(18, 0), type_registry_);
+							if (num_expr->return_type.IsIntegral())
+							{
+								num_expr = FunctionBinder::MakeExplicitCast(
+									std::move(num_expr), LogicalType::Decimal(38, 0), type_registry_);
+							}
+							den_expr = FunctionBinder::MakeExplicitCast(
+								std::move(den_expr), LogicalType::Decimal(38, 0), type_registry_);
+							const int8_t div_scale = static_cast<int8_t>(plan.final_type.scale + 1);
+							const LogicalType div_lt = LogicalType::Decimal(38, div_scale);
+							auto div_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+								NativeKernelId::kDivDec, "/",
+								{num_expr->return_type, den_expr->return_type}, div_lt);
+							auto div_fn = std::make_unique<yaap::BoundFunctionExpression>(
+								"/", std::move(div_bf), div_lt);
+							div_fn->children.push_back(std::move(num_expr));
+							div_fn->children.push_back(std::move(den_expr));
+							auto rnd_bf = FunctionRegistry::Instance().MakeNativeBoundFunction(
+								NativeKernelId::kRoundDec, "round",
+								{div_lt}, plan.final_type,
+								yaap::core::KernelBindData::RoundDigits(plan.final_type.scale));
+							auto rnd_fn = std::make_unique<yaap::BoundFunctionExpression>(
+								"round", std::move(rnd_bf), plan.final_type);
+							rnd_fn->children.push_back(std::move(div_fn));
+							proj_s->expressions.push_back(std::move(rnd_fn));
 						}
-						else if (plan.final_type.IsFloatingPoint() &&
-								 !num_expr->return_type.IsFloatingPoint())
+						else
 						{
-							num_expr = FunctionBinder::MakeExplicitCast(
-								std::move(num_expr), LogicalType::Double(), type_registry_);
+							if (plan.final_type.IsFloatingPoint() &&
+								!num_expr->return_type.IsFloatingPoint())
+							{
+								num_expr = FunctionBinder::MakeExplicitCast(
+									std::move(num_expr), LogicalType::Double(), type_registry_);
+							}
+							proj_s->expressions.push_back(
+								yaap::MakeBoundBinaryArith("/", std::move(num_expr), std::move(den_expr)));
 						}
-						proj_s->expressions.push_back(
-							yaap::MakeBoundBinaryArith("/", std::move(num_expr), std::move(nullif_fn)));
 					}
 					else
 					{

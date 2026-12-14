@@ -59,7 +59,7 @@ def strip_meta(out: str) -> list[str]:
 
 
 def assert_parity(name: str, sql: str, gucs: str = '', expect_plan_substr: str | None = None) -> None:
-    setup_yaap = f"LOAD '{LIBRARY}'; SET pg_yaap.enabled = on; {gucs}"
+    setup_yaap = f"LOAD '{LIBRARY}'; SET pg_yaap.enabled = on; SET pg_yaap.numeric_mode = 'bounded'; {gucs}"
     setup_pg = f"LOAD '{LIBRARY}'; SET pg_yaap.enabled = off;"
 
     if expect_plan_substr is not None:

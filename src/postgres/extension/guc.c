@@ -1,11 +1,13 @@
 #include "postgres.h"
 
+#include "access/xact.h"
 #include "commands/explain.h"
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "utils/guc.h"
+#include "utils/plancache.h"
 
 #include <limits.h>
 #include <string.h>
@@ -64,6 +66,14 @@ pg_yaap_check_global_memory_limit(int *newval, void **extra, GucSource source)
 		return false;
 	}
 	return true;
+}
+
+static void
+pg_yaap_assign_numeric_mode(int newval, void *extra)
+{
+	(void) extra;
+	if (newval != pg_yaap_numeric_mode && IsTransactionState())
+		ResetPlanCache();
 }
 
 static const struct config_enum_entry yaap_jit_mode_options[] = {
@@ -467,6 +477,6 @@ pg_yaap_register_gucs(void)
 							 PGC_USERSET,
 							 0,
 							 NULL,
-							 NULL,
+							 pg_yaap_assign_numeric_mode,
 							 NULL);
 }

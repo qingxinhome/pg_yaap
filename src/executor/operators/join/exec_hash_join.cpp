@@ -235,8 +235,11 @@ PartitionedHashJoinShouldSpill(buffer::YaapBufferSharedState *state)
 {
 	if (state == nullptr)
 		return false;
+	if (buffer::YaapBufferOverSoftLimit(state))
+		return true;
+	const uint64_t eff_hard = buffer::YaapBufferEffectiveHardLimit(state);
 	const uint64_t threshold = std::min<uint64_t>(state->soft_limit,
-		(state->hard_limit * 5u) / 8u);
+		(eff_hard * 5u) / 8u);
 	return buffer::YaapBufferResidentBytes(state) > threshold;
 }
 
@@ -1647,7 +1650,8 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				}
 				if (!needs_segment)
 					return;
-				if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom <= buffer_state->hard_limit)
+				if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom <=
+					buffer::YaapBufferEffectiveHardLimit(buffer_state))
 					return;
 				/* Evict published segments across all shared arenas (including sibling
 				 * joins and other workers) using the shared spill fileset before allocating. */
@@ -1660,7 +1664,8 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					freed += buffer::YaapSharedSegmentArenaEvictPublished(
 						ctx.dsa, buffer_state, ctx.control->shared_segment_arena_root,
 						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
-				if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom > buffer_state->hard_limit)
+				if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom >
+					buffer::YaapBufferEffectiveHardLimit(buffer_state))
 				{
 					buffer::YaapSpillStore *local_spill = EnsureLocalSpillStore(ctx, local);
 					for (uint32_t pi = 0; pi < global.payload->build_partition_count; ++pi)
@@ -1672,7 +1677,8 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 							SpillDirectHashJoinTail(ctx, local.partition_row_segmented[pi], "row", true, local_spill);
 							SpillDirectHashJoinPublishedSegments(ctx, local.partition_row_segmented[pi], "row", true, local_spill);
 						}
-						if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom <= buffer_state->hard_limit)
+						if (buffer::YaapBufferResidentBytes(buffer_state) + allocation_headroom <=
+							buffer::YaapBufferEffectiveHardLimit(buffer_state))
 							break;
 					}
 				}

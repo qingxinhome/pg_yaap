@@ -797,6 +797,12 @@ TestPrefixLoserTreeAndRankSplit()
 }  // namespace
 
 extern "C" {
+bool errstart(int elevel, const char *domain)
+{
+	(void) elevel;
+	(void) domain;
+	return false;
+}
 bool errstart_cold(int elevel, const char *domain)
 {
 	(void) elevel;
