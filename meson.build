@@ -110,12 +110,17 @@ message('PostgreSQL built with LLVM: ' + (pg_has_llvm ? 'yes' : 'no'))
 message('Building optional yaap_llvmjit provider: ' + (yaap_jit_enabled ? 'yes' : 'no'))
 
 pg_yaap_sources = []
+pg_yaap_hot_sources = []
 
 pg_yaap_march = get_option('march')
 pg_yaap_sanitize = get_option('b_sanitize')
 pg_yaap_optimize_args = []
+pg_yaap_hot_optimize_args = []
+if get_option('optimization') in ['2', '3'] and pg_yaap_sanitize == 'none'
+  pg_yaap_optimize_args += ['-O2']
+endif
 if get_option('optimization') in ['2', '3', 's'] and pg_yaap_sanitize == 'none'
-  pg_yaap_optimize_args += [
+  pg_yaap_hot_optimize_args += [
     '-O3',
     '-ftree-vectorize',
     '-funroll-loops',
@@ -124,6 +129,7 @@ if get_option('optimization') in ['2', '3', 's'] and pg_yaap_sanitize == 'none'
 endif
 if pg_yaap_march != ''
   pg_yaap_optimize_args += ['-march=' + pg_yaap_march]
+  pg_yaap_hot_optimize_args += ['-march=' + pg_yaap_march]
 endif
 
 pg_yaap_inc = include_directories(
@@ -193,6 +199,9 @@ foreach tok : pg_cflags
     pg_cflags_cpp += ['-isystem', inc_path]
     continue
   endif
+  if tok.startswith('-O')
+    continue
+  endif
   if not get_option('b_lto') and (tok.startswith('-flto') or tok == '-ffat-lto-objects')
     continue
   endif
@@ -233,9 +242,10 @@ endforeach
 
 pg_sys_inc_args = ['-isystem', pg_includedir_server]
 visibility_args = ['-fvisibility=hidden']
-common_cpp_args = pg_cppflags_sys + pg_cflags_cpp + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + pg_sys_inc_args
-# Force-include a header that includes postgres.h and undefines gettext macros
-common_cpp_args += ['-include', 'postgres/compat/pg_yaap_postgres.h']
+common_cpp_args_no_force_inc = pg_cppflags_sys + pg_cflags_cpp + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_optimize_args + pg_sys_inc_args
+hot_cpp_args_no_force_inc = pg_cppflags_sys + pg_cflags_cpp + pg_cflags_sl + visibility_args + ['-fvisibility-inlines-hidden'] + pg_yaap_hot_optimize_args + pg_sys_inc_args
+# Keep `-include postgres/compat/pg_yaap_postgres.h` for targets without cpp_pch (e.g. tests)
+common_cpp_args = common_cpp_args_no_force_inc + ['-include', 'postgres/compat/pg_yaap_postgres.h']
 common_c_args = pg_cppflags_sys + pg_cflags_c + pg_cflags_sl + visibility_args + pg_yaap_optimize_args + pg_sys_inc_args
 
 pg_yaap_link_args = pg_ldflags_sl
@@ -243,13 +253,24 @@ if host_machine.system() == 'darwin'
   pg_yaap_link_args += pg_ldflags + ['-bundle_loader', join_paths(pg_bindir, 'postgres')]
 endif
 
+yaap_executor_hot = static_library(
+  'yaap_executor_hot',
+  pg_yaap_hot_sources,
+  include_directories: pg_yaap_inc,
+  cpp_args: hot_cpp_args_no_force_inc,
+  cpp_pch: 'src/postgres/compat/pg_yaap_pch.hpp',
+  install: false,
+)
+
 pg_yaap = shared_module(
   'pg_yaap',
   pg_yaap_sources,
   include_directories: pg_yaap_inc,
+  link_whole: [yaap_executor_hot],
   link_with: [yaap_core, yaap_optimizer],
   c_args: common_c_args,
-  cpp_args: common_cpp_args,
+  cpp_args: common_cpp_args_no_force_inc,
+  cpp_pch: 'src/postgres/compat/pg_yaap_pch.hpp',
   link_args: pg_yaap_link_args,
   name_prefix: '',
   install: true,

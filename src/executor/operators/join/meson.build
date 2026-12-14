@@ -1,4 +1,4 @@
-pg_yaap_sources += files(
+pg_yaap_hot_sources += files(
   'exec_hash_join.cpp',
   'exec_hash_join_exec.cpp',
   'exec_hash_join_probe.cpp',
