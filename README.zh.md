@@ -190,7 +190,7 @@ TPC-H SF10 使用分别调优的热缓存配置；相同 PostgreSQL 服务端设
 
 ### 数值与执行说明
 
-- **定界 `NUMERIC` 精度：** 支持 `precision <= 38` 且 `0 <= scale <= 18` 的 `NUMERIC(p, s)`，并支持 PostgreSQL 的 `NaN`、`Infinity` 与 `-Infinity`。未指定精度的 `NUMERIC` 默认按 `(18, 3)` 处理；`precision <= 18` 在热路径使用定标 `int64`（算术溢出时自动升级至 128 位），`SUM`/`AVG` 使用 128 位累加器，更宽的小数（精度 19–38）使用 128 位存储（仅解释执行，不启用 LLVM deform JIT）。与 PostgreSQL 任意精度 `NUMERIC` 相比，细微舍入与溢出行为差异属于预期设计。
+- **定界 `NUMERIC` 精度与 `pg_yaap.numeric_mode`：** 支持 `precision <= 38` 且 `0 <= scale <= 18` 的 `NUMERIC(p, s)`，并支持 PostgreSQL 的 `NaN`、`Infinity` 与 `-Infinity`。默认模式 `pg_yaap.numeric_mode = 'strict'` 下，未指定精度的无约束 `NUMERIC` 以及可能出现固定小数位截断或溢出的表达式会保留给原生 PostgreSQL 执行；显式设置 `pg_yaap.numeric_mode = 'bounded'` 后，无约束 `NUMERIC` 才按默认 `(18, 3)` 接入并允许有界舍入。`precision <= 18` 在热路径使用定标 `int64`（算术溢出时自动升级至 128 位），`SUM`/`AVG` 使用 128 位累加器，更宽的小数（精度 19–38）使用 128 位存储（仅解释执行，不启用 LLVM deform JIT）。
 - **并行与串行阶段：** 会话 `TEMP TABLE` 会自动以单进程 leader-only 模式执行（PostgreSQL 并行 worker 无法访问会话级临时表缓冲区）。部分最终阶段（如最终 `ORDER BY`）存在串行步骤。
 - **`WITH RECURSIVE` 边界：** 支持 `UNION` 与 `UNION ALL` 递归 CTE；带 `SEARCH`/`CYCLE` 子句的递归 CTE 及引用外层 `LATERAL` 列的相关递归 CTE 交由原生 PostgreSQL 执行。
 - **覆盖范围说明：** SQL 能力面向分析型查询，并不完整覆盖所有 PostgreSQL 扩展特性、冷门数据类型和用户定义函数；目标负载的 MVCC 快照、并发写入、权限与 worker 生命周期仍需实际评估。
@@ -204,7 +204,7 @@ TPC-H SF10 使用分别调优的热缓存配置；相同 PostgreSQL 服务端设
 - **非堆表与 MVCC 系统列：** 非堆表存储引擎（Table AM）、外部表（FDW）、未填充的物化视图、序列，以及 MVCC 系统列（`xmin`、`xmax`、`cmin`、`cmax`）。
 - **函数与表值函数（SRF）：** `VOLATILE` 与 `PARALLEL UNSAFE` / `PARALLEL RESTRICTED` 函数；通用集合返回函数（`SRF`、`FROM func(...)`、`LATERAL unnest(...)`）。
 - **特殊游标选项：** `SCROLL`、`NO SCROLL`、`INSENSITIVE`、`ASENSITIVE`、`WITH HOLD`、`BINARY`、`FAST_PLAN`，以及 `BACKWARD` / `REWIND` / `MARK-RESTORE` 扫描模式。
-- **超界类型与排序规则：** 任意精度 `NUMERIC`（`precision > 38`、`scale > 18` 或负 scale）、带约束的域类型（`CoerceToDomain`）、嵌套二维 `ARRAY_AGG`，以及基于非确定性 ICU 排序规则的哈希、分组、去重、Join 与排序。
+- **超界类型与排序规则：** 任意精度 `NUMERIC`（`precision > 38`、`scale > 18` 或负 scale，以及默认 `pg_yaap.numeric_mode = 'strict'` 下的无约束 `NUMERIC`）、带约束的域类型（`CoerceToDomain`）、嵌套二维 `ARRAY_AGG`，以及基于非确定性 ICU 排序规则的哈希、分组、去重、Join 与排序。
 
 ### 查询接入与错误处理
 
