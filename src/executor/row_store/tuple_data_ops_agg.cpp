@@ -14,11 +14,11 @@ static constexpr uint16_t AGG_DELTA_EMPTY_SLOT = UINT16_MAX;
 
 
 static inline void
-AddInt64At(uint8_t *row_ptr, uint16_t offset, int64_t add)
+AddInt64At(uint8_t *row_ptr, uint16_t offset, int64_t add) noexcept
 {
-	int64_t acc;
+	uint64_t acc = 0;
 	std::memcpy(&acc, row_ptr + offset, sizeof(acc));
-	acc += add;
+	acc += static_cast<uint64_t>(add);
 	std::memcpy(row_ptr + offset, &acc, sizeof(acc));
 }
 

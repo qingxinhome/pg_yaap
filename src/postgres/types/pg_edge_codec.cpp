@@ -2201,16 +2201,46 @@ PgEdgeCodec::DatumToValue(Oid type_oid,
 				}
 				return true;
 			}
+			NumericWideInt cw{};
+			bool have_cw = false;
 			if (fixed_target_type == nullptr && canonical_typmod < VARHDRSZ)
 			{
 				const int actual_dscale = PgNumericDscale(packed_vl);
-				if (actual_dscale < 0 || actual_dscale > 18)
+				if (actual_dscale < 0)
 					return fail("Unsupported query shape: NUMERIC constant scale out of range");
-				lt.scale = static_cast<int8_t>(actual_dscale);
-				out_val.SetType(lt);
+				if (actual_dscale > 18)
+				{
+					if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT)
+						return fail("Unsupported query shape: NUMERIC constant scale out of range");
+					const bool round_fits = InvokePgKernelCall([&]() -> bool {
+						Datum rounded = DirectFunctionCall2(
+							numeric_round, unpacked_datum, Int32GetDatum(18));
+						struct varlena *r_raw =
+							reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+						struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw)
+							? PG_DETOAST_DATUM_PACKED(rounded)
+							: r_raw;
+						const bool fits = TryFastNumericToScaledWideInt(
+							PointerGetDatum(r_packed), 18, &cw);
+						if (r_packed != nullptr && r_packed != r_raw)
+							pfree(r_packed);
+						if (r_raw != nullptr && r_raw != packed_vl && r_raw != raw_vl)
+							pfree(r_raw);
+						return fits;
+					});
+					if (!round_fits)
+						return fail("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
+					lt.scale = 18;
+					out_val.SetType(lt);
+					have_cw = true;
+				}
+				else
+				{
+					lt.scale = static_cast<int8_t>(actual_dscale);
+					out_val.SetType(lt);
+				}
 			}
-			NumericWideInt cw{};
-			if (!TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
+			if (!have_cw && !TryFastNumericToScaledWideInt(unpacked_datum, lt.scale, &cw))
 				return fail("Unsupported query shape: NUMERIC constant exceeds 128-bit precision");
 			if (fixed_target_type != nullptr && lt.physical_type == PhysicalType::INT64)
 			{

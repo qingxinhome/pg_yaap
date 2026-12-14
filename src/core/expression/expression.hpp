@@ -747,6 +747,12 @@ IsLimitRuntimeParamExpr(const yaap::Expression *expr) noexcept
 		   inner->return_type.IsIntegral();
 }
 
+bool IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
+								 bool allow_window_ref = false,
+								 bool allow_single_table_i16_sum_i64 = false) noexcept;
+
+bool IsFusionSafeAggregateExpr(const yaap::BoundAggregateExpression *agg) noexcept;
+
 }  // namespace core
 
 }  // namespace yaap

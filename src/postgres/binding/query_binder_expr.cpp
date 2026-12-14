@@ -1,4 +1,5 @@
 #include "postgres/binding/query_binder_internal.hpp"
+#include "postgres/compat/pg_yaap_guc.h"
 
 #include <cctype>
 #include <unordered_map>
@@ -57,7 +58,7 @@ ReconcileUntypedDecimalBranches(const LogicalType &base_ret,
 }
 
 inline bool
-PgNumericDatumFits128Bit(Datum raw_datum)
+PgNumericDatumFits128Bit(Datum raw_datum, bool allow_bounded_scale_round = false)
 {
 	const struct varlena *raw_vl =
 		reinterpret_cast<const struct varlena *>(DatumGetPointer(raw_datum));
@@ -81,8 +82,36 @@ PgNumericDatumFits128Bit(Datum raw_datum)
 	if (PgNumericIsSpecial(packed))
 		return true;
 	const int dscale = PgNumericDscale(packed);
-	if (dscale < 0 || dscale > 18)
+	if (dscale < 0)
 		return false;
+	if (dscale > 18)
+	{
+		if (!allow_bounded_scale_round)
+			return false;
+		/*
+		 * In bounded numeric_mode, immutable constant expressions such as
+		 * 2.0/3.0 or 95/100.0 fold under PG eval_const_expressions to
+		 * dscale=20 even though the result fits comfortably in DECIMAL(38,18)
+		 * once rounded to the 18-digit scale cap.  Verify that the rounded
+		 * magnitude still fits 128-bit so genuine overflow falls back to PG.
+		 */
+		return InvokePgKernelCall([&]() -> bool {
+			Datum rounded = DirectFunctionCall2(
+				numeric_round, PointerGetDatum(packed), Int32GetDatum(18));
+			struct varlena *r_raw = reinterpret_cast<struct varlena *>(DatumGetPointer(rounded));
+			struct varlena *r_packed = VARATT_IS_EXTENDED(r_raw)
+				? pg_detoast_datum_packed(r_raw)
+				: r_raw;
+			yaap::core::NumericWideInt wide_val = 0;
+			const bool fits = TryFastNumericToScaledWideInt(
+				PointerGetDatum(r_packed), 18, &wide_val);
+			if (r_packed != nullptr && r_packed != r_raw)
+				pfree(r_packed);
+			if (r_raw != nullptr && r_raw != packed && r_raw != raw_vl)
+				pfree(r_raw);
+			return fits;
+		});
+	}
 	const int eff_scale = std::max(yaap::core::kDefaultNumericScale, dscale);
 	yaap::core::NumericWideInt wide_val = 0;
 	return TryFastNumericToScaledWideInt(PointerGetDatum(packed), eff_scale, &wide_val);
@@ -155,44 +184,137 @@ PgArgListIsAllConsts(const ::List *args)
 	return true;
 }
 
-inline void
-VerifyImmutableConstNumericFits128Bit(::Node *pg_expr, Oid func_oid, Oid result_type_oid, const ::List *args)
+void
+CollectImmutableConstTreeExprNodes(const ::Node *n, std::vector<const ::Node *> &out, int depth = 0)
 {
-	if (result_type_oid != NUMERICOID || pg_expr == nullptr || !PgArgListIsAllConsts(args))
+	if (n == nullptr || depth > 16)
 		return;
-	const char provol = InvokePgKernelCall([&]() { return func_volatile(func_oid); });
-	if (provol != PROVOLATILE_IMMUTABLE)
-		return;
-
-	bool eval_ok = false;
-	bool fits_128 = true;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	::Node *volatile raw_expr = pg_expr;
-	PG_TRY();
+	if (IsA(n, RelabelType))
 	{
-		::Node *copied = static_cast<::Node *>(copyObjectImpl(raw_expr));
-		::Node *folded = eval_const_expressions(nullptr, copied);
+		CollectImmutableConstTreeExprNodes(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(n)->arg),
+			out,
+			depth + 1);
+		return;
+	}
+	if (IsA(n, CoerceViaIO))
+	{
+		CollectImmutableConstTreeExprNodes(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const CoerceViaIO *>(n)->arg),
+			out,
+			depth + 1);
+		return;
+	}
+	if (IsA(n, FuncExpr))
+	{
+		out.push_back(n);
+		const auto *fe = reinterpret_cast<const FuncExpr *>(n);
+		const ListCell *lc = nullptr;
+		foreach(lc, fe->args)
+			CollectImmutableConstTreeExprNodes(static_cast<const ::Node *>(lfirst(lc)), out, depth + 1);
+		return;
+	}
+	if (IsA(n, OpExpr))
+	{
+		out.push_back(n);
+		const auto *oe = reinterpret_cast<const OpExpr *>(n);
+		const ListCell *lc = nullptr;
+		foreach(lc, oe->args)
+			CollectImmutableConstTreeExprNodes(static_cast<const ::Node *>(lfirst(lc)), out, depth + 1);
+		return;
+	}
+}
+
+::Node *
+FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fits_128)
+{
+	if (n == nullptr || !fits_128)
+		return nullptr;
+	if (IsA(n, Const))
+		return static_cast<::Node *>(copyObjectImpl(n));
+
+	auto check_folded_numeric = [&](::Node *folded) {
 		if (folded != nullptr && IsA(folded, Const))
 		{
 			const Const *con = reinterpret_cast<const Const *>(folded);
-			if (!con->constisnull && con->consttype == NUMERICOID)
-				fits_128 = PgNumericDatumFits128Bit(con->constvalue);
+			if (!con->constisnull && con->consttype == NUMERICOID &&
+				!PgNumericDatumFits128Bit(con->constvalue, allow_scale_round))
+			{
+				fits_128 = false;
+			}
 		}
-		eval_ok = true;
-	}
-	PG_CATCH();
-	{
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		eval_ok = false;
-	}
-	PG_END_TRY();
+	};
 
-	if (eval_ok && !fits_128)
+	if (IsA(n, RelabelType))
 	{
-		throw yaap::UnsupportedQueryException(
-			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
+		const auto *rt = reinterpret_cast<const RelabelType *>(n);
+		::Node *child = FoldAndVerifyConstNodeBottomUp(
+			reinterpret_cast<const ::Node *>(rt->arg), allow_scale_round, fits_128);
+		if (!fits_128 || child == nullptr)
+			return nullptr;
+		RelabelType *shallow = makeNode(RelabelType);
+		*shallow = *rt;
+		shallow->arg = reinterpret_cast<Expr *>(child);
+		return eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
 	}
+	if (IsA(n, CoerceViaIO))
+	{
+		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
+		::Node *child = FoldAndVerifyConstNodeBottomUp(
+			reinterpret_cast<const ::Node *>(cio->arg), allow_scale_round, fits_128);
+		if (!fits_128 || child == nullptr)
+			return nullptr;
+		CoerceViaIO *shallow = makeNode(CoerceViaIO);
+		*shallow = *cio;
+		shallow->arg = reinterpret_cast<Expr *>(child);
+		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		check_folded_numeric(folded);
+		return folded;
+	}
+	if (IsA(n, FuncExpr))
+	{
+		const auto *fe = reinterpret_cast<const FuncExpr *>(n);
+		::List *folded_args = NIL;
+		const ListCell *lc = nullptr;
+		foreach(lc, fe->args)
+		{
+			::Node *fa = FoldAndVerifyConstNodeBottomUp(
+				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, fits_128);
+			if (!fits_128 || fa == nullptr)
+				return nullptr;
+			folded_args = lappend(folded_args, fa);
+		}
+		FuncExpr *shallow = makeNode(FuncExpr);
+		*shallow = *fe;
+		shallow->args = folded_args;
+		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		check_folded_numeric(folded);
+		return folded;
+	}
+	if (IsA(n, OpExpr))
+	{
+		const auto *oe = reinterpret_cast<const OpExpr *>(n);
+		::List *folded_args = NIL;
+		const ListCell *lc = nullptr;
+		foreach(lc, oe->args)
+		{
+			::Node *fa = FoldAndVerifyConstNodeBottomUp(
+				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, fits_128);
+			if (!fits_128 || fa == nullptr)
+				return nullptr;
+			folded_args = lappend(folded_args, fa);
+		}
+		OpExpr *shallow = makeNode(OpExpr);
+		*shallow = *oe;
+		shallow->args = folded_args;
+		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		check_folded_numeric(folded);
+		return folded;
+	}
+	::Node *copied = static_cast<::Node *>(copyObjectImpl(n));
+	::Node *folded = eval_const_expressions(nullptr, copied);
+	check_folded_numeric(folded);
+	return folded;
 }
 
 inline bool
@@ -835,7 +957,9 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 {
 	if (!is_null && static_cast<Oid>(type_oid) == NUMERICOID && typmod < VARHDRSZ)
 	{
-		if (!PgNumericDatumFits128Bit(static_cast<Datum>(datum_bits)))
+		if (!PgNumericDatumFits128Bit(
+				static_cast<Datum>(datum_bits),
+				pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT))
 		{
 			throw yaap::UnsupportedQueryException(
 				"NUMERIC constant literal exceeds 128-bit fixed-point capacity");
@@ -858,6 +982,68 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 			!err.empty() ? err : "Unsupported constant datum conversion");
 	}
 	return std::make_unique<yaap::BoundConstantExpression>(std::move(val));
+}
+
+void
+QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
+												   uint32_t func_oid,
+												   uint32_t result_type_oid,
+												   const ::List *args)
+{
+	if (pg_expr == nullptr ||
+		static_cast<Oid>(result_type_oid) != NUMERICOID ||
+		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
+		!PgArgListIsAllConsts(args))
+	{
+		return;
+	}
+	const char provol = InvokePgKernelCall([&]() {
+		return func_volatile(static_cast<Oid>(func_oid));
+	});
+	if (provol != PROVOLATILE_IMMUTABLE)
+		return;
+
+	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
+	bool eval_ok = false;
+	bool fits_128 = true;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	MemoryContext volatile tmp_mcxt = nullptr;
+	::Node *volatile raw_expr = pg_expr;
+	PG_TRY();
+	{
+		tmp_mcxt = AllocSetContextCreate(
+			saved_mcxt, "yaap_const_num_verify", ALLOCSET_SMALL_SIZES);
+		MemoryContextSwitchTo(tmp_mcxt);
+		(void)FoldAndVerifyConstNodeBottomUp(raw_expr, allow_scale_round, fits_128);
+		MemoryContextSwitchTo(saved_mcxt);
+		MemoryContextDelete(tmp_mcxt);
+		tmp_mcxt = nullptr;
+		eval_ok = true;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		if (tmp_mcxt != nullptr)
+		{
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
+		eval_ok = false;
+	}
+	PG_END_TRY();
+
+	if (eval_ok)
+	{
+		if (!fits_128)
+		{
+			throw yaap::UnsupportedQueryException(
+				"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
+		}
+		std::vector<const ::Node *> subtree_nodes;
+		CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
+		verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
+	}
 }
 
 std::unique_ptr<yaap::BoundConstantExpression>

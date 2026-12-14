@@ -5593,6 +5593,292 @@ TestCrossTableOrEnvelopeAndUniqueKeyJoinStats()
 	}
 }
 
+void
+TestReviewFixesPass0FusionAndNonThrowing()
+{
+	auto col_ref = [](size_t tbl, size_t col, const char *tname, const char *cname, LogicalType lt) {
+		return std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{tbl}, yaap::ProjectionIndex{col}},
+			tname, cname, lt);
+	};
+
+	/* 1. Shared core::IsGuaranteedNonThrowingExpr & core::IsFusionSafeAggregateExpr */
+	{
+		auto cmp_eq = yaap::MakeBoundComparison(
+			"=",
+			col_ref(1, 0, "t", "a", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(7, "7")));
+		assert(IsGuaranteedNonThrowingExpr(cmp_eq.get(), false, false));
+
+		auto *fn_eq = static_cast<yaap::BoundFunctionExpression *>(cmp_eq.get());
+		fn_eq->winref = 1;
+		assert(!IsGuaranteedNonThrowingExpr(cmp_eq.get(), /*allow_window_ref=*/false, false));
+		assert(IsGuaranteedNonThrowingExpr(cmp_eq.get(), /*allow_window_ref=*/true, false));
+		fn_eq->winref = 0;
+
+		BoundFunction dec_cast_fn{};
+		dec_cast_fn.provider = FunctionProviderKind::NATIVE;
+		dec_cast_fn.native_kernel_id = NativeKernelId::kCastDecToDec;
+		dec_cast_fn.kernel_hash = 0x1234ULL;
+		dec_cast_fn.bind_data = KernelBindData::NumericTypmod(12, 4);
+		auto wide_cast = std::make_unique<yaap::BoundCastExpression>(
+			col_ref(1, 1, "t", "d", LogicalType::Decimal(7, 2)),
+			LogicalType::Decimal(18, 4),
+			dec_cast_fn);
+		assert(IsGuaranteedNonThrowingExpr(wide_cast.get(), false, false));
+
+		dec_cast_fn.bind_data = KernelBindData::NumericTypmod(6, 4); /* integer digits 2 < src 5 */
+		auto narrow_cast = std::make_unique<yaap::BoundCastExpression>(
+			col_ref(1, 1, "t", "d", LogicalType::Decimal(7, 2)),
+			LogicalType::Decimal(18, 4),
+			dec_cast_fn);
+		assert(!IsGuaranteedNonThrowingExpr(narrow_cast.get(), false, false));
+
+		auto sum_i16_agg = AggregateRegistry::Instance().Resolve(
+			"sum", {LogicalType::Smallint()}, false, LogicalType::Bigint());
+		auto sum_i16_expr = std::make_unique<yaap::BoundAggregateExpression>(
+			"sum", sum_i16_agg, false, LogicalType::Bigint());
+		sum_i16_expr->children.push_back(col_ref(1, 0, "t", "s", LogicalType::Smallint()));
+		assert(!IsGuaranteedNonThrowingExpr(sum_i16_expr.get(), false, /*allow_single_table_i16_sum_i64=*/false));
+		assert(IsFusionSafeAggregateExpr(sum_i16_expr.get()));
+
+		auto sum_d38_agg = AggregateRegistry::Instance().Resolve(
+			"sum", {LogicalType::Decimal(38, 0)}, false, LogicalType::Decimal(38, 0));
+		auto sum_d38_expr = std::make_unique<yaap::BoundAggregateExpression>(
+			"sum", sum_d38_agg, false, LogicalType::Decimal(38, 0));
+		sum_d38_expr->children.push_back(col_ref(1, 1, "t", "d38", LogicalType::Decimal(38, 0)));
+		assert(!IsGuaranteedNonThrowingExpr(sum_d38_expr.get(), true, false));
+		assert(!IsFusionSafeAggregateExpr(sum_d38_expr.get()));
+	}
+
+	auto make_sales_get = [](size_t tidx) {
+		auto g = std::make_unique<yaap::LogicalGet>(
+			yaap::TableIndex{tidx}, static_cast<int>(tidx), 2001U, "sales");
+		g->estimated_cardinality = 100000;
+		g->output_names = {"tag", "qty", "price"};
+		g->output_types = {
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+			yaap::ColumnTypeInfo{LogicalType::Integer()},
+		};
+		g->projected_columns = {
+			yaap::ProjectionIndex{0},
+			yaap::ProjectionIndex{1},
+			yaap::ProjectionIndex{2},
+		};
+		return g;
+	};
+
+	auto count_sales_gets = [](const auto &self,
+							   const yaap::LogicalOperator *op,
+							   size_t &total_sales_gets,
+							   size_t &gets_with_or) -> void {
+		if (!op)
+			return;
+		if (op->type == yaap::LogicalOperatorType::LOGICAL_GET)
+		{
+			const auto *g = static_cast<const yaap::LogicalGet *>(op);
+			if (g->relid == 2001U)
+			{
+				++total_sales_gets;
+				for (const auto &f : g->filters)
+				{
+					if (f && f->type == yaap::ExpressionType::BOUND_CONJUNCTION &&
+						static_cast<const yaap::BoundConjunctionExpression *>(f.get())->conjunction_kind ==
+							yaap::ConjunctionKind::OR)
+					{
+						++gets_with_or;
+						break;
+					}
+				}
+			}
+		}
+		for (const auto &ch : op->children)
+			self(self, ch.get(), total_sales_gets, gets_with_or);
+	};
+
+	const auto cnt_star_fn = AggregateRegistry::Instance().Resolve(
+		"count", {}, true, LogicalType::Bigint());
+
+	/* 2. Pass 0 JOIN_SINGLE chunking: 20 multi-column distinct filters -> 2 chunks (16 + 4), both with OR pushdown;
+	 *    17 multi-column distinct filters -> 2 rebalanced chunks (15 + 2), zero stranded scans, both with OR pushdown. */
+	for (const size_t num_branches : {20UL, 17UL})
+	{
+		size_t next_ti = 1;
+		auto base = std::make_unique<yaap::LogicalGet>(
+			yaap::TableIndex{next_ti++}, 1, 3001U, "reason");
+		base->estimated_cardinality = 1;
+		base->output_names = {"r_sk"};
+		base->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		base->projected_columns = {yaap::ProjectionIndex{0}};
+
+		std::unique_ptr<yaap::LogicalOperator> spine = std::move(base);
+		std::vector<yaap::ColumnBinding> agg_out_bindings;
+		for (size_t k = 1; k <= num_branches; ++k)
+		{
+			const size_t g_ti = next_ti++;
+			auto g = make_sales_get(g_ti);
+			g->filters.push_back(yaap::MakeBoundComparison(
+				"=",
+				col_ref(g_ti, 0, "sales", "tag", LogicalType::Integer()),
+				std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1"))));
+			g->filters.push_back(yaap::MakeBoundComparison(
+				"=",
+				col_ref(g_ti, 1, "sales", "qty", LogicalType::Integer()),
+				std::make_unique<yaap::BoundConstantExpression>(
+					Value::Integer(static_cast<int32_t>(k), std::to_string(k)))));
+			g->filters.push_back(yaap::MakeBoundComparison(
+				">=",
+				col_ref(g_ti, 2, "sales", "price", LogicalType::Integer()),
+				std::make_unique<yaap::BoundConstantExpression>(
+					Value::Integer(static_cast<int32_t>(k * 10), std::to_string(k * 10)))));
+
+			const size_t grp_ti = next_ti++;
+			const size_t agg_ti = next_ti++;
+			auto agg = std::make_unique<yaap::LogicalAggregate>(
+				yaap::TableIndex{grp_ti}, yaap::TableIndex{agg_ti});
+			agg->estimated_cardinality = 1;
+			agg->aggregate_names.push_back("cnt");
+			agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+				"count", cnt_star_fn, false, LogicalType::Bigint()));
+			agg->children.push_back(std::move(g));
+			agg_out_bindings.push_back(
+				yaap::ColumnBinding{yaap::TableIndex{agg_ti}, yaap::ProjectionIndex{0}});
+
+			auto sj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE);
+			sj->estimated_cardinality = 1;
+			sj->children.push_back(std::move(spine));
+			sj->children.push_back(std::move(agg));
+			spine = std::move(sj);
+		}
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{next_ti++});
+		top_proj->estimated_cardinality = 1;
+		for (size_t i = 0; i < agg_out_bindings.size(); ++i)
+		{
+			top_proj->output_names.push_back("c" + std::to_string(i + 1));
+			top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				agg_out_bindings[i], "agg", "cnt", LogicalType::Bigint()));
+		}
+		top_proj->children.push_back(std::move(spine));
+
+		yaap::CommonSubplanElimination cse;
+		auto out = cse.Optimize(std::move(top_proj));
+		assert(out != nullptr);
+		size_t sales_gets = 0;
+		size_t sales_gets_with_or = 0;
+		count_sales_gets(count_sales_gets, out.get(), sales_gets, sales_gets_with_or);
+		assert(sales_gets == 2);
+		assert(sales_gets_with_or == 2);
+	}
+
+	/* 3. Pass 0 LOGICAL_CROSS_PRODUCT same-column equality fast allowance:
+	 *    20 branches differing only on `qty = k` fuse into 1 single LogicalGet with 20-way OR pushdown! */
+	{
+		size_t next_ti = 1;
+		std::unique_ptr<yaap::LogicalOperator> cp_tree;
+		std::vector<yaap::ColumnBinding> agg_out_bindings;
+		for (size_t k = 1; k <= 20; ++k)
+		{
+			const size_t g_ti = next_ti++;
+			auto g = make_sales_get(g_ti);
+			g->filters.push_back(yaap::MakeBoundComparison(
+				"=",
+				col_ref(g_ti, 0, "sales", "tag", LogicalType::Integer()),
+				std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1"))));
+			g->filters.push_back(yaap::MakeBoundComparison(
+				"=",
+				col_ref(g_ti, 1, "sales", "qty", LogicalType::Integer()),
+				std::make_unique<yaap::BoundConstantExpression>(
+					Value::Integer(static_cast<int32_t>(k), std::to_string(k)))));
+
+			const size_t grp_ti = next_ti++;
+			const size_t agg_ti = next_ti++;
+			auto agg = std::make_unique<yaap::LogicalAggregate>(
+				yaap::TableIndex{grp_ti}, yaap::TableIndex{agg_ti});
+			agg->estimated_cardinality = 1;
+			agg->aggregate_names.push_back("cnt");
+			agg->expressions.push_back(std::make_unique<yaap::BoundAggregateExpression>(
+				"count", cnt_star_fn, false, LogicalType::Bigint()));
+			agg->children.push_back(std::move(g));
+			agg_out_bindings.push_back(
+				yaap::ColumnBinding{yaap::TableIndex{agg_ti}, yaap::ProjectionIndex{0}});
+
+			if (!cp_tree)
+			{
+				cp_tree = std::move(agg);
+			}
+			else
+			{
+				auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+				cp->estimated_cardinality = 1;
+				cp->children.push_back(std::move(cp_tree));
+				cp->children.push_back(std::move(agg));
+				cp_tree = std::move(cp);
+			}
+		}
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{next_ti++});
+		top_proj->estimated_cardinality = 1;
+		for (size_t i = 0; i < agg_out_bindings.size(); ++i)
+		{
+			top_proj->output_names.push_back("c" + std::to_string(i + 1));
+			top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				agg_out_bindings[i], "agg", "cnt", LogicalType::Bigint()));
+		}
+		top_proj->children.push_back(std::move(cp_tree));
+
+		yaap::CommonSubplanElimination cse;
+		auto out = cse.Optimize(std::move(top_proj));
+		assert(out != nullptr);
+		size_t sales_gets = 0;
+		size_t sales_gets_with_or = 0;
+		count_sales_gets(count_sales_gets, out.get(), sales_gets, sales_gets_with_or);
+		assert(sales_gets == 1);
+		assert(sales_gets_with_or == 1);
+	}
+
+	/* 4. CSE signature distinction for BoundFunctionExpression::filter_expr */
+	{
+		auto make_filtered_fn_branch = [&](size_t g_ti, size_t p_ti, int32_t fval) {
+			auto g = make_sales_get(g_ti);
+			auto fn = yaap::MakeBoundComparison(
+				"=",
+				col_ref(g_ti, 0, "sales", "tag", LogicalType::Integer()),
+				std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+			static_cast<yaap::BoundFunctionExpression *>(fn.get())->filter_expr =
+				yaap::MakeBoundComparison(
+					"=",
+					col_ref(g_ti, 1, "sales", "qty", LogicalType::Integer()),
+					std::make_unique<yaap::BoundConstantExpression>(
+						Value::Integer(fval, std::to_string(fval))));
+			auto p = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{p_ti});
+			p->estimated_cardinality = 100000;
+			p->output_names = {"k", "flag"};
+			p->expressions.push_back(col_ref(g_ti, 0, "sales", "tag", LogicalType::Integer()));
+			p->expressions.push_back(std::move(fn));
+			p->children.push_back(std::move(g));
+			return p;
+		};
+
+		auto left = make_filtered_fn_branch(1, 2, 10);
+		auto right = make_filtered_fn_branch(3, 4, 20);
+		auto join = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_INNER);
+		join->estimated_cardinality = 100000;
+		join->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			col_ref(2, 0, "p1", "k", LogicalType::Integer()),
+			col_ref(4, 0, "p2", "k", LogicalType::Integer())));
+		join->children.push_back(std::move(left));
+		join->children.push_back(std::move(right));
+
+		yaap::CommonSubplanElimination cse;
+		auto out = cse.Optimize(std::move(join));
+		assert(out != nullptr);
+		assert(out->type != yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+	}
+}
+
 }  // namespace
 
 int
@@ -5627,6 +5913,7 @@ main()
 	TestBug30BpcharMixedComparisons();
 	TestReviewFindingsCoreKernels();
 	TestCrossTableOrEnvelopeAndUniqueKeyJoinStats();
+	TestReviewFixesPass0FusionAndNonThrowing();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

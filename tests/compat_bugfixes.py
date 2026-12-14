@@ -1145,16 +1145,17 @@ def test_bug19():
     checked_sql(f"""
 SET search_path TO {SCHEMA}, public;
 CREATE COLLATION nd_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE COLLATION det_icu (provider = icu, locale = 'und', deterministic = true);
 CREATE TABLE t_coll (
   id int,
   grp int,
   s_nd text COLLATE nd_ci,
-  s_icu text COLLATE "en-US-x-icu"
+  s_icu text COLLATE det_icu
 );
 CREATE TABLE t_coll_r (
   id int,
   s_nd text COLLATE nd_ci,
-  s_icu text COLLATE "en-US-x-icu"
+  s_icu text COLLATE det_icu
 );
 INSERT INTO t_coll VALUES
   (1, 1, 'abc', 'abc'),
@@ -2094,6 +2095,163 @@ ANALYZE rv_r2_inf;
         'SELECT id, f8::numeric, s::numeric, v::numeric FROM rv_r2_inf ORDER BY id;',
         expect_yaap=True,
     )
+
+    # Chained ROLLUP + AVG parity (half-away rounding, large integer sums, NaN, NULLs, empty table, strict mode)
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE rv_rollup_avg (
+  c1 char(10),
+  c2 char(10),
+  c3 char(10),
+  i4 int4,
+  i8 bigint,
+  n10_2 numeric(10, 2)
+);
+INSERT INTO rv_rollup_avg VALUES
+  ('a', 'x', 'p', 2, 600000000000000000, 2.00),
+  ('a', 'x', 'q', 0, 600000000000000000, 0.00),
+  ('a', 'y', 'p', 0, 600000000000000000, 0.00),
+  ('b', 'x', 'p', -2, -600000000000000000, -2.00),
+  ('b', 'x', 'q', 0, -600000000000000000, 0.00),
+  ('b', 'y', 'p', 0, -600000000000000000, 0.00),
+  ('c', 'z', 'r', NULL, NULL, NULL);
+CREATE TABLE rv_rollup_avg_nan (g text, n numeric(10, 2));
+INSERT INTO rv_rollup_avg_nan VALUES ('a', 1.25), ('a', 'NaN'::numeric(10, 2)), ('b', 2.50);
+CREATE TABLE rv_rollup_avg_empty (g1 int, g2 int, v int);
+ANALYZE rv_rollup_avg;
+ANALYZE rv_rollup_avg_nan;
+ANALYZE rv_rollup_avg_empty;
+""")
+    assert_parity(
+        'rv_rollup_avg_half_away_and_large_i8',
+        'SELECT c1, c2, c3, GROUPING(c1, c2, c3) AS gf, '
+        'ROUND(AVG(i4), 16), ROUND(AVG(i8), 16), ROUND(AVG(n10_2), 16) '
+        'FROM rv_rollup_avg GROUP BY ROLLUP(c1, c2, c3) '
+        'ORDER BY gf, c1 NULLS LAST, c2 NULLS LAST, c3 NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_rollup_avg_nan_propagation',
+        'SELECT g, ROUND(AVG(n), 12) FROM rv_rollup_avg_nan GROUP BY ROLLUP(g) ORDER BY g NULLS LAST;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_rollup_avg_empty_table',
+        'SELECT g1, g2, AVG(v) FROM rv_rollup_avg_empty GROUP BY ROLLUP(g1, g2);',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'rv_rollup_avg_strict_mode_fallback',
+        'SELECT c1, AVG(i4) FROM rv_rollup_avg GROUP BY ROLLUP(c1) ORDER BY c1 NULLS LAST;',
+        expect_yaap=False,
+        extra_setup="SET pg_yaap.numeric_mode = 'strict';\n",
+    )
+
+    # Uncorrelated single-table scalar aggregate fusion (TPC-DS Q09 pattern)
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE rv_q09_reason (r_sk int);
+INSERT INTO rv_q09_reason VALUES (1);
+CREATE TABLE rv_q09_sales (
+  qty int,
+  ext_price numeric(7, 2),
+  net_paid numeric(7, 2),
+  tag int
+);
+INSERT INTO rv_q09_sales VALUES
+  (5,  10.50, 11.25, 1),
+  (15, 20.00, NULL,  1),
+  (25, 30.75, 33.00, 1),
+  (35, NULL,  44.50, 1),
+  (NULL, 99.99, 99.99, 1),
+  (10, 500.00, 500.00, 2);
+CREATE TABLE rv_q09_empty (
+  qty int,
+  ext_price numeric(7, 2),
+  net_paid numeric(7, 2)
+);
+ANALYZE rv_q09_reason;
+ANALYZE rv_q09_sales;
+ANALYZE rv_q09_empty;
+""")
+    q09_fusion_sql = (
+        'SELECT '
+        '  ROUND(CASE WHEN (SELECT COUNT(*) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 1 AND 20) > 1 '
+        '             THEN (SELECT AVG(ext_price) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 1 AND 20) '
+        '             ELSE (SELECT AVG(net_paid) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 1 AND 20) END, 6) AS b1, '
+        '  ROUND(CASE WHEN (SELECT COUNT(*) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 21 AND 40) > 5 '
+        '             THEN (SELECT AVG(ext_price) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 21 AND 40) '
+        '             ELSE (SELECT AVG(net_paid) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 21 AND 40) END, 6) AS b2, '
+        '  ROUND(CASE WHEN (SELECT COUNT(*) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 41 AND 60) > 0 '
+        '             THEN (SELECT AVG(ext_price) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 41 AND 60) '
+        '             ELSE (SELECT AVG(net_paid) FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 41 AND 60) END, 6) AS b3 '
+        'FROM rv_q09_reason WHERE r_sk = 1;'
+    )
+    assert_parity('rv_q09_scalar_agg_fusion_buckets', q09_fusion_sql, expect_yaap=True)
+    q09_plan = checked_sql(setup_prefix(workers=4) + 'EXPLAIN (COSTS OFF) ' + q09_fusion_sql)
+    if q09_plan.count('rv_q09_sales') != 1:
+        raise AssertionError(f'Expected fused single scan of rv_q09_sales, got:\n{q09_plan}')
+
+    # Empty-table & top-projection expression scalar aggregate fusion
+    assert_parity(
+        'rv_q09_scalar_agg_fusion_empty_and_top_proj',
+        'SELECT '
+        '  (SELECT COUNT(*) FROM rv_q09_empty WHERE qty BETWEEN 1 AND 20), '
+        '  ROUND((SELECT AVG(ext_price) + 1.00 FROM rv_q09_empty WHERE qty BETWEEN 1 AND 20), 6), '
+        '  (SELECT SUM(ext_price) FROM rv_q09_empty WHERE qty BETWEEN 21 AND 40) '
+        'FROM rv_q09_reason WHERE r_sk = 1;',
+        expect_yaap=True,
+    )
+
+    # Untaken CASE branch with potentially overflowing SUM(NUMERIC(38, 0)) MUST still short-circuit
+    assert_parity(
+        'rv_q09_untaken_sum_38_0_overflow_shortcircuit',
+        'SELECT CASE WHEN r_sk = 999 '
+        '            THEN (SELECT SUM(v38_0)::numeric(38, 0) FROM t_wrap128) '
+        '            ELSE 42::numeric(38, 0) END '
+        'FROM rv_q09_reason WHERE r_sk = 1;',
+        expect_yaap=True,
+    )
+
+    # Cross-product uncorrelated scalar aggregate fusion
+    q09_cp_sql = (
+        'SELECT c1, ROUND(a1, 6), m1 FROM '
+        '  (SELECT COUNT(*) AS c1 FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 1 AND 20) s1, '
+        '  (SELECT AVG(ext_price) AS a1 FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 21 AND 40) s2, '
+        '  (SELECT MIN(net_paid) AS m1 FROM rv_q09_sales WHERE tag = 1 AND qty BETWEEN 41 AND 60) s3;'
+    )
+    assert_parity('rv_q09_cross_product_fusion', q09_cp_sql, expect_yaap=True)
+    q09_cp_plan = checked_sql(setup_prefix(workers=4) + 'EXPLAIN (COSTS OFF) ' + q09_cp_sql)
+    if q09_cp_plan.count('rv_q09_sales') != 1:
+        raise AssertionError(f'Expected fused single scan of rv_q09_sales in cross product, got:\n{q09_cp_plan}')
+
+    # Nullable residual predicates (UNKNOWN/NULL) with MIN, MAX, and COUNT(col)
+    assert_parity(
+        'rv_q09_nullable_filter_minmax_count',
+        'SELECT '
+        '  (SELECT COUNT(ext_price) FROM rv_q09_sales WHERE tag = 1 AND qty > 15), '
+        '  (SELECT MIN(ext_price) FROM rv_q09_sales WHERE tag = 1 AND net_paid > 10), '
+        '  (SELECT MAX(net_paid) FROM rv_q09_sales WHERE tag = 1 AND ext_price > 100) '
+        'FROM rv_q09_reason WHERE r_sk = 1;',
+        expect_yaap=True,
+    )
+
+    # >16 distinct multi-column scalar aggregate filters chunk cleanly with OR pushdown preserved
+    gt16_terms = [
+        f'(SELECT COUNT(*) FROM rv_q09_sales WHERE tag = 1 AND qty = {k} AND ext_price >= 0) AS c{k}'
+        for k in range(1, 19)
+    ]
+    q09_gt16_sql = 'SELECT ' + ', '.join(gt16_terms) + ' FROM rv_q09_reason WHERE r_sk = 1;'
+    assert_parity('rv_q09_chunked_gt16_disjuncts', q09_gt16_sql, expect_yaap=True)
+
+    # Bounded numeric_mode constant literals/expressions with dscale > 18 round symmetrically to 18
+    assert_parity(
+        'rv_const_dscale_gt18_bounded',
+        'SELECT ROUND(2.0 / 3.0, 12), ROUND(0.66666666666666666667, 12) FROM rv_q09_reason WHERE r_sk = 1;',
+        expect_yaap=True,
+    )
+
+
 
 
 def main():
