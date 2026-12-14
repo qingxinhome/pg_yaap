@@ -580,7 +580,8 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 
 	struct DecSideReader {
 		bool is_const = false;
-		uint8_t rescale = 0;
+		int rescale = 0;
+		NumericWideInt scale_factor = WideIntFromInt64(1);
 		NumericWideInt cval = WideIntFromInt64(0);
 		const NumericWideInt *wide = nullptr;
 		const int64_t *i64 = nullptr;
@@ -592,25 +593,24 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 		 * there too and become the 128-bit-bank codes when read. */
 		bool dec64 = false;
 
-		inline NumericWideInt Read(uint16_t row) const noexcept
+		inline NumericWideInt ReadRaw(uint16_t row) const noexcept
 		{
-			NumericWideInt v = WideIntFromInt64(0);
-			if (is_const)            v = cval;
-			else if (wide != nullptr) v = wide[row];
-			else if (i64 != nullptr)  v = dec64 ? DecimalWiden(i64[row]) : WideIntFromInt64(i64[row]);
-			else if (i32 != nullptr)  v = WideIntFromInt64(i32[row]);
-			else if (i16 != nullptr)  v = WideIntFromInt64(i16[row]);
-			else if (u8 != nullptr)   v = WideIntFromInt64(u8[row]);
-			else if (u32 != nullptr)  v = WideIntFromInt64(u32[row]);
-			/* -Infinity / Infinity / NaN order the same at every scale, and
-			 * rescaling their codes would overflow: compare them as they are. */
-			return (rescale > 0 && !IsDecimalSpecial(v)) ? RescaleWideIntUp(v, rescale) : v;
+			if (is_const)             return cval;
+			if (wide != nullptr)      return wide[row];
+			if (i64 != nullptr)       return dec64 ? DecimalWiden(i64[row]) : WideIntFromInt64(i64[row]);
+			if (i32 != nullptr)       return WideIntFromInt64(i32[row]);
+			if (i16 != nullptr)       return WideIntFromInt64(i16[row]);
+			if (u8 != nullptr)        return WideIntFromInt64(u8[row]);
+			if (u32 != nullptr)       return WideIntFromInt64(u32[row]);
+			return WideIntFromInt64(0);
 		}
 	};
 	auto make_side = [&](const StepOperand &op, bool is_c) -> DecSideReader {
 		DecSideReader s;
 		s.is_const = is_c;
-		s.rescale = (op.type.scale < common_scale) ? static_cast<uint8_t>(common_scale - op.type.scale) : 0;
+		s.rescale = (op.type.scale < common_scale) ? (common_scale - op.type.scale) : 0;
+		if (s.rescale > 0 && s.rescale <= 38)
+			s.scale_factor = Pow10WideUnchecked(s.rescale);
 		if (is_c)
 		{
 			if (!arena.ConstantIsNull(op.slot))
@@ -637,10 +637,12 @@ DecimalCmpKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &ste
 
 	ExecuteScalarCmpPair<NumericWideInt>(
 		ctx, batch, step, program, kind,
-		[&](uint16_t row) -> NumericWideInt { return lhs_side.Read(row); },
-		[&](uint16_t row) -> NumericWideInt { return rhs_side.Read(row); },
-		[](NumericWideInt l, NumericWideInt r) -> int {
-			return (l > r) ? 1 : (l < r ? -1 : 0);
+		[&](uint16_t row) -> NumericWideInt { return lhs_side.ReadRaw(row); },
+		[&](uint16_t row) -> NumericWideInt { return rhs_side.ReadRaw(row); },
+		[&](NumericWideInt l, NumericWideInt r) -> int {
+			return CompareScaledDecimalWidePrecomputed(
+				l, lhs_side.rescale, lhs_side.scale_factor,
+				r, rhs_side.rescale, rhs_side.scale_factor);
 		});
 }
 
@@ -1477,7 +1479,8 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 
 	struct DecSideReader {
 		bool is_const = false;
-		uint8_t rescale = 0;
+		int rescale = 0;
+		NumericWideInt scale_factor = WideIntFromInt64(1);
 		NumericWideInt cval = WideIntFromInt64(0);
 		const NumericWideInt *wide = nullptr;
 		const int64_t *i64 = nullptr;
@@ -1489,25 +1492,24 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 		 * there too and become the 128-bit-bank codes when read. */
 		bool dec64 = false;
 
-		inline NumericWideInt Read(uint16_t row) const noexcept
+		inline NumericWideInt ReadRaw(uint16_t row) const noexcept
 		{
-			NumericWideInt v = WideIntFromInt64(0);
-			if (is_const)             v = cval;
-			else if (wide != nullptr) v = wide[row];
-			else if (i64 != nullptr)  v = dec64 ? DecimalWiden(i64[row]) : WideIntFromInt64(i64[row]);
-			else if (i32 != nullptr)  v = WideIntFromInt64(i32[row]);
-			else if (i16 != nullptr)  v = WideIntFromInt64(i16[row]);
-			else if (u8 != nullptr)   v = WideIntFromInt64(u8[row]);
-			else if (u32 != nullptr)  v = WideIntFromInt64(u32[row]);
-			/* -Infinity / Infinity / NaN order the same at every scale, and
-			 * rescaling their codes would overflow: compare them as they are. */
-			return (rescale > 0 && !IsDecimalSpecial(v)) ? RescaleWideIntUp(v, rescale) : v;
+			if (is_const)             return cval;
+			if (wide != nullptr)      return wide[row];
+			if (i64 != nullptr)       return dec64 ? DecimalWiden(i64[row]) : WideIntFromInt64(i64[row]);
+			if (i32 != nullptr)       return WideIntFromInt64(i32[row]);
+			if (i16 != nullptr)       return WideIntFromInt64(i16[row]);
+			if (u8 != nullptr)        return WideIntFromInt64(u8[row]);
+			if (u32 != nullptr)       return WideIntFromInt64(u32[row]);
+			return WideIntFromInt64(0);
 		}
 	};
 	auto make_side = [&](const StepOperand &op, bool is_c) -> DecSideReader {
 		DecSideReader s;
 		s.is_const = is_c;
-		s.rescale = (op.type.scale < common_scale) ? static_cast<uint8_t>(common_scale - op.type.scale) : 0;
+		s.rescale = (op.type.scale < common_scale) ? (common_scale - op.type.scale) : 0;
+		if (s.rescale > 0 && s.rescale <= 38)
+			s.scale_factor = Pow10WideUnchecked(s.rescale);
 		if (is_c)
 		{
 			if (!arena.ConstantIsNull(op.slot))
@@ -1534,10 +1536,12 @@ DecimalCmpSelectFn(EvalCtx &ctx,
 
 	return SelectScalarCmpPair<NumericWideInt>(
 		ctx, batch, step, program, kind,
-		[&](uint16_t row) -> NumericWideInt { return lhs_side.Read(row); },
-		[&](uint16_t row) -> NumericWideInt { return rhs_side.Read(row); },
-		[](NumericWideInt l, NumericWideInt r) -> int {
-			return (l > r) ? 1 : (l < r ? -1 : 0);
+		[&](uint16_t row) -> NumericWideInt { return lhs_side.ReadRaw(row); },
+		[&](uint16_t row) -> NumericWideInt { return rhs_side.ReadRaw(row); },
+		[&](NumericWideInt l, NumericWideInt r) -> int {
+			return CompareScaledDecimalWidePrecomputed(
+				l, lhs_side.rescale, lhs_side.scale_factor,
+				r, rhs_side.rescale, rhs_side.scale_factor);
 		},
 		out_sel);
 }

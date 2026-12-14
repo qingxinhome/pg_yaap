@@ -1796,7 +1796,8 @@ private:
 				return false;
 			if (lhs_lt.id == LogicalTypeId::HUGEINT)
 				return false;
-			common_scale = (lhs_lt.id == LogicalTypeId::DECIMAL) ? lhs_lt.scale : int8_t{0};
+			const int8_t lhs_scale = (lhs_lt.id == LogicalTypeId::DECIMAL) ? lhs_lt.scale : int8_t{0};
+			common_scale = lhs_scale;
 			if (common_scale < 0 || common_scale > 18)
 				return false;
 
@@ -1838,8 +1839,33 @@ private:
 				}
 			}
 
+			int lhs_int_digits = 0;
+			if (lhs_lt.id == LogicalTypeId::DECIMAL)
+			{
+				const int eff_prec = (lhs_lt.precision > 0)
+					? static_cast<int>(lhs_lt.precision)
+					: ((lhs_bank == PhysicalType::INT128) ? 38 : 18);
+				lhs_int_digits = std::max(0, eff_prec - static_cast<int>(lhs_scale));
+			}
+			else
+			{
+				switch (lhs_lt.id)
+				{
+					case LogicalTypeId::TINYINT:  lhs_int_digits = 3; break;
+					case LogicalTypeId::SMALLINT: lhs_int_digits = 5; break;
+					case LogicalTypeId::INTEGER:
+					case LogicalTypeId::UINTEGER: lhs_int_digits = 10; break;
+					case LogicalTypeId::BIGINT:   lhs_int_digits = 19; break;
+					default:                      return false;
+				}
+			}
+			const int needed_lhs_prec = lhs_int_digits + static_cast<int>(common_scale);
+			if (common_scale > lhs_scale && needed_lhs_prec > 38)
+				return false;
+
 			need_128 = (lhs_lt.id == LogicalTypeId::DECIMAL && lhs_bank == PhysicalType::INT128) ||
-					   (common_scale > 6 && lhs_lt.scale != common_scale);
+					   (common_scale > 6) ||
+					   (needed_lhs_prec > 18);
 
 			std::vector<NumericWideInt> dec_wides;
 			dec_wides.reserve(consts.size());
@@ -1875,12 +1901,8 @@ private:
 					const int delta = static_cast<int>(common_scale - c_scale);
 					const NumericWideInt factor = Pow10WideSmall(delta);
 					NumericWideInt scaled{};
-#if defined(__SIZEOF_INT128__)
 					if (__builtin_mul_overflow(wide, factor, &scaled))
 						return false;
-#else
-					scaled = wide * factor;
-#endif
 					wide = scaled;
 				}
 				if (!DecimalFitsBank128(wide))

@@ -147,7 +147,6 @@ RoundHalfAwayDivWide(NumericWideInt v, int scale_diff)
 	if (scale_diff > 38)
 		return WideIntFromInt64(0);
 	const NumericWideInt div = Pow10WideInt(scale_diff);
-#if defined(__SIZEOF_INT128__)
 	const bool neg = v < 0;
 	unsigned __int128 mag = neg
 		? static_cast<unsigned __int128>(-(v + static_cast<NumericWideInt>(1))) + 1u
@@ -157,10 +156,6 @@ RoundHalfAwayDivWide(NumericWideInt v, int scale_diff)
 	if (neg)
 		return -static_cast<NumericWideInt>(q);
 	return static_cast<NumericWideInt>(q);
-#else
-	const NumericWideInt half = div / WideIntFromInt64(2);
-	return (v >= WideIntFromInt64(0)) ? ((v + half) / div) : -((-v + half) / div);
-#endif
 }
 
 /* A finite number that may take none of the 128-bit bank's special codes
@@ -197,26 +192,16 @@ RescaleWideChecked(NumericWideInt v, int8_t from_scale, int8_t to_scale)
 	if (delta > 38)
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric scale overflow");
 	const NumericWideInt factor = Pow10WideInt(delta);
-#if defined(__SIZEOF_INT128__)
 	NumericWideInt res = 0;
 	if (__builtin_mul_overflow(v, factor, &res))
 		throw CoreEvalError(CoreErrorCode::NUMERIC_OUT_OF_RANGE, "numeric overflow");
 	CheckDecimalFitsBank128(res);
 	return res;
-#else
-	CheckDecimalFitsBank128(v * factor);
-	return v * factor;
-#endif
 }
 
 /* =========================================================================
  * Scalar Cast Ops for UnaryExecute / UnaryExecuteChecked
  * ========================================================================= */
-struct IdentityIntOp {
-	template <typename T>
-	static inline T Apply(T v) noexcept { return v; }
-};
-
 template <typename Out>
 struct WidenIntOp {
 	static constexpr bool kCanThrow = false;

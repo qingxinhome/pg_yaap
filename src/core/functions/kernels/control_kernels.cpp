@@ -535,17 +535,9 @@ EqualRowValues(EvalBatchArena &arena,
 	const PhysicalType lbank = lhs_op.BankType();
 	if (lhs_op.type.id == LogicalTypeId::DECIMAL || rhs_op.type.id == LogicalTypeId::DECIMAL)
 	{
-		NumericWideInt lw = ReadWideRowOrConst(arena, lhs_op, row);
-		NumericWideInt rw = ReadWideRowOrConst(arena, rhs_op, row);
-		/* -Infinity / Infinity / NaN are the same value at every scale: NaN
-		 * equals NaN, an infinity equals nothing but itself. */
-		if (IsDecimalSpecial(lw) || IsDecimalSpecial(rw))
-			return lw == rw;
-		if (lhs_op.type.scale < rhs_op.type.scale)
-			lw = RescaleWideIntUp(lw, rhs_op.type.scale - lhs_op.type.scale);
-		else if (rhs_op.type.scale < lhs_op.type.scale)
-			rw = RescaleWideIntUp(rw, lhs_op.type.scale - rhs_op.type.scale);
-		return lw == rw;
+		const NumericWideInt lw = ReadWideRowOrConst(arena, lhs_op, row);
+		const NumericWideInt rw = ReadWideRowOrConst(arena, rhs_op, row);
+		return CompareScaledDecimalWide(lw, lhs_op.type.scale, rw, rhs_op.type.scale) == 0;
 	}
 	switch (lbank)
 	{

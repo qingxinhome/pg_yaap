@@ -38,26 +38,17 @@ Pow10Int64(int exp, int64_t &out) noexcept
 }
 
 NumericWideInt
-Pow10WideInt(int exp)
-{
-	if (exp < 0 || exp > 38)
-		throw std::overflow_error("decimal power of 10 exponent out of range");
-	NumericWideInt res = WideIntFromInt64(1);
-	for (int i = 0; i < exp; ++i)
-		res = res * WideIntFromInt64(10);
-	return res;
-}
-
-NumericWideInt
 RescaleWideIntUp(NumericWideInt value, int delta_scale)
 {
-	if (delta_scale <= 0)
+	if (delta_scale <= 0 || IsDecimalSpecial(value))
 		return value;
-	if (delta_scale < static_cast<int>(sizeof(kPowersOf10) / sizeof(kPowersOf10[0])))
-		return WideIntMul(value, WideIntFromInt64(kPowersOf10[delta_scale]));
 	if (delta_scale > 38)
 		throw std::overflow_error("rescale delta exceeds supported range");
-	return WideIntMul(value, Pow10WideInt(delta_scale));
+	NumericWideInt res = 0;
+	if (__builtin_mul_overflow(value, Pow10WideUnchecked(delta_scale), &res) ||
+		!DecimalFitsBank128(res))
+		throw std::overflow_error("decimal rescale overflow");
+	return res;
 }
 
 bool
@@ -119,7 +110,6 @@ FormatWideIntDecimal(NumericWideInt value, int scale)
 	char digits[48];
 	int ndigits = 0;
 	const bool neg = value < WideIntFromInt64(0);
-#if defined(__SIZEOF_INT128__)
 	unsigned __int128 mag = neg
 		? static_cast<unsigned __int128>(-(value + static_cast<NumericWideInt>(1))) + 1u
 		: static_cast<unsigned __int128>(value);
@@ -133,29 +123,6 @@ FormatWideIntDecimal(NumericWideInt value, int scale)
 			mag /= 10u;
 		}
 	}
-#else
-	NumericWideInt abs_val = neg ? -value : value;
-	uint64_t hi = static_cast<uint64_t>(abs_val.hi);
-	uint64_t lo = abs_val.lo;
-	if (hi == 0 && lo == 0)
-		digits[ndigits++] = '0';
-	else
-	{
-		while (hi != 0 || lo != 0)
-		{
-			uint64_t rem = hi % 10u;
-			hi /= 10u;
-			uint64_t hi_word = (rem << 32) | (lo >> 32);
-			uint64_t q_hi = hi_word / 10u;
-			rem = hi_word % 10u;
-			uint64_t lo_word = (rem << 32) | (lo & 0xFFFFFFFFULL);
-			uint64_t q_lo = lo_word / 10u;
-			rem = lo_word % 10u;
-			lo = (q_hi << 32) | q_lo;
-			digits[ndigits++] = static_cast<char>('0' + static_cast<int>(rem));
-		}
-	}
-#endif
 	std::string out;
 	out.reserve(static_cast<size_t>(ndigits + 4));
 	if (neg)
