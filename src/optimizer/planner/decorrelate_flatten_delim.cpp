@@ -1380,10 +1380,37 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                     if (!ValidateDecorrelatedLimitSpecs(lim, eff_count, eff_offset)) {
                         return false;
                     }
+                    size_t clamped_card = std::max<size_t>(1, node->estimated_cardinality);
+                    if (!lim->limit_with_ties && eff_count != nullptr &&
+                        eff_count->type == ExpressionType::BOUND_CONSTANT) {
+                        const auto* c = static_cast<const BoundConstantExpression*>(eff_count);
+                        if (!c->IsNull()) {
+                            int64_t lv = -1;
+                            bool have_lv = false;
+                            if (c->val.HasInt64()) {
+                                lv = c->val.GetInt64();
+                                have_lv = true;
+                            } else if (!c->Text().empty() &&
+                                       !(c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)) {
+                                char* endp = nullptr;
+                                errno = 0;
+                                const long long parsed = std::strtoll(c->Text().c_str(), &endp, 10);
+                                if (errno == 0 && endp != c->Text().c_str() && *endp == '\0') {
+                                    lv = static_cast<int64_t>(parsed);
+                                    have_lv = true;
+                                }
+                            }
+                            if (have_lv && lv >= 0) {
+                                clamped_card = std::min<size_t>(
+                                    clamped_card,
+                                    std::max<size_t>(1, static_cast<size_t>(lv)));
+                            }
+                        }
+                    }
                     if (!SubtreeReferencesAnyTable(node.get(), exposed_left_tables)) {
                         auto dg = make_delim_get(out_delim_bindings);
                         auto cp = std::make_unique<LogicalCrossProduct>();
-                        cp->estimated_cardinality = std::max<size_t>(1, node->estimated_cardinality) * delim_cardinality;
+                        cp->estimated_cardinality = clamped_card * delim_cardinality;
                         cp->children.push_back(std::move(node));
                         cp->children.push_back(std::move(dg));
                         node = std::move(cp);
@@ -1401,7 +1428,7 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                         lim->children[0] = std::move(proj->children[0]);
                         auto dg = make_delim_get(out_delim_bindings);
                         auto cp = std::make_unique<LogicalCrossProduct>();
-                        cp->estimated_cardinality = std::max<size_t>(1, node->estimated_cardinality) * delim_cardinality;
+                        cp->estimated_cardinality = clamped_card * delim_cardinality;
                         cp->children.push_back(std::move(node));
                         cp->children.push_back(std::move(dg));
                         auto rep = build_replacements(out_delim_bindings);

@@ -52,7 +52,8 @@ public:
 						 ::ParamListInfoData *bound_params = nullptr);
 	~QueryBinder() = default;
 
-	std::unique_ptr<yaap::LogicalOperator> BindQuery(::Query *pg_query);
+	std::unique_ptr<yaap::LogicalOperator> BindQuery(::Query *pg_query,
+													 bool preserve_targetlist_throwing_exprs = false);
 	yaap::TableIndex GenerateTableIndex();
 	yaap::core::TypeRegistry &GetTypeRegistry() noexcept { return type_registry_; }
 	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return *referenced_relids_; }
@@ -120,6 +121,8 @@ private:
 	std::vector<uint32_t> *referenced_relids_ = &owned_referenced_relids_;
 	bool owned_uses_temp_table_ = false;
 	bool *uses_temp_table_ = &owned_uses_temp_table_;
+	bool preserve_targetlist_throwing_exprs_ = false;
+	bool binding_setop_leaf_ = false;
 };
 
 }  // namespace yaap::postgres

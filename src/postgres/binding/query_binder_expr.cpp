@@ -443,6 +443,189 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 	return folded;
 }
 
+bool
+ContainsPgRuntimeOrSublinkWalker(::Node *node, void *context)
+{
+	if (node == nullptr)
+		return false;
+	if (IsA(node, Var) || IsA(node, SubLink) || IsA(node, Param) ||
+		IsA(node, CaseTestExpr) || IsA(node, Aggref) || IsA(node, WindowFunc) ||
+		IsA(node, GroupingFunc))
+		return true;
+	return expression_tree_walker(node, ContainsPgRuntimeOrSublinkWalker, context);
+}
+
+bool
+TryEvalStaticPgBool3Val(const ::Node *n,
+						bool &out_is_null,
+						bool &out_val,
+						bool &out_skipped_unknown)
+{
+	if (n == nullptr)
+		return false;
+	if (IsA(n, RelabelType))
+		return TryEvalStaticPgBool3Val(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const ::RelabelType *>(n)->arg),
+			out_is_null, out_val, out_skipped_unknown);
+	if (IsA(n, Const))
+	{
+		const auto *c = reinterpret_cast<const ::Const *>(n);
+		if (c->constisnull)
+		{
+			out_is_null = true;
+			out_val = false;
+			return true;
+		}
+		if (c->consttype != BOOLOID)
+			return false;
+		out_is_null = false;
+		out_val = DatumGetBool(c->constvalue);
+		return true;
+	}
+	if (IsA(n, Boolean))
+	{
+		out_is_null = false;
+		out_val = reinterpret_cast<const ::Boolean *>(n)->boolval;
+		return true;
+	}
+	if (IsA(n, BoolExpr))
+	{
+		const auto *be = reinterpret_cast<const ::BoolExpr *>(n);
+		if (be->boolop == NOT_EXPR)
+		{
+			if (list_length(be->args) != 1)
+				return false;
+			bool cn = false, cv = false;
+			if (!TryEvalStaticPgBool3Val(
+					static_cast<const ::Node *>(linitial(be->args)),
+					cn, cv, out_skipped_unknown))
+				return false;
+			out_is_null = cn;
+			out_val = cn ? false : !cv;
+			return true;
+		}
+		if ((be->boolop != AND_EXPR && be->boolop != OR_EXPR) || be->args == NIL)
+			return false;
+		const bool is_and = (be->boolop == AND_EXPR);
+		bool saw_null = false;
+		bool saw_short = false;
+		bool has_unknown = false;
+		bool any_const_only_unknown = false;
+		bool child_skipped = false;
+		const ListCell *lc = nullptr;
+		foreach(lc, be->args)
+		{
+			const ::Node *sub = static_cast<const ::Node *>(lfirst(lc));
+			bool cn = false, cv = false, sub_skip = false;
+			if (!TryEvalStaticPgBool3Val(sub, cn, cv, sub_skip))
+			{
+				has_unknown = true;
+				const bool has_runtime_or_sublink = InvokePgKernelCall([sub]() {
+					return ContainsPgRuntimeOrSublinkWalker(const_cast<::Node *>(sub), nullptr);
+				});
+				if (!has_runtime_or_sublink)
+					any_const_only_unknown = true;
+				continue;
+			}
+			if (sub_skip)
+				child_skipped = true;
+			if (cn)
+				saw_null = true;
+			else if (cv == !is_and)
+				saw_short = true;
+		}
+		if (saw_short && !any_const_only_unknown)
+		{
+			if (has_unknown || child_skipped)
+				out_skipped_unknown = true;
+			out_is_null = false;
+			out_val = !is_and;
+			return true;
+		}
+		if (has_unknown || any_const_only_unknown)
+			return false;
+		if (child_skipped)
+			out_skipped_unknown = true;
+		if (saw_null)
+		{
+			out_is_null = true;
+			out_val = false;
+			return true;
+		}
+		out_is_null = false;
+		out_val = is_and;
+		return true;
+	}
+	return false;
+}
+
+inline bool
+TryEvalStaticPgBoolWhen(const ::Node *n, bool &out_truth)
+{
+	bool is_null = false;
+	bool val = false;
+	bool skipped_unknown = false;
+	if (!TryEvalStaticPgBool3Val(n, is_null, val, skipped_unknown))
+		return false;
+	if (skipped_unknown &&
+		InvokePgKernelCall([n]() { return contain_volatile_functions(const_cast<::Node *>(n)); }))
+		return false;
+	out_truth = (!is_null && val);
+	return true;
+}
+
+bool
+ExprIsDeterministicForBoolShortCircuit(const yaap::Expression *e) noexcept
+{
+	if (e == nullptr)
+		return true;
+	switch (e->type)
+	{
+		case yaap::ExpressionType::BOUND_CONSTANT:
+		case yaap::ExpressionType::BOUND_COLUMN_REF:
+		case yaap::ExpressionType::BOUND_PARAM:
+			return true;
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
+			if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic)
+				return false;
+			return ExprIsDeterministicForBoolShortCircuit(cast->child.get());
+		}
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+		{
+			const auto *conj = static_cast<const yaap::BoundConjunctionExpression *>(e);
+			for (const auto &ch : conj->children)
+				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
+					return false;
+			return true;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
+			for (const auto &chk : c->case_checks)
+			{
+				if (!ExprIsDeterministicForBoolShortCircuit(chk.when_expr.get()) ||
+					!ExprIsDeterministicForBoolShortCircuit(chk.then_expr.get()))
+					return false;
+			}
+			return ExprIsDeterministicForBoolShortCircuit(c->else_expr.get());
+		}
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
+			if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
+				return false;
+			for (const auto &ch : fn->children)
+				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
+					return false;
+			return ExprIsDeterministicForBoolShortCircuit(fn->filter_expr.get());
+		}
+		default:
+			return false;
+	}
+}
+
 inline bool
 TryEvalStaticBool3Val(const yaap::Expression *cond, bool &out_is_null, bool &out_val) noexcept
 {
@@ -501,22 +684,31 @@ TryEvalStaticBool3Val(const yaap::Expression *cond, bool &out_is_null, bool &out
 		const bool is_and = (conj->conjunction_kind == yaap::ConjunctionKind::AND);
 		bool saw_null = false;
 		bool saw_short = false;
+		bool has_unknown = false;
+		bool all_unknown_deterministic = true;
 		for (const auto &ch : conj->children)
 		{
 			bool cn = false, cv = false;
 			if (!TryEvalStaticBool3Val(ch.get(), cn, cv))
-				return false;
+			{
+				has_unknown = true;
+				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
+					all_unknown_deterministic = false;
+				continue;
+			}
 			if (cn)
 				saw_null = true;
 			else if (cv == !is_and)
 				saw_short = true;
 		}
-		if (saw_short)
+		if (saw_short && all_unknown_deterministic)
 		{
 			out_is_null = false;
 			out_val = !is_and;
 			return true;
 		}
+		if (has_unknown)
+			return false;
 		if (saw_null)
 		{
 			out_is_null = true;
@@ -2502,6 +2694,19 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		foreach(lc, case_expr->args)
 		{
 			CaseWhen *when = static_cast<CaseWhen *>(lfirst(lc));
+			bool pre_static_truth = false;
+			if (TryEvalStaticPgBoolWhen(reinterpret_cast<const ::Node *>(when->expr), pre_static_truth))
+			{
+				if (!pre_static_truth)
+					continue;
+				auto res_expr = BindExpression(reinterpret_cast<::Node *>(when->result));
+				if (!res_expr)
+					throw yaap::UnsupportedQueryException("Failed to bind CaseExpr branch");
+				branch_ptrs.push_back(res_expr.get());
+				else_expr = std::move(res_expr);
+				matched_static_true = true;
+				break;
+			}
 			auto cond_expr = BindExpression(reinterpret_cast<::Node *>(when->expr));
 			if (!cond_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind CaseExpr condition");
@@ -2893,23 +3098,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			QueryBinder child(type_registry_, this);
 			child.next_table_index_ = next_table_index_;
 			child.cte_scopes_ = cte_scopes_;
-			auto plan = child.BindQuery(sub_q);
+			const bool preserve_exists_tlist =
+				(sublink->subLinkType == EXISTS_SUBLINK && !simplified_exists);
+			auto plan = child.BindQuery(sub_q, preserve_exists_tlist);
 			if (!plan)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink subquery");
-			if (sublink->subLinkType == EXISTS_SUBLINK && !simplified_exists)
-			{
-				yaap::LogicalOperator *cur = plan.get();
-				while (cur != nullptr &&
-					   (cur->type == yaap::LogicalOperatorType::LOGICAL_LIMIT ||
-						cur->type == yaap::LogicalOperatorType::LOGICAL_ORDER ||
-						cur->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT) &&
-					   cur->children.size() == 1)
-				{
-					cur = cur->children[0].get();
-				}
-				if (cur != nullptr && cur->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
-					static_cast<yaap::LogicalProjection *>(cur)->preserve_throwing_expressions = true;
-			}
 			next_table_index_ = child.next_table_index_;
 			if (sublink->subLinkType == ARRAY_SUBLINK)
 			{

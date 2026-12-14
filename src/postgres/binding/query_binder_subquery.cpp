@@ -1111,7 +1111,7 @@ ConjoinGuardExprs(const yaap::Expression *lhs, std::unique_ptr<yaap::Expression>
 	return conj;
 }
 
-static bool
+bool
 IsSubqueryProvablyAtMostOneRow(const yaap::LogicalOperator *op)
 {
 	while (op != nullptr)
@@ -1130,6 +1130,11 @@ IsSubqueryProvablyAtMostOneRow(const yaap::LogicalOperator *op)
 					return false;
 				op = op->children[1].get();
 				continue;
+			case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+				if (op->children.size() != 3 || op->children[2] == nullptr)
+					return false;
+				op = op->children[2].get();
+				continue;
 			case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 			{
 				const auto *agg = static_cast<const yaap::LogicalAggregate *>(op);
@@ -1142,12 +1147,26 @@ IsSubqueryProvablyAtMostOneRow(const yaap::LogicalOperator *op)
 			case yaap::LogicalOperatorType::LOGICAL_LIMIT:
 			{
 				const auto *lim = static_cast<const yaap::LogicalLimit *>(op);
-				if (lim->limit_with_ties || !lim->limit_count ||
-					lim->limit_count->type != yaap::ExpressionType::BOUND_CONSTANT)
+				if (lim->limit_with_ties || !lim->limit_count)
 					return false;
-				const auto *c = static_cast<const yaap::BoundConstantExpression *>(lim->limit_count.get());
-				return !c->IsNull() && c->val.HasInt64() &&
-					c->val.GetInt64() >= 0 && c->val.GetInt64() <= 1;
+				const yaap::Expression *lc_expr = lim->limit_count.get();
+				while (lc_expr != nullptr && lc_expr->type == yaap::ExpressionType::BOUND_CAST &&
+					   lc_expr->return_type.IsIntegral())
+				{
+					lc_expr = static_cast<const yaap::BoundCastExpression *>(lc_expr)->child.get();
+				}
+				if (lc_expr == nullptr || lc_expr->type != yaap::ExpressionType::BOUND_CONSTANT)
+					return false;
+				const auto *c = static_cast<const yaap::BoundConstantExpression *>(lc_expr);
+				if (c->IsNull() || (c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0))
+					return false;
+				if (c->val.HasInt64())
+					return c->val.GetInt64() >= 0 && c->val.GetInt64() <= 1;
+				char *endp = nullptr;
+				errno = 0;
+				const long long parsed = std::strtoll(c->Text().c_str(), &endp, 10);
+				return errno == 0 && endp != c->Text().c_str() && *endp == '\0' &&
+					parsed >= 0 && parsed <= 1;
 			}
 			default:
 				return false;
@@ -1163,7 +1182,7 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr) noexcept
 		expr, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
 }
 
-static bool
+bool
 IsGuaranteedNonThrowingSubplan(const yaap::LogicalOperator *op) noexcept
 {
 	if (!op)

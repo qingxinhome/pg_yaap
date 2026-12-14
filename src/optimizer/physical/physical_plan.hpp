@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "optimizer/access_path.hpp"
@@ -136,6 +137,7 @@ public:
     std::vector<Expression*> select_list;
     std::vector<std::string> output_names;
     bool preserve_throwing_expressions = false;
+    std::set<size_t> pinned_expression_indices;
 
     PhysicalProjection(TableIndex table_index,
                        std::vector<Expression*> select_list,

@@ -818,6 +818,179 @@ void FoldNotIntoExpr(std::unique_ptr<Expression>& out_expr, std::unique_ptr<Expr
     }
 }
 
+bool CanAdoptFoldedReturnType(const core::LogicalType& src, const core::LogicalType& dst) {
+    if (!src.IsValid() || !dst.IsValid() ||
+        src.StoragePhysicalType() != dst.StoragePhysicalType() ||
+        src.TrimsTrailingSpaces() != dst.TrimsTrailingSpaces()) {
+        return false;
+    }
+    if (src == dst) {
+        return true;
+    }
+    return src.id == core::LogicalTypeId::DECIMAL &&
+           dst.id == core::LogicalTypeId::DECIMAL &&
+           src.scale == dst.scale &&
+           src.collation_tag == dst.collation_tag;
+}
+
+void AdoptFoldedReturnType(std::unique_ptr<Expression>& e, const core::LogicalType& dst) {
+    if (!e || !dst.IsValid()) {
+        return;
+    }
+    e->return_type = dst;
+    if (e->type == ExpressionType::BOUND_CONSTANT) {
+        static_cast<BoundConstantExpression*>(e.get())->val.SetType(dst);
+    }
+}
+
+bool IsSubplanProvablyAtMostOneRow(const LogicalOperator* op) {
+    while (op != nullptr) {
+        switch (op->type) {
+            case LogicalOperatorType::LOGICAL_PROJECTION:
+            case LogicalOperatorType::LOGICAL_FILTER:
+            case LogicalOperatorType::LOGICAL_ORDER:
+                if (op->children.size() != 1 || op->children[0] == nullptr) {
+                    return false;
+                }
+                op = op->children[0].get();
+                continue;
+            case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+                if (op->children.size() != 2 || op->children[1] == nullptr) {
+                    return false;
+                }
+                op = op->children[1].get();
+                continue;
+            case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+                if (op->children.size() != 3 || op->children[2] == nullptr) {
+                    return false;
+                }
+                op = op->children[2].get();
+                continue;
+            case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+                return static_cast<const LogicalAggregate*>(op)->groups.empty();
+            case LogicalOperatorType::LOGICAL_DUMMY:
+                return true;
+            case LogicalOperatorType::LOGICAL_VALUES:
+                return static_cast<const LogicalValues*>(op)->rows.size() <= 1;
+            case LogicalOperatorType::LOGICAL_LIMIT: {
+                const auto* lim = static_cast<const LogicalLimit*>(op);
+                if (lim->limit_with_ties || !lim->limit_count) {
+                    return false;
+                }
+                const auto* c = UnwrapConstantExpr(lim->limit_count.get());
+                if (!c || c->IsNull() || IsParamConstant(c)) {
+                    return false;
+                }
+                int64_t lv = -1;
+                if (c->val.HasInt64()) {
+                    lv = c->val.GetInt64();
+                } else if (!TryParseStrictInt64(c->Text(), lv)) {
+                    return false;
+                }
+                return lv >= 0 && lv <= 1;
+            }
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+bool IsGuaranteedNonThrowingPushExpr(const Expression* e) noexcept {
+    return core::IsGuaranteedNonThrowingExpr(
+        e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
+}
+
+bool IsSubplanGuaranteedNonThrowing(const LogicalOperator* op) {
+    if (!op) {
+        return true;
+    }
+    auto all_safe = [](const std::vector<std::unique_ptr<Expression>>& exprs) {
+        for (const auto& e : exprs) {
+            if (!IsGuaranteedNonThrowingPushExpr(e.get())) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto non_neg_limit_arg = [](const Expression* e) {
+        if (!e) {
+            return true;
+        }
+        const auto* c = UnwrapConstantExpr(e);
+        if (!c || c->IsNull() || IsParamConstant(c)) {
+            return c != nullptr && c->IsNull();
+        }
+        int64_t v = -1;
+        if (c->val.HasInt64()) {
+            v = c->val.GetInt64();
+        } else if (!TryParseStrictInt64(c->Text(), v)) {
+            return false;
+        }
+        return v >= 0;
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            if (!all_safe(static_cast<const LogicalGet*>(op)->filters)) return false;
+            break;
+        case LogicalOperatorType::LOGICAL_FILTER:
+            if (!all_safe(static_cast<const LogicalFilter*>(op)->expressions)) return false;
+            break;
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            if (!all_safe(static_cast<const LogicalProjection*>(op)->expressions)) return false;
+            break;
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            const auto* agg = static_cast<const LogicalAggregate*>(op);
+            if (!all_safe(agg->groups) || !all_safe(agg->expressions)) return false;
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            if (!all_safe(static_cast<const LogicalDistinct*>(op)->expressions)) return false;
+            break;
+        case LogicalOperatorType::LOGICAL_ORDER:
+            for (const auto& o : static_cast<const LogicalOrder*>(op)->orders) {
+                if (!IsGuaranteedNonThrowingPushExpr(o.expression.get())) return false;
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto* lim = static_cast<const LogicalLimit*>(op);
+            if (!IsGuaranteedNonThrowingPushExpr(lim->limit_count.get()) ||
+                !IsGuaranteedNonThrowingPushExpr(lim->limit_offset.get()) ||
+                !non_neg_limit_arg(lim->limit_count.get()) ||
+                !non_neg_limit_arg(lim->limit_offset.get())) {
+                return false;
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES:
+            for (const auto& row : static_cast<const LogicalValues*>(op)->rows) {
+                if (!all_safe(row)) return false;
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (j->join_type == JOIN_SINGLE || !all_safe(j->conditions)) return false;
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_DUMMY:
+        case LogicalOperatorType::LOGICAL_DELIM_GET:
+        case LogicalOperatorType::LOGICAL_CTE_REF:
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+        case LogicalOperatorType::LOGICAL_SET_OPERATION:
+        case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+            break;
+        default:
+            return false;
+    }
+    for (const auto& ch : op->children) {
+        if (!IsSubplanGuaranteedNonThrowing(ch.get())) return false;
+    }
+    return true;
+}
+
 void FoldConstantNullExpr(std::unique_ptr<Expression>& expr) {
     if (!expr) {
         return;
@@ -859,11 +1032,10 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr) {
             }
             if (kept_checks.empty()) {
                 if (c->else_expr) {
-                    if (c->return_type.IsValid() &&
-                        c->else_expr->return_type == c->return_type &&
-                        c->else_expr->return_type.StoragePhysicalType() == c->return_type.StoragePhysicalType() &&
-                        c->else_expr->return_type.TrimsTrailingSpaces() == c->return_type.TrimsTrailingSpaces()) {
-                        expr = std::move(c->else_expr);
+                    if (CanAdoptFoldedReturnType(c->else_expr->return_type, c->return_type)) {
+                        auto folded = std::move(c->else_expr);
+                        AdoptFoldedReturnType(folded, c->return_type);
+                        expr = std::move(folded);
                         return;
                     }
                     if (IsNullConstantExpr(c->else_expr.get()) && c->return_type.IsValid()) {
@@ -925,11 +1097,11 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr) {
                     }
                     return;
                 }
-                if (kept.size() == 1 && kept[0] && fn->return_type.IsValid() &&
-                    kept[0]->return_type == fn->return_type &&
-                    kept[0]->return_type.StoragePhysicalType() == fn->return_type.StoragePhysicalType() &&
-                    kept[0]->return_type.TrimsTrailingSpaces() == fn->return_type.TrimsTrailingSpaces()) {
-                    expr = std::move(kept[0]);
+                if (kept.size() == 1 && kept[0] &&
+                    CanAdoptFoldedReturnType(kept[0]->return_type, fn->return_type)) {
+                    auto folded = std::move(kept[0]);
+                    AdoptFoldedReturnType(folded, fn->return_type);
+                    expr = std::move(folded);
                     return;
                 }
                 if (kept.size() != fn->children.size()) {
@@ -2266,23 +2438,35 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 				 inner_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
 			bool can_push_inner_left = false;
 			bool can_push_inner_right = false;
+			bool other_side_can_filter_rows = false;
 			if (inner_op->children.size() == 2 && inner_op->children[0] && inner_op->children[1]) {
 				if (inner_is_cross) {
 					can_push_inner_left = true;
 					can_push_inner_right = true;
+					other_side_can_filter_rows = true;
 				} else if (inner_is_join) {
 					const auto* ij = static_cast<const LogicalComparisonJoin*>(inner_op);
 					if (!ij->dependent) {
 						if (ij->join_type == JOIN_INNER) {
 							can_push_inner_left = true;
 							can_push_inner_right = true;
-						} else if (ij->join_type == JOIN_LEFT ||
-								   ij->join_type == JOIN_SEMI ||
-								   ij->join_type == JOIN_ANTI) {
+							other_side_can_filter_rows = true;
+						} else if (ij->join_type == JOIN_LEFT) {
 							can_push_inner_left = true;
+						} else if ((ij->join_type == JOIN_SEMI || ij->join_type == JOIN_ANTI) &&
+								   (!ij->null_keys_match ||
+									inner_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+							can_push_inner_left = true;
+							other_side_can_filter_rows = true;
 						}
 					}
 				}
+			}
+			if (other_side_can_filter_rows &&
+				(!IsSubplanProvablyAtMostOneRow(join->children[1].get()) ||
+				 !IsSubplanGuaranteedNonThrowing(join->children[1].get()))) {
+				can_push_inner_left = false;
+				can_push_inner_right = false;
 			}
 			if (can_push_inner_left || can_push_inner_right) {
 				std::set<size_t> inner_left_tables;
@@ -2292,6 +2476,9 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 				size_t left_matches = 0;
 				size_t right_matches = 0;
 				for (const auto& f : keep_filters) {
+					if (other_side_can_filter_rows && !IsGuaranteedNonThrowingPushExpr(f.get())) {
+						continue;
+					}
 					std::set<size_t> refs;
 					CollectReferencedTables(f.get(), refs);
 					bool touches_single = false;
@@ -2322,7 +2509,8 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 					for (auto& f : keep_filters) {
 						std::set<size_t> refs;
 						CollectReferencedTables(f.get(), refs);
-						if (!refs.empty() && IsSubset(refs, target_tables)) {
+						if (!refs.empty() && IsSubset(refs, target_tables) &&
+							(!other_side_can_filter_rows || IsGuaranteedNonThrowingPushExpr(f.get()))) {
 							pushed_filters.push_back(std::move(f));
 						} else {
 							remaining_filters.push_back(std::move(f));
