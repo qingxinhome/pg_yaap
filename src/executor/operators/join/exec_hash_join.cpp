@@ -2263,7 +2263,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		while (capacity < part.row_count * 2u)
 			capacity <<= 1;
 		part.hash_table_capacity = capacity;
-		auto *buffer_state = ResolveBufferState(ctx);
+		buffer::YaapBufferSharedState *volatile buffer_state = ResolveBufferState(ctx);
 		const bool integer_key = global.build_key_layout != nullptr &&
 			global.build_key_layout->column_count == 1 &&
 			(global.build_key_layout->columns[0].kind == TdcColumnKind::INT32 ||

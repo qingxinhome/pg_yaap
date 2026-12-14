@@ -100,6 +100,18 @@ def run_sanitizer_suite(
         timeout=900,
     )
     if res_compile.returncode != 0:
+        combined_out = (res_compile.stdout or "") + "\n" + (res_compile.stderr or "")
+        err_lines = [
+            ln for ln in combined_out.splitlines()
+            if ("FAILED:" in ln or "error:" in ln or "undefined reference" in ln)
+        ]
+        err_excerpt = "\n".join(err_lines[:20])
+        tail_excerpt = f"{res_compile.stdout[-400:]}\n{res_compile.stderr[-400:]}"
+        detail_msg = (
+            f"ASan/UBSan compile failed:\n{err_excerpt}\n---\n{tail_excerpt}"
+            if err_excerpt
+            else f"ASan/UBSan compile failed:\n{tail_excerpt}"
+        )
         return [
             CaseResult(
                 case_id="sanitizer_compile",
@@ -108,7 +120,7 @@ def run_sanitizer_suite(
                 sql=f"meson compile -C {bdir}",
                 status=STATUS_YAAP_WRONG_RESULT,
                 actual_path="error",
-                detail=f"ASan/UBSan compile failed:\n{res_compile.stdout[-500:]}\n{res_compile.stderr[-500:]}",
+                detail=detail_msg,
                 elapsed_ms=(time.monotonic() - t0) * 1000.0,
             )
         ]

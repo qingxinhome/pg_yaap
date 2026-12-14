@@ -2393,7 +2393,7 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 		local.bypass_slab_offset + kHashAggBypassBlockBytes > local.bypass_slab_capacity)
 	{
 		const uint32_t slot = ExecutionTaskSlot(ctx);
-		auto *budget = ResolveBufferState(ctx);
+		buffer::YaapBufferSharedState *volatile budget = ResolveBufferState(ctx);
 		auto flush_and_release_worker_slabs = [&]() {
 			for (uint32_t p = 0; p < local.partition_count; ++p)
 				FlushBypassPartitionToSpill(ctx, global, local, p);

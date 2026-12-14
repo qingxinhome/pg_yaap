@@ -77,7 +77,8 @@ def generate_random_query(rng: random.Random, idx: int) -> DiffCase:
         ])
         having = rng.choice(["", " HAVING COUNT(*) >= 2", " HAVING SUM(COALESCE(val, 0)) > 0"])
         sql = f"SELECT grp, {agg} FROM {tbl} WHERE {pred} GROUP BY grp{having}"
-        return DiffCase(f"rand_{idx:04d}_{shape}", "random_sql", sql, ordered=False)
+        gucs = {"pg_yaap.numeric_mode": "bounded"} if "AVG(" in agg else {}
+        return DiffCase(f"rand_{idx:04d}_{shape}", "random_sql", sql, ordered=False, gucs=gucs)
 
     if shape == "join_2way":
         jtype = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"])

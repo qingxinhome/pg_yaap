@@ -184,7 +184,7 @@ class DisposablePGCluster:
         ]
         # Avoid SysV shm EPERM in macOS sandboxes / constrained CI containers
         if platform.system() == "Darwin":
-            init_cmd += ["-c", "dynamic_shared_memory_type=mmap"]
+            init_cmd += ["-c", "shared_memory_type=mmap", "-c", "dynamic_shared_memory_type=mmap"]
 
         res = subprocess.run(init_cmd, capture_output=True, text=True)
         if res.returncode != 0:
@@ -204,6 +204,7 @@ class DisposablePGCluster:
             f"-c dynamic_library_path='{self.yaap_lib.parent}:$libdir'",
         ]
         if platform.system() == "Darwin":
+            opts.append("-c shared_memory_type=mmap")
             opts.append("-c dynamic_shared_memory_type=mmap")
         if self.shared_preload:
             opts.append(f"-c shared_preload_libraries='{self.yaap_lib}'")
