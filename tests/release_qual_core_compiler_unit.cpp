@@ -2454,6 +2454,57 @@ TestSqlsmithBugfixRegressions()
 		assert(dec_p->expressions[0]->type == yaap::ExpressionType::BOUND_COLUMN_REF);
 		assert(dec_p->expressions[0]->return_type == LogicalType::Decimal(18, 2));
 	}
+
+	/* 6. Regression: unfolded BOUND_CASE and COALESCE must preserve all moved children. */
+	{
+		auto base_get = make_int_get(20, "case_t", 2);
+
+		auto case_expr = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Integer());
+		auto cmp = yaap::MakeBoundComparison(
+			">",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}},
+				"case_t", "case_t_c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
+		case_expr->case_checks.push_back(yaap::CaseCheck{
+			std::move(cmp),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}},
+				"case_t", "case_t_c0", LogicalType::Integer())});
+		case_expr->else_expr = std::make_unique<yaap::BoundConstantExpression>(Value::Integer(-1, "-1"));
+
+		auto coal_expr = std::make_unique<yaap::BoundFunctionExpression>("coalesce");
+		coal_expr->return_type = LogicalType::Integer();
+		coal_expr->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}},
+			"case_t", "case_t_c0", LogicalType::Integer()));
+		coal_expr->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{1}},
+			"case_t", "case_t_c1", LogicalType::Integer()));
+
+		auto proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{21});
+		proj->expressions.push_back(std::move(case_expr));
+		proj->expressions.push_back(std::move(coal_expr));
+		proj->output_names = {"c0", "c1"};
+		proj->children.push_back(std::move(base_get));
+
+		yaap::FilterPushdown fp;
+		auto out = fp.Optimize(std::move(proj));
+		const auto *out_p = static_cast<const yaap::LogicalProjection *>(out.get());
+		assert(out_p->expressions.size() == 2);
+		assert(out_p->expressions[0]->type == yaap::ExpressionType::BOUND_CASE);
+		const auto *out_case = static_cast<const yaap::BoundCaseExpression *>(out_p->expressions[0].get());
+		assert(out_case->case_checks.size() == 1);
+		assert(out_case->case_checks[0].when_expr != nullptr);
+		assert(out_case->case_checks[0].then_expr != nullptr);
+		assert(out_case->else_expr != nullptr);
+
+		assert(out_p->expressions[1]->type == yaap::ExpressionType::BOUND_FUNCTION);
+		const auto *out_coal = static_cast<const yaap::BoundFunctionExpression *>(out_p->expressions[1].get());
+		assert(out_coal->children.size() == 2);
+		assert(out_coal->children[0] != nullptr);
+		assert(out_coal->children[1] != nullptr);
+	}
 }
 
 }  // namespace

@@ -1014,7 +1014,6 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr) {
             FoldConstantNullExpr(c->else_expr);
             std::vector<CaseCheck> kept_checks;
             kept_checks.reserve(c->case_checks.size());
-            bool matched_const_true = false;
             for (auto& chk : c->case_checks) {
                 if (IsNullConstantExpr(chk.when_expr.get())) {
                     continue;
@@ -1025,7 +1024,6 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr) {
                         continue;
                     }
                     c->else_expr = std::move(chk.then_expr);
-                    matched_const_true = true;
                     break;
                 }
                 kept_checks.push_back(std::move(chk));
@@ -1043,15 +1041,18 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr) {
                             core::Value::Null(c->return_type));
                         return;
                     }
+                    if (c->return_type.IsValid()) {
+                        kept_checks.push_back(CaseCheck{
+                            std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)),
+                            std::make_unique<BoundConstantExpression>(core::Value::Null(c->return_type))});
+                    }
                 } else if (c->return_type.IsValid()) {
                     expr = std::make_unique<BoundConstantExpression>(
                         core::Value::Null(c->return_type));
                     return;
                 }
             }
-            if (matched_const_true || kept_checks.size() != c->case_checks.size()) {
-                c->case_checks = std::move(kept_checks);
-            }
+            c->case_checks = std::move(kept_checks);
             return;
         }
         case ExpressionType::BOUND_AGGREGATE: {
@@ -1094,6 +1095,7 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr) {
                     if (fn->return_type.IsValid()) {
                         expr = std::make_unique<BoundConstantExpression>(
                             core::Value::Null(fn->return_type));
+                        return;
                     }
                     return;
                 }
@@ -1104,15 +1106,14 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr) {
                     expr = std::move(folded);
                     return;
                 }
-                if (kept.size() != fn->children.size()) {
-                    fn->children = std::move(kept);
-                    if (!fn->bound_fn.signature.arg_types.empty()) {
-                        fn->bound_fn.signature.arg_types.clear();
-                        fn->bound_fn.signature.arg_types.reserve(fn->children.size());
-                        for (const auto& ch : fn->children) {
-                            fn->bound_fn.signature.arg_types.push_back(
-                                ch ? ch->return_type : core::LogicalType::Invalid());
-                        }
+                const bool shrunk = (kept.size() != fn->children.size());
+                fn->children = std::move(kept);
+                if (shrunk && !fn->bound_fn.signature.arg_types.empty()) {
+                    fn->bound_fn.signature.arg_types.clear();
+                    fn->bound_fn.signature.arg_types.reserve(fn->children.size());
+                    for (const auto& ch : fn->children) {
+                        fn->bound_fn.signature.arg_types.push_back(
+                            ch ? ch->return_type : core::LogicalType::Invalid());
                     }
                 }
                 return;
