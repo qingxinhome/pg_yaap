@@ -253,6 +253,8 @@ LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 void CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
                        std::vector<std::unique_ptr<yaap::Expression>> &args,
                        TypeRegistry &reg);
+bool IsSubqueryProvablyAtMostOneRow(const yaap::LogicalOperator *op);
+bool IsGuaranteedNonThrowingSubplan(const yaap::LogicalOperator *op) noexcept;
 bool PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
                                      std::unique_ptr<yaap::LogicalOperator> &input,
                                      QueryBinder &binder);

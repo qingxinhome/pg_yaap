@@ -593,7 +593,9 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			QueryBinder child(type_registry_, this);
 			child.next_table_index_ = next_table_index_;
 			child.cte_scopes_ = cte_scopes_;
-			auto subquery = child.BindQuery(reinterpret_cast<::Query *>(rte->subquery));
+			auto subquery = child.BindQuery(
+				reinterpret_cast<::Query *>(rte->subquery),
+				binding_setop_leaf_ && preserve_targetlist_throwing_exprs_);
 			if (!subquery)
 				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
 			next_table_index_ = child.next_table_index_;
@@ -939,7 +941,15 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 	if (!setop_node)
 		throw yaap::UnsupportedQueryException("Set operation missing setOperations tree");
 	if (IsA(setop_node, RangeTblRef))
+	{
+		struct SetopLeafGuard {
+			bool &flag;
+			bool prev;
+			explicit SetopLeafGuard(bool &f) : flag(f), prev(f) { flag = true; }
+			~SetopLeafGuard() { flag = prev; }
+		} guard(binding_setop_leaf_);
 		return BindFromNode(setop_node);
+	}
 	if (!IsA(setop_node, SetOperationStmt))
 		throw yaap::UnsupportedQueryException("Unsupported set operation node type");
 
@@ -1061,6 +1071,7 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 			return;
 		std::vector<ProducedOutput> old_outs = branch_outs;
 		auto proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
+		proj->preserve_throwing_expressions = preserve_targetlist_throwing_exprs_;
 		proj->output_names.reserve(col_count);
 		proj->output_semantic_keys.reserve(col_count);
 		proj->expressions.reserve(col_count);

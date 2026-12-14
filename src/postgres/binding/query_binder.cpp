@@ -452,6 +452,8 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		return input;
 
 	auto projection = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
+	projection->preserve_throwing_expressions =
+		preserve_targetlist_throwing_exprs_ && pg_query->setOperations == nullptr;
 	ListCell *lc;
 	foreach(lc, pg_query->targetList)
 	{
@@ -463,7 +465,56 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		if (!proj_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind projection expression");
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
+		const yaap::LogicalOperator *prev_input = input.get();
 		PromoteScalarSubqueryExpression(proj_expr, input, *this);
+		if (projection->preserve_throwing_expressions && input.get() != prev_input)
+		{
+			bool pin_promoted = false;
+			for (const yaap::LogicalOperator *cur = input.get();
+				 cur != nullptr && cur != prev_input;
+				 cur = !cur->children.empty() ? cur->children[0].get() : nullptr)
+			{
+				if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+					cur->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+					cur->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN)
+				{
+					const auto *j = static_cast<const yaap::LogicalComparisonJoin *>(cur);
+					const yaap::LogicalOperator *rhs =
+						j->children.size() > 1 ? j->children[1].get() : nullptr;
+					if (j->join_type == yaap::JOIN_SINGLE)
+					{
+						if (!IsSubqueryProvablyAtMostOneRow(rhs) ||
+							!IsGuaranteedNonThrowingSubplan(rhs))
+						{
+							pin_promoted = true;
+							break;
+						}
+					}
+					else if (j->join_type == yaap::JOIN_MARK)
+					{
+						bool conds_safe = true;
+						for (const auto &cond : j->conditions)
+						{
+							if (!yaap::core::IsGuaranteedNonThrowingExpr(
+									cond.get(),
+									/*allow_window_ref=*/true,
+									/*allow_single_table_i16_sum_i64=*/false))
+							{
+								conds_safe = false;
+								break;
+							}
+						}
+						if (!conds_safe || !IsGuaranteedNonThrowingSubplan(rhs))
+						{
+							pin_promoted = true;
+							break;
+						}
+					}
+				}
+			}
+			if (pin_promoted)
+				projection->pinned_expression_indices.insert(projection->expressions.size());
+		}
 		projection->expressions.push_back(std::move(proj_expr));
 		projection->output_names.push_back(
 			te->resname ? te->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
@@ -706,8 +757,26 @@ QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 
 
 std::unique_ptr<yaap::LogicalOperator>
-QueryBinder::BindQuery(::Query *pg_query)
+QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_exprs)
 {
+	struct PreserveTargetlistGuard {
+		bool &preserve_flag;
+		bool &setop_leaf_flag;
+		bool prev_preserve;
+		bool prev_setop_leaf;
+		PreserveTargetlistGuard(bool &pf, bool &sf, bool next_p)
+			: preserve_flag(pf), setop_leaf_flag(sf), prev_preserve(pf), prev_setop_leaf(sf)
+		{
+			preserve_flag = next_p;
+			setop_leaf_flag = false;
+		}
+		~PreserveTargetlistGuard()
+		{
+			preserve_flag = prev_preserve;
+			setop_leaf_flag = prev_setop_leaf;
+		}
+	} preserve_guard(preserve_targetlist_throwing_exprs_, binding_setop_leaf_, preserve_targetlist_throwing_exprs);
+
 	if (!pg_query)
 		throw yaap::UnsupportedQueryException("Null Query node");
 	if (pg_query->commandType != CMD_SELECT)

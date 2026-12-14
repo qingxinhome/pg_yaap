@@ -1380,6 +1380,89 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                     if (!ValidateDecorrelatedLimitSpecs(lim, eff_count, eff_offset)) {
                         return false;
                     }
+                    size_t clamped_card = std::max<size_t>(1, node->estimated_cardinality);
+                    if (!lim->limit_with_ties && eff_count != nullptr &&
+                        eff_count->type == ExpressionType::BOUND_CONSTANT) {
+                        const auto* c = static_cast<const BoundConstantExpression*>(eff_count);
+                        if (!c->IsNull()) {
+                            int64_t lv = -1;
+                            bool have_lv = false;
+                            if (c->val.HasInt64()) {
+                                lv = c->val.GetInt64();
+                                have_lv = true;
+                            } else if (!c->Text().empty() &&
+                                       !(c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)) {
+                                char* endp = nullptr;
+                                errno = 0;
+                                const long long parsed = std::strtoll(c->Text().c_str(), &endp, 10);
+                                if (errno == 0 && endp != c->Text().c_str() && *endp == '\0') {
+                                    lv = static_cast<int64_t>(parsed);
+                                    have_lv = true;
+                                }
+                            }
+                            if (have_lv && lv >= 0) {
+                                clamped_card = std::min<size_t>(
+                                    clamped_card,
+                                    std::max<size_t>(1, static_cast<size_t>(lv)));
+                            }
+                        }
+                    }
+                    if (!SubtreeReferencesAnyTable(node.get(), exposed_left_tables)) {
+                        auto dg = make_delim_get(out_delim_bindings);
+                        auto cp = std::make_unique<LogicalCrossProduct>();
+                        cp->estimated_cardinality = clamped_card * delim_cardinality;
+                        cp->children.push_back(std::move(node));
+                        cp->children.push_back(std::move(dg));
+                        node = std::move(cp);
+                        return true;
+                    }
+                    if (!lim->limit_with_ties && eff_offset == nullptr &&
+                        !ExprReferencesAnyTable(lim->limit_count.get(), exposed_left_tables) &&
+                        !ExprReferencesAnyTable(lim->limit_offset.get(), exposed_left_tables) &&
+                        lim->children.size() == 1 && lim->children[0] &&
+                        lim->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                        lim->children[0]->children.size() == 1 && lim->children[0]->children[0] &&
+                        !SubtreeReferencesAnyTable(lim->children[0]->children[0].get(), exposed_left_tables)) {
+                        auto proj_node = std::move(lim->children[0]);
+                        auto* proj = static_cast<LogicalProjection*>(proj_node.get());
+                        lim->children[0] = std::move(proj->children[0]);
+                        auto dg = make_delim_get(out_delim_bindings);
+                        auto cp = std::make_unique<LogicalCrossProduct>();
+                        cp->estimated_cardinality = clamped_card * delim_cardinality;
+                        cp->children.push_back(std::move(node));
+                        cp->children.push_back(std::move(dg));
+                        auto rep = build_replacements(out_delim_bindings);
+                        for (auto& expr : proj->expressions) {
+                            RewriteExprBindingsInPlace(expr.get(), rep);
+                        }
+                        for (size_t i = 0; i < out_delim_bindings.size(); ++i) {
+                            const ColumnBinding src_b = out_delim_bindings[i];
+                            ssize_t existing_idx = -1;
+                            for (size_t p = 0; p < proj->expressions.size(); ++p) {
+                                if (proj->expressions[p] &&
+                                    proj->expressions[p]->type == ExpressionType::BOUND_COLUMN_REF) {
+                                    const auto* cr = static_cast<const BoundColumnRefExpression*>(proj->expressions[p].get());
+                                    if (cr->binding.table_index.index == src_b.table_index.index &&
+                                        cr->binding.column_index.index == src_b.column_index.index) {
+                                        existing_idx = static_cast<ssize_t>(p);
+                                        break;
+                                    }
+                                }
+                            }
+                            if (existing_idx < 0) {
+                                existing_idx = static_cast<ssize_t>(proj->expressions.size());
+                                proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                                    src_b, "delim", outer_descs[i].name, outer_descs[i].type));
+                                proj->output_names.push_back(outer_descs[i].name);
+                            }
+                            out_delim_bindings[i] = ColumnBinding{
+                                proj->table_index, ProjectionIndex{static_cast<size_t>(existing_idx)}};
+                        }
+                        proj->estimated_cardinality = cp->estimated_cardinality;
+                        proj->children[0] = std::move(cp);
+                        node = std::move(proj_node);
+                        return true;
+                    }
                     std::vector<OrderByNode> orders;
                     std::unique_ptr<LogicalOperator> base = std::move(lim->children[0]);
                     std::unique_ptr<LogicalOperator> order_holder;
