@@ -2349,7 +2349,7 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 	if (!allocate_thread_safe_llvm_context(&tsc, &lc))
 	{
 		abort_obj_cache_compile_if_active(key_hash,
-										  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										  use_obj_cache ? static_cast<uint32_t>(YAAP_JIT_OBJ_DEFORM) : 0u,
 										  key_bytes);
 		write_err(err_buf, err_buf_len, "failed to allocate Orc ThreadSafeContext");
 		return false;
@@ -2370,7 +2370,7 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 	if (v_body_fn == nullptr)
 	{
 		abort_obj_cache_compile_if_active(key_hash,
-										  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										  use_obj_cache ? static_cast<uint32_t>(YAAP_JIT_OBJ_DEFORM) : 0u,
 										  key_bytes);
 		LLVMDisposeModule(mod);
 		LLVMOrcDisposeThreadSafeContext(tsc);
@@ -2389,7 +2389,7 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 		if (v_batch_fn == nullptr)
 		{
 			abort_obj_cache_compile_if_active(key_hash,
-											  use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+											  use_obj_cache ? static_cast<uint32_t>(YAAP_JIT_OBJ_DEFORM) : 0u,
 											  key_bytes);
 			LLVMDisposeModule(mod);
 			LLVMOrcDisposeThreadSafeContext(tsc);
@@ -2445,7 +2445,7 @@ yaap_llvmjit_compile_deform(const YaapJitCompileRequest *req,
 										 &codegen_ns,
 										 &llvm_err,
 										 key_hash,
-										 use_obj_cache ? YAAP_JIT_OBJ_DEFORM : 0u,
+										 use_obj_cache ? static_cast<uint32_t>(YAAP_JIT_OBJ_DEFORM) : 0u,
 										 std::move(key_bytes),
 										 use_obj_cache))
 	{

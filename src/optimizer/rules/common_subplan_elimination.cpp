@@ -108,6 +108,11 @@ bool ContainsDelimGet(const LogicalOperator* op) {
     return false;
 }
 
+void RewriteBindingsInSubtree(LogicalOperator* op,
+                              const std::map<BindingKey, ColumnBinding>& map,
+                              const LogicalOperator* skip_subtree = nullptr,
+                              const LogicalOperator* skip_cte_output_bindings = nullptr);
+
 void RewriteBindingsInExpr(Expression* expr, const std::map<BindingKey, ColumnBinding>& map) {
     if (!expr || map.empty()) {
         return;
@@ -159,6 +164,9 @@ void RewriteBindingsInExpr(Expression* expr, const std::map<BindingKey, ColumnBi
             for (auto& child : subq->children) {
                 RewriteBindingsInExpr(child.get(), map);
             }
+            if (subq->subquery_plan) {
+                RewriteBindingsInSubtree(subq->subquery_plan.get(), map);
+            }
             break;
         }
         case ExpressionType::BOUND_CASE: {
@@ -181,8 +189,8 @@ void RewriteBindingsInExpr(Expression* expr, const std::map<BindingKey, ColumnBi
 
 void RewriteBindingsInSubtree(LogicalOperator* op,
                               const std::map<BindingKey, ColumnBinding>& map,
-                              const LogicalOperator* skip_subtree = nullptr,
-                              const LogicalOperator* skip_cte_output_bindings = nullptr) {
+                              const LogicalOperator* skip_subtree,
+                              const LogicalOperator* skip_cte_output_bindings) {
     if (!op || op == skip_subtree || map.empty()) {
         return;
     }
@@ -267,6 +275,12 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
             rewrite_binding_vec(rec->recursive_output_bindings);
             break;
         }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            auto* lim = static_cast<LogicalLimit*>(op);
+            RewriteBindingsInExpr(lim->limit_count.get(), map);
+            RewriteBindingsInExpr(lim->limit_offset.get(), map);
+            break;
+        }
         default:
             break;
     }
@@ -274,6 +288,10 @@ void RewriteBindingsInSubtree(LogicalOperator* op,
         RewriteBindingsInSubtree(child.get(), map, skip_subtree, skip_cte_output_bindings);
     }
 }
+
+void CollectReferencedBindingsOutside(const LogicalOperator* op,
+                                      const std::set<const LogicalOperator*>& skip_nodes,
+                                      std::set<BindingKey>& out);
 
 void CollectBindingsInExpr(const Expression* expr, std::set<BindingKey>& out) {
     if (!expr) {
@@ -322,6 +340,9 @@ void CollectBindingsInExpr(const Expression* expr, std::set<BindingKey>& out) {
             const auto* subq = static_cast<const BoundSubqueryExpression*>(expr);
             for (const auto& child : subq->children) {
                 CollectBindingsInExpr(child.get(), out);
+            }
+            if (subq->subquery_plan) {
+                CollectReferencedBindingsOutside(subq->subquery_plan.get(), {}, out);
             }
             break;
         }
@@ -432,6 +453,12 @@ void CollectReferencedBindingsOutside(const LogicalOperator* op,
             for (const auto& binding : rec->recursive_output_bindings) {
                 out.insert(ToBindingKey(binding));
             }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto* lim = static_cast<const LogicalLimit*>(op);
+            CollectBindingsInExpr(lim->limit_count.get(), out);
+            CollectBindingsInExpr(lim->limit_offset.get(), out);
             break;
         }
         default:
@@ -2624,7 +2651,8 @@ FusedRelationKey MakeFusedRelationKey(const LogicalGet& get) {
 bool IsConstOrParamWithoutColumns(const Expression* expr) noexcept {
     if (!expr) return false;
     if (expr->type == ExpressionType::BOUND_CONSTANT ||
-        expr->type == ExpressionType::BOUND_PARAM) {
+        expr->type == ExpressionType::BOUND_PARAM ||
+        expr->type == ExpressionType::BOUND_SQL_VALUE) {
         return true;
     }
     if (expr->type == ExpressionType::BOUND_CAST) {
@@ -3116,44 +3144,55 @@ bool IsUnconditionalSingleJoin(const LogicalOperator* op) noexcept {
 
 bool TryFuseUncorrelatedSingleTableScalarAggs(std::unique_ptr<LogicalOperator>& root,
                                               std::unique_ptr<LogicalOperator>& node,
-                                              size_t& next_table_index) {
+                                              size_t& next_table_index,
+                                              bool parent_is_positional = true) {
     if (!node) {
         return false;
     }
 
     if (IsUnconditionalSingleJoin(node.get())) {
-        // Extract the full contiguous unconditional JOIN_SINGLE spine first so we
-        // fuse all K branches on the spine in a single O(K) pass.
-        std::vector<std::unique_ptr<LogicalOperator>> right_branches_rev;
-        std::unique_ptr<LogicalOperator> cur = std::move(node);
-        while (IsUnconditionalSingleJoin(cur.get())) {
-            right_branches_rev.push_back(std::move(cur->children[1]));
-            cur = std::move(cur->children[0]);
-        }
-        std::unique_ptr<LogicalOperator> base = std::move(cur);
-        std::vector<std::unique_ptr<LogicalOperator>> right_branches(
-            std::make_move_iterator(right_branches_rev.rbegin()),
-            std::make_move_iterator(right_branches_rev.rend()));
+        // Extract the full contiguous unconditional JOIN_SINGLE spine (including
+        // `base` at slot 0 so `FROM (SELECT agg ...) s1` fuses with SELECT-list
+        // scalar aggregates over the same relation).
+        auto detach_single_spine = [](std::unique_ptr<LogicalOperator> spine_root) {
+            std::vector<std::unique_ptr<LogicalOperator>> right_rev;
+            std::unique_ptr<LogicalOperator> cur = std::move(spine_root);
+            while (IsUnconditionalSingleJoin(cur.get())) {
+                right_rev.push_back(std::move(cur->children[1]));
+                cur = std::move(cur->children[0]);
+            }
+            std::vector<std::unique_ptr<LogicalOperator>> all;
+            all.reserve(1 + right_rev.size());
+            all.push_back(std::move(cur));
+            for (auto it = right_rev.rbegin(); it != right_rev.rend(); ++it) {
+                all.push_back(std::move(*it));
+            }
+            return all;
+        };
 
-        // Rebuild the spine temporarily in `node` so `root` remains a complete,
-        // valid tree while recursing into `base` and each `right_branch`.
-        auto rebuild_single_spine = [&](std::unique_ptr<LogicalOperator> b,
-                                        std::vector<std::unique_ptr<LogicalOperator>>& branches) {
-            const size_t base_card = b ? b->estimated_cardinality : 1;
-            std::unique_ptr<LogicalOperator> acc = std::move(b);
-            for (auto& br : branches) {
+        auto rebuild_single_spine = [](std::vector<std::unique_ptr<LogicalOperator>>& all) {
+            std::unique_ptr<LogicalOperator> acc;
+            size_t base_card = 1;
+            for (auto& br : all) {
                 if (!br) continue;
-                auto j = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE);
-                j->dependent = false;
-                j->estimated_cardinality = base_card;
-                j->children.push_back(std::move(acc));
-                j->children.push_back(std::move(br));
-                acc = std::move(j);
+                if (!acc) {
+                    base_card = br->estimated_cardinality;
+                    acc = std::move(br);
+                } else {
+                    auto j = std::make_unique<LogicalComparisonJoin>(JOIN_SINGLE);
+                    j->dependent = false;
+                    j->estimated_cardinality = base_card;
+                    j->children.push_back(std::move(acc));
+                    j->children.push_back(std::move(br));
+                    acc = std::move(j);
+                }
             }
             return acc;
         };
 
-        node = rebuild_single_spine(std::move(base), right_branches);
+        std::vector<std::unique_ptr<LogicalOperator>> all_branches =
+            detach_single_spine(std::move(node));
+        node = rebuild_single_spine(all_branches);
 
         // Collect slot pointers along the rebuilt spine and recurse into base & branches.
         std::vector<std::unique_ptr<LogicalOperator>*> branch_slots_rev;
@@ -3162,29 +3201,27 @@ bool TryFuseUncorrelatedSingleTableScalarAggs(std::unique_ptr<LogicalOperator>& 
             branch_slots_rev.push_back(&(*base_slot)->children[1]);
             base_slot = &(*base_slot)->children[0];
         }
-        bool changed = TryFuseUncorrelatedSingleTableScalarAggs(root, *base_slot, next_table_index);
+        bool changed = TryFuseUncorrelatedSingleTableScalarAggs(
+            root, *base_slot, next_table_index, parent_is_positional);
         for (auto it = branch_slots_rev.rbegin(); it != branch_slots_rev.rend(); ++it) {
-            if (TryFuseUncorrelatedSingleTableScalarAggs(root, **it, next_table_index)) {
+            if (TryFuseUncorrelatedSingleTableScalarAggs(
+                    root, **it, next_table_index, parent_is_positional)) {
                 changed = true;
             }
         }
 
-        // Re-extract the spine and fuse eligible branches.
-        right_branches_rev.clear();
-        cur = std::move(node);
-        while (IsUnconditionalSingleJoin(cur.get())) {
-            right_branches_rev.push_back(std::move(cur->children[1]));
-            cur = std::move(cur->children[0]);
+        if (parent_is_positional) {
+            return changed;
         }
-        base = std::move(cur);
-        right_branches.assign(
-            std::make_move_iterator(right_branches_rev.rbegin()),
-            std::make_move_iterator(right_branches_rev.rend()));
 
-        std::vector<FuseableScalarAggBranch> extracted(right_branches.size());
+        // Re-extract the spine and fuse eligible branches (including slot 0 if it is
+        // itself an ungrouped single-table scalar aggregate).
+        all_branches = detach_single_spine(std::move(node));
+
+        std::vector<FuseableScalarAggBranch> extracted(all_branches.size());
         std::map<FusedRelationKey, std::vector<FuseableScalarAggBranch*>> groups;
-        for (size_t i = 0; i < right_branches.size(); ++i) {
-            if (TryExtractFuseableScalarAggBranch(right_branches[i].get(), i, extracted[i])) {
+        for (size_t i = 0; i < all_branches.size(); ++i) {
+            if (TryExtractFuseableScalarAggBranch(all_branches[i].get(), i, extracted[i])) {
                 groups[MakeFusedRelationKey(*extracted[i].orig_get)].push_back(&extracted[i]);
             }
         }
@@ -3197,12 +3234,12 @@ bool TryFuseUncorrelatedSingleTableScalarAggs(std::unique_ptr<LogicalOperator>& 
             }
         }
         if (!has_fuseable_group) {
-            node = rebuild_single_spine(std::move(base), right_branches);
+            node = rebuild_single_spine(all_branches);
             return changed;
         }
 
         // Put spine back temporarily so CollectReferencedBindingsOutside sees `root`.
-        node = rebuild_single_spine(std::move(base), right_branches);
+        node = rebuild_single_spine(all_branches);
         std::set<const LogicalOperator*> skip_nodes;
         for (const auto& kv : groups) {
             if (kv.second.size() >= 2) {
@@ -3215,24 +3252,15 @@ bool TryFuseUncorrelatedSingleTableScalarAggs(std::unique_ptr<LogicalOperator>& 
         CollectReferencedBindingsOutside(root.get(), skip_nodes, ext_refs);
 
         // Detach spine again to build fused branches.
-        right_branches_rev.clear();
-        cur = std::move(node);
-        while (IsUnconditionalSingleJoin(cur.get())) {
-            right_branches_rev.push_back(std::move(cur->children[1]));
-            cur = std::move(cur->children[0]);
-        }
-        base = std::move(cur);
-        right_branches.assign(
-            std::make_move_iterator(right_branches_rev.rbegin()),
-            std::make_move_iterator(right_branches_rev.rend()));
+        all_branches = detach_single_spine(std::move(node));
 
         std::map<BindingKey, ColumnBinding> combined_rewrite_map;
-        std::vector<bool> consumed(right_branches.size(), false);
+        std::vector<bool> consumed(all_branches.size(), false);
         std::vector<std::unique_ptr<LogicalOperator>> new_branches;
-        new_branches.reserve(right_branches.size());
+        new_branches.reserve(all_branches.size());
         bool fused_any = false;
 
-        for (size_t i = 0; i < right_branches.size(); ++i) {
+        for (size_t i = 0; i < all_branches.size(); ++i) {
             if (consumed[i]) {
                 continue;
             }
@@ -3260,10 +3288,10 @@ bool TryFuseUncorrelatedSingleTableScalarAggs(std::unique_ptr<LogicalOperator>& 
                     }
                 }
             }
-            new_branches.push_back(std::move(right_branches[i]));
+            new_branches.push_back(std::move(all_branches[i]));
         }
 
-        node = rebuild_single_spine(std::move(base), new_branches);
+        node = rebuild_single_spine(new_branches);
         if (fused_any && !combined_rewrite_map.empty()) {
             RewriteBindingsInSubtree(root.get(), combined_rewrite_map);
         }
@@ -3322,9 +3350,14 @@ bool TryFuseUncorrelatedSingleTableScalarAggs(std::unique_ptr<LogicalOperator>& 
         find_cp_leaves(node);
         bool changed = false;
         for (auto* slot : leaf_slots) {
-            if (TryFuseUncorrelatedSingleTableScalarAggs(root, *slot, next_table_index)) {
+            if (TryFuseUncorrelatedSingleTableScalarAggs(
+                    root, *slot, next_table_index, parent_is_positional)) {
                 changed = true;
             }
+        }
+
+        if (parent_is_positional) {
+            return changed;
         }
 
         items.clear();
@@ -3409,8 +3442,28 @@ bool TryFuseUncorrelatedSingleTableScalarAggs(std::unique_ptr<LogicalOperator>& 
     }
 
     bool changed = false;
-    for (auto& child : node->children) {
-        if (TryFuseUncorrelatedSingleTableScalarAggs(root, child, next_table_index)) {
+    for (size_t c = 0; c < node->children.size(); ++c) {
+        bool child_positional = parent_is_positional;
+        switch (node->type) {
+            case LogicalOperatorType::LOGICAL_PROJECTION:
+            case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+                child_positional = false;
+                break;
+            case LogicalOperatorType::LOGICAL_SET_OPERATION:
+                child_positional = true;
+                break;
+            case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+                // Producer child 0 maps outputs via explicit `output_bindings`.
+                child_positional = (c == 0) ? false : parent_is_positional;
+                break;
+            case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+                child_positional = (c < 2) ? false : parent_is_positional;
+                break;
+            default:
+                break;
+        }
+        if (TryFuseUncorrelatedSingleTableScalarAggs(
+                root, node->children[c], next_table_index, child_positional)) {
             changed = true;
         }
     }

@@ -699,7 +699,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 					if (left_chunk == nullptr)
 					{
 						VecStringRef *const dst = out.string_col(out_slot) + out_row_base;
-						std::memset(dst, 0, batch_count * sizeof(VecStringRef));
+						std::fill_n(dst, static_cast<size_t>(batch_count), VecStringRef{});
 						out.validity(out_slot).set_range_null(out_row_base, batch_count);
 						break;
 					}

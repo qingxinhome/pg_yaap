@@ -127,6 +127,12 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 	if (IsA(n, RelabelType))
 		return PgNodeIsImmutableConstTree(
 			reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(n)->arg), depth + 1);
+	if (IsA(n, CoerceToDomain))
+	{
+		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
+		return !InvokePgKernelCall([dt = ctd->resulttype]() { return DomainHasConstraints(dt); }) &&
+			   PgNodeIsImmutableConstTree(reinterpret_cast<const ::Node *>(ctd->arg), depth + 1);
+	}
 	if (IsA(n, CoerceViaIO))
 	{
 		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
@@ -197,6 +203,14 @@ CollectImmutableConstTreeExprNodes(const ::Node *n, std::vector<const ::Node *> 
 			depth + 1);
 		return;
 	}
+	if (IsA(n, CoerceToDomain))
+	{
+		CollectImmutableConstTreeExprNodes(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const CoerceToDomain *>(n)->arg),
+			out,
+			depth + 1);
+		return;
+	}
 	if (IsA(n, CoerceViaIO))
 	{
 		CollectImmutableConstTreeExprNodes(
@@ -233,11 +247,19 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 	if (IsA(n, Const))
 		return static_cast<::Node *>(copyObjectImpl(n));
 
+	auto is_numeric_or_numeric_domain = [](Oid oid) -> bool {
+		if (oid == NUMERICOID)
+			return true;
+		if (oid < FirstNormalObjectId)
+			return false;
+		return getBaseType(oid) == NUMERICOID;
+	};
+
 	auto check_folded_numeric = [&](::Node *folded) {
 		if (folded != nullptr && IsA(folded, Const))
 		{
 			const Const *con = reinterpret_cast<const Const *>(folded);
-			if (!con->constisnull && con->consttype == NUMERICOID &&
+			if (!con->constisnull && is_numeric_or_numeric_domain(con->consttype) &&
 				!PgNumericDatumFits128Bit(con->constvalue, allow_scale_round))
 			{
 				fits_128 = false;
@@ -255,7 +277,23 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		RelabelType *shallow = makeNode(RelabelType);
 		*shallow = *rt;
 		shallow->arg = reinterpret_cast<Expr *>(child);
-		return eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		check_folded_numeric(folded);
+		return folded;
+	}
+	if (IsA(n, CoerceToDomain))
+	{
+		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
+		::Node *child = FoldAndVerifyConstNodeBottomUp(
+			reinterpret_cast<const ::Node *>(ctd->arg), allow_scale_round, fits_128);
+		if (!fits_128 || child == nullptr)
+			return nullptr;
+		CoerceToDomain *shallow = makeNode(CoerceToDomain);
+		*shallow = *ctd;
+		shallow->arg = reinterpret_cast<Expr *>(child);
+		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		check_folded_numeric(folded);
+		return folded;
 	}
 	if (IsA(n, CoerceViaIO))
 	{
@@ -401,20 +439,21 @@ TryFoldDateIntervalConst(const char *date_str,
 }
 
 bool
-TryFoldDateIntConst(const char *date_str, int64_t days, bool is_add, Datum &out_datum)
+TryFoldDateIntConst(const char *date_str, int64_t days_in, bool is_add, Datum &out_datum)
 {
+	const volatile int64_t days = days_in;
 	if (days < std::numeric_limits<int32_t>::min() ||
 		days > std::numeric_limits<int32_t>::max())
 		return false;
-	const int64_t signed_delta = is_add ? days : -days;
+	const volatile int64_t signed_delta = is_add ? days : -days;
 	if (signed_delta < std::numeric_limits<int32_t>::min() ||
 		signed_delta > std::numeric_limits<int32_t>::max())
 		return false;
 
-	Datum result_datum = (Datum) 0;
-	bool ok = false;
+	volatile Datum result_datum = (Datum) 0;
+	volatile bool ok = false;
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	const int32 delta = static_cast<int32>(signed_delta);
+	const volatile int32 delta = static_cast<int32>(signed_delta);
 	const char *volatile dstr = date_str;
 
 	PG_TRY();
@@ -955,9 +994,14 @@ QueryBinder::BindConstDatum(uint32_t type_oid,
 							uintptr_t datum_bits,
 							bool is_null)
 {
-	if (!is_null && static_cast<Oid>(type_oid) == NUMERICOID && typmod < VARHDRSZ)
+	if (!is_null && typmod < VARHDRSZ)
 	{
-		if (!PgNumericDatumFits128Bit(
+		const Oid raw_oid = static_cast<Oid>(type_oid);
+		const Oid base_oid = (raw_oid == NUMERICOID || raw_oid < FirstNormalObjectId)
+			? raw_oid
+			: InvokePgKernelCall([raw_oid]() { return getBaseType(raw_oid); });
+		if (base_oid == NUMERICOID &&
+			!PgNumericDatumFits128Bit(
 				static_cast<Datum>(datum_bits),
 				pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT))
 		{
@@ -1754,7 +1798,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("ScalarArrayOpExpr operator proc not parallel-safe non-volatile binary");
 
 		PgScalarArrayOpPayload payload{};
-		std::memset(&payload, 0, sizeof(payload));
+		std::memset(static_cast<void *>(&payload), 0, sizeof(payload));
 		payload.magic = kPgHostScalarArrayOpMagic;
 		payload.op_func_oid = static_cast<uint32_t>(opfuncid);
 		payload.input_collid = static_cast<uint32_t>(saop->inputcollid);
@@ -1965,7 +2009,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 
 		PgArrayConstructPayloadHeader hdr{};
-		std::memset(&hdr, 0, sizeof(hdr));
+		std::memset(static_cast<void *>(&hdr), 0, sizeof(hdr));
 		hdr.magic = kPgHostArrayConstructMagic;
 		hdr.elem_type_oid = static_cast<uint32_t>(arr->element_typeid);
 		hdr.array_type_oid = static_cast<uint32_t>(arr->array_typeid);
@@ -2040,7 +2084,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			});
 
 			RowComparePairMeta meta{};
-			std::memset(&meta, 0, sizeof(meta));
+			std::memset(static_cast<void *>(&meta), 0, sizeof(meta));
 			meta.last_opno = static_cast<uint32_t>(opno);
 			meta.last_func = static_cast<uint32_t>(InvokePgKernelCall([&]() { return get_opcode(opno); }));
 			meta.input_collid = static_cast<uint32_t>(inputcollid);

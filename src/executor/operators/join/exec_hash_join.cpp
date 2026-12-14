@@ -2084,8 +2084,8 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	/* A flat single-partition COMBINE can be claimed by any executor.
 	 * Rebuild its producer view from DSA handles, not process-private RUN state. */
 	HashJoinLocalSinkState published;
-	LocalSinkState *local_state = input.local_state;
-	if (local_state == nullptr)
+	LocalSinkState *volatile local_state_ptr = input.local_state;
+	if (local_state_ptr == nullptr)
 	{
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
@@ -2100,9 +2100,10 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		published.build_rows = ResolveTdc(ctx.dsa, published.build_rows_dp);
 		published.build_key_layout = global.build_key_layout;
 		published.build_layout = global.build_layout;
-		local_state = &published;
+		local_state_ptr = &published;
 	}
-	auto &local = static_cast<HashJoinLocalSinkState &>(*local_state);
+	HashJoinLocalSinkState *volatile local_ptr = static_cast<HashJoinLocalSinkState *>(local_state_ptr);
+	auto &local = *local_ptr;
 	if (local.build_keys == nullptr || local.build_rows == nullptr)
 		elog(ERROR, "pg_yaap: hash join combine local build rows missing");
 	if (global.payload->direct_segmented_build)

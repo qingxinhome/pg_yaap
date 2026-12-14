@@ -240,13 +240,17 @@ yaap_plan_exec_custom_scan(CustomScanState *node)
 					MemoryContextStrdup(queryDesc->estate->es_query_cxt, stats);
 			scan->store_materialized = true;
 		}
-		PG_FINALLY();
+		PG_CATCH();
 		{
 			queryDesc->dest = saved_dest;
 			store_receiver->rDestroy(store_receiver);
 			MemoryContextSwitchTo(oldcontext);
+			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		queryDesc->dest = saved_dest;
+		store_receiver->rDestroy(store_receiver);
+		MemoryContextSwitchTo(oldcontext);
 	}
 
 	if (scan->slot == NULL)
@@ -1812,7 +1816,7 @@ pg_yaap_ProcessUtility(PlannedStmt *pstmt,
 {
 	Node *utility_stmt = pstmt != NULL ? pstmt->utilityStmt : NULL;
 	bool is_explain_execute = false;
-	bool skip_nesting;
+	volatile bool skip_nesting;
 
 	if (utility_stmt != NULL && IsA(utility_stmt, ExplainStmt))
 	{
@@ -1898,11 +1902,13 @@ pg_yaap_ExplainOneQuery(Query *query,
 			else
 				standard_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
 		}
-		PG_FINALLY();
+		PG_CATCH();
 		{
 			pg_yaap_explain_nesting = saved_nesting;
+			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		pg_yaap_explain_nesting = saved_nesting;
 		return;
 	}
 	if (prev_ExplainOneQuery)
@@ -1963,7 +1969,7 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 
 		if (ctx->query_level > 1 &&
 			rte->perminfoindex > 0 &&
-			rte->perminfoindex <= list_length(ctx->current_rteperminfos))
+			rte->perminfoindex <= (Index) list_length(ctx->current_rteperminfos))
 		{
 			RTEPermissionInfo *perminfo = list_nth_node(RTEPermissionInfo,
 														ctx->current_rteperminfos,
@@ -2247,13 +2253,17 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 			{
 				prev_ExecutorRun(queryDesc, direction, count);
 			}
-			PG_FINALLY();
+			PG_CATCH();
 			{
 				scan->allow_standard_exec = false;
 				scan->active_query_desc = NULL;
 				scan->active_yaap_state = NULL;
+				PG_RE_THROW();
 			}
 			PG_END_TRY();
+			scan->allow_standard_exec = false;
+			scan->active_query_desc = NULL;
+			scan->active_yaap_state = NULL;
 			return;
 		}
 
@@ -2292,12 +2302,15 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 						scan->explain_analyze_stats =
 							MemoryContextStrdup(queryDesc->estate->es_query_cxt, stats);
 				}
-				PG_FINALLY();
+				PG_CATCH();
 				{
 					queryDesc->dest = original;
 					store_receiver->rDestroy(store_receiver);
+					PG_RE_THROW();
 				}
 				PG_END_TRY();
+				queryDesc->dest = original;
+				store_receiver->rDestroy(store_receiver);
 			}
 			if (scan->store != NULL)
 			{
@@ -2341,12 +2354,15 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 			if (queryDesc->totaltime != NULL)
 				InstrStopNode(queryDesc->totaltime, (double) receiver.rows);
 		}
-		PG_FINALLY();
+		PG_CATCH();
 		{
 			queryDesc->dest = original;
 			MemoryContextSwitchTo(oldcontext);
+			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		queryDesc->dest = original;
+		MemoryContextSwitchTo(oldcontext);
 		return;
 	}
 

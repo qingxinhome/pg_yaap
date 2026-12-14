@@ -692,7 +692,7 @@ TryEvalUnaryOnDictionaryDomain(EvalCtx &ctx,
 	{
 		/* Zero-init [0..dsize) so any unreferenced dictionary domain slot holds
 		 * an empty inline YaapStringView (safe for ColumnVector::DeepCopyFrom). */
-		std::memset(out_data, 0, static_cast<size_t>(dsize) * sizeof(EvalStringRef));
+		std::fill_n(out_data, static_cast<size_t>(dsize), EvalStringRef{});
 	}
 
 	for (uint16_t w = 0; w < n_words; ++w)
@@ -825,7 +825,7 @@ TryEvalBinaryOnDictionaryDomain(EvalCtx &ctx,
 
 	if constexpr (std::is_same_v<Out, EvalStringRef>)
 	{
-		std::memset(out_data, 0, static_cast<size_t>(dsize) * sizeof(EvalStringRef));
+		std::fill_n(out_data, static_cast<size_t>(dsize), EvalStringRef{});
 	}
 
 	for (uint16_t w = 0; w < n_words; ++w)

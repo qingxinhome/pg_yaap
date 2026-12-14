@@ -236,6 +236,7 @@ TupleDataLayoutSerializedBytes(const TupleDataLayoutSpec &spec) noexcept
 void
 TupleDataLayoutSerializeTo(const TupleDataLayoutSpec &spec, void *dst, uint32_t dst_bytes) noexcept
 {
+	(void) dst_bytes;
 	uint32_t aggs_off = 0;
 	uint32_t order_off = 0;
 	uint32_t distinct_off = 0;

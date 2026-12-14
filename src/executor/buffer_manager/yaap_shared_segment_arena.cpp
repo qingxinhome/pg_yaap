@@ -768,7 +768,7 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 		segment->used = 0;
 		segment->spill_sequence = 0;
 		segment->chain_next_dp = InvalidDsaPointer;
-		std::memset(&segment->spill_extent, 0, sizeof(segment->spill_extent));
+		segment->spill_extent = YaapSpillExtent{};
 		const bool needs_payload = !DsaPointerIsValid(segment->payload_dp);
 		pg_atomic_write_u32(&segment->readers, 0);
 		pg_atomic_write_u32(&segment->state,
@@ -1028,10 +1028,11 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 									 dsa_pointer arena_dp,
 									 SharedFileSet *spill_fileset,
 									 MemoryContext mcxt,
-									 uint64_t bytes_needed,
+									 uint64_t bytes_needed_in,
 									 const YaapSegmentHandle &exclude,
 									 uint64_t owner_tag)
 {
+	const volatile uint64_t bytes_needed = bytes_needed_in;
 	auto *arena = YaapSharedSegmentArenaResolve(dsa, arena_dp);
 	if (arena == nullptr || buffer_state == nullptr)
 		return 0;

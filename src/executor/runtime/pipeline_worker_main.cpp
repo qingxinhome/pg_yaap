@@ -141,7 +141,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		pg_atomic_write_membarrier_u32(&ready_array[worker_index], 1);
 		SetLatch(&leader_proc->procLatch);
 
-		uint32_t local_epoch = 0;
+		volatile uint32_t local_epoch = 0;
 		for (;;)
 		{
 			uint32_t target_epoch = 0;
@@ -180,7 +180,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			{
 				if (pg_atomic_sub_fetch_u32(&ctl->workers_in_epoch, 1) == 0)
 					WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
-				local_epoch = std::max(local_epoch, target_epoch);
+				local_epoch = std::max(static_cast<uint32_t>(local_epoch), target_epoch);
 				continue;
 			}
 			local_epoch = target_epoch;

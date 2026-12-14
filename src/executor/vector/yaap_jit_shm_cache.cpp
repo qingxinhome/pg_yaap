@@ -728,7 +728,7 @@ shm_cache_store_cb(void * /*user_ctx*/,
 				   const void *bytes,
 				   size_t len)
 {
-	const uint64_t key_fp2 = compute_secondary_key_fp(key_hash, kind_tag, key_data, key_len);
+	const volatile uint64_t key_fp2 = compute_secondary_key_fp(key_hash, kind_tag, key_data, key_len);
 	clear_owned_claim(key_hash, key_fp2, kind_tag);
 	if (bytes == nullptr || len == 0 || len > kMaxSingleObjectBytes || key_len > kMaxSingleKeyBytes)
 	{

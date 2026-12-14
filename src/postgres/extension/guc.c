@@ -256,6 +256,7 @@ pg_yaap_jit_available(PG_FUNCTION_ARGS)
 	const char *reason = NULL;
 	const char *backend = NULL;
 
+	(void) fcinfo;
 	PG_RETURN_BOOL(pg_yaap_jit_deform_is_available(&reason, &backend));
 }
 

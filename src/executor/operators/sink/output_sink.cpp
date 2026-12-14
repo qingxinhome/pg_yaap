@@ -613,7 +613,7 @@ LeaderOutputSession::Startup()
 	row_context_ = AllocSetContextCreate(receiver_mcxt_,
 		"YAAP output row", ALLOCSET_SMALL_SIZES);
 
-	bool pushed_snapshot = false;
+	volatile bool pushed_snapshot = false;
 	if (snapshot_ != nullptr && !ActiveSnapshotSet())
 	{
 		PushActiveSnapshot(snapshot_);
@@ -625,13 +625,17 @@ LeaderOutputSession::Startup()
 			dest_->rStartup(dest_, operation_, tupdesc_);
 		});
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
 		if (pushed_snapshot)
 			PopActiveSnapshot();
 		MemoryContextSwitchTo(caller_mcxt);
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	if (pushed_snapshot)
+		PopActiveSnapshot();
+	MemoryContextSwitchTo(caller_mcxt);
 
 	started_ = true;
 }
@@ -733,7 +737,7 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 	if (snapshot_ != nullptr && !ActiveSnapshotSet())
 	{
 		MemoryContext caller_mcxt = CurrentMemoryContext;
-		bool result = true;
+		volatile bool result = true;
 		PushActiveSnapshot(snapshot_);
 		PG_TRY();
 		{
@@ -741,12 +745,15 @@ LeaderOutputSession::EmitChunkDirect(PipelineChunk &in)
 				return EmitChunkDirectInternal(in);
 			});
 		}
-		PG_FINALLY();
+		PG_CATCH();
 		{
 			PopActiveSnapshot();
 			MemoryContextSwitchTo(caller_mcxt);
+			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		PopActiveSnapshot();
+		MemoryContextSwitchTo(caller_mcxt);
 		return result;
 	}
 	return EmitChunkDirectInternal(in);
@@ -885,7 +892,7 @@ LeaderOutputSession::DrainReadyRingSlots()
 	if (snapshot_ != nullptr && !ActiveSnapshotSet())
 	{
 		MemoryContext caller_mcxt = CurrentMemoryContext;
-		bool result = true;
+		volatile bool result = true;
 		PushActiveSnapshot(snapshot_);
 		PG_TRY();
 		{
@@ -893,12 +900,15 @@ LeaderOutputSession::DrainReadyRingSlots()
 				return DrainReadyRingSlotsInternal();
 			});
 		}
-		PG_FINALLY();
+		PG_CATCH();
 		{
 			PopActiveSnapshot();
 			MemoryContextSwitchTo(caller_mcxt);
+			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		PopActiveSnapshot();
+		MemoryContextSwitchTo(caller_mcxt);
 		return result;
 	}
 	return DrainReadyRingSlotsInternal();
@@ -914,7 +924,7 @@ LeaderOutputSession::Shutdown()
 	if (started_ && dest_ != nullptr)
 	{
 		MemoryContext caller_mcxt = MemoryContextSwitchTo(receiver_mcxt_);
-		bool pushed_snapshot = false;
+		volatile bool pushed_snapshot = false;
 		if (snapshot_ != nullptr && !ActiveSnapshotSet())
 		{
 			PushActiveSnapshot(snapshot_);
@@ -926,13 +936,17 @@ LeaderOutputSession::Shutdown()
 				dest_->rShutdown(dest_);
 			});
 		}
-		PG_FINALLY();
+		PG_CATCH();
 		{
 			if (pushed_snapshot)
 				PopActiveSnapshot();
 			MemoryContextSwitchTo(caller_mcxt);
+			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		if (pushed_snapshot)
+			PopActiveSnapshot();
+		MemoryContextSwitchTo(caller_mcxt);
 	}
 
 	ReleaseSlotAndRowContext();
@@ -995,11 +1009,13 @@ OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 			InitializeOutputRingLocked(ctx, payload, layout, layout_dp);
 		});
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
 		LWLockRelease(&payload->mutex);
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	LWLockRelease(&payload->mutex);
 }
 
 std::unique_ptr<GlobalSinkState>

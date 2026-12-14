@@ -531,11 +531,13 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			{
 				InitializeParallelDSM(pcxt);
 			}
-			PG_FINALLY();
+			PG_CATCH();
 			{
 				PopActiveSnapshot();
+				PG_RE_THROW();
 			}
 			PG_END_TRY();
+			PopActiveSnapshot();
 			dsm_handle *runtime_handle = static_cast<dsm_handle *>(shm_toc_allocate(pcxt->toc, sizeof(dsm_handle)));
 			*runtime_handle = dsm_segment_handle(state->runtime_dsm);
 			shm_toc_insert(pcxt->toc, kRuntimeDsmTocKey, runtime_handle);

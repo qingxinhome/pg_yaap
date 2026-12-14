@@ -221,6 +221,7 @@ void KeepSemiJoinHiddenLiftedFiltersOnRight(
     LogicalComparisonJoin& join,
     std::unique_ptr<LogicalOperator>& right_child,
     std::vector<std::unique_ptr<Expression>>& lifted_filters) {
+    (void)allowed_tables;
     if ((join.join_type != JOIN_SEMI &&
          join.join_type != JOIN_ANTI &&
          join.join_type != JOIN_MARK) ||

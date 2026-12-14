@@ -363,7 +363,7 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	Oid fn_oid = static_cast<Oid>(payload_.func_oid);
 	FmgrInfo *volatile flinfo_ptr = &flinfo_;
 	volatile bool pg_err = false;
-	int err_sqlstate = 0;
+	volatile int err_sqlstate = 0;
 	char err_msg[512];
 	err_msg[0] = '\0';
 
@@ -705,7 +705,7 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	bool *volatile typbyval_ptr = &typbyval_;
 	char *volatile typalign_ptr = &typalign_;
 	volatile bool pg_err = false;
-	int err_sqlstate = 0;
+	volatile int err_sqlstate = 0;
 	char err_msg[512];
 	err_msg[0] = '\0';
 

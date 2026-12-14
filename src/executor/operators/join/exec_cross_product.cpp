@@ -518,12 +518,12 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		pg_atomic_write_u32(&local.build_rows->heap_used, 0);
 		return SinkCombineResultType::FINISHED;
 	}
-	uint32_t row_idx = 0;
+	volatile uint32_t row_idx = 0;
 	while (row_idx < local_row_count)
 	{
 		if (PipelineCancelRequested(ctx))
 			return SinkCombineResultType::FINISHED;
-		const uint32_t batch_end = std::min(row_idx + 64u, local_row_count);
+		const uint32_t batch_end = std::min(static_cast<uint32_t>(row_idx) + 64u, local_row_count);
 		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
 		PG_TRY();
 		{
@@ -531,9 +531,9 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				/* Another completed RUN may have grown the shared TDC. The shared
 				 * root is authoritative, not this task's earlier wrapper snapshot. */
 				global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
-				for (; row_idx < batch_end; ++row_idx)
+				for (uint32_t cur = row_idx; cur < batch_end; ++cur, row_idx = cur)
 				{
-					const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, row_idx);
+					const uint8_t *src_row = TupleDataCollectionGetRowConst(local.build_rows, cur);
 					while (TdcNeedsGrowForStoredRow(global.right_layout,
 							global.build_rows,
 							local.build_rows,

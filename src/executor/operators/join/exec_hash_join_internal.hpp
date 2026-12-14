@@ -254,6 +254,7 @@ TryHashSingleJoinKeyRow(const TupleDataLayout *layout,
 	                    const uint8_t *row_ptr,
 	                    uint64_t &out_hash)
 {
+	(void) tdc;
 	if (layout == nullptr || row_ptr == nullptr || layout->column_count != 1)
 		return false;
 	if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, row_ptr, 0))

@@ -282,11 +282,13 @@ DestroyRuntimeDsm(PgYaapQueryState *state)
 			state->runtime_dsm = nullptr;
 		}
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
 		RESUME_INTERRUPTS();
+		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	RESUME_INTERRUPTS();
 }
 
 void

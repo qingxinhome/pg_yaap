@@ -667,7 +667,8 @@ PgEdgeCodec::ConvertTextToDatumOid(const char *cstr,
 		getTypeInputInfo(target_type, &input_func, &ioparam);
 		FmgrInfo flinfo;
 		fmgr_info(input_func, &flinfo);
-		ErrorSaveContext escontext = {T_ErrorSaveContext};
+		ErrorSaveContext escontext{};
+		escontext.type = T_ErrorSaveContext;
 		return InputFunctionCallSafe(&flinfo,
 									 const_cast<char *>(cstr),
 									 ioparam,

@@ -454,26 +454,31 @@ struct PrefixSortPlan {
 	                         const uint8_t *row,
 	                         uint64_t out_words[NWords]) const noexcept
 	{
-		alignas(8) uint8_t buf[NWords * 8];
+		constexpr size_t kBufBytes = NWords * 8;
+		alignas(8) uint8_t buf[kBufBytes];
 		std::memset(buf, 0, sizeof(buf));
 
 		for (uint16_t i = 0; i < n_encoded_keys; ++i)
 		{
 			const PrefixSortKeyPlan &kp = keys[i];
-			uint8_t *dst = buf + kp.prefix_offset;
+			if (kp.prefix_offset >= kBufBytes)
+				break;
+			size_t pos = kp.prefix_offset;
 			const bool is_null = kp.has_null && TupleDataLayoutColumnIsNull(layout, row, kp.col_idx);
 			if (kp.has_null)
 			{
-				*dst++ = is_null
+				buf[pos++] = is_null
 					? (kp.nulls_first ? 0x00u : 0x01u)
 					: (kp.nulls_first ? 0x01u : 0x00u);
 			}
-			if (is_null || kp.value_bytes == 0)
+			if (is_null || kp.value_bytes == 0 || pos >= kBufBytes)
 				continue;
 
+			const uint8_t avail = static_cast<uint8_t>(
+				std::min<size_t>(kp.value_bytes, kBufBytes - pos));
 			const TdcColumnDesc &col = layout->columns[kp.col_idx];
 			EncodeRawColumnValue(col.kind, col.flags, row + col.offset, heap_base,
-			                     kp.value_bytes, kp.asc, dst);
+			                     avail, kp.asc, buf + pos);
 		}
 
 		for (size_t w = 0; w < NWords; ++w)
@@ -493,23 +498,23 @@ struct PrefixSortPlan {
 			const PrefixSortKeyPlan &kp = keys[i];
 			if (kp.prefix_offset >= 8)
 				break;
-			uint8_t *dst = buf + kp.prefix_offset;
+			size_t pos = kp.prefix_offset;
 			const uint16_t slot = (chunk_slots != nullptr)
 				? chunk_slots[kp.col_idx]
 				: layout->columns[kp.col_idx].src_col_idx;
 			const bool is_null = kp.has_null && chunk.is_null(slot, row_idx);
 			if (kp.has_null)
 			{
-				*dst++ = is_null
+				buf[pos++] = is_null
 					? (kp.nulls_first ? 0x00u : 0x01u)
 					: (kp.nulls_first ? 0x01u : 0x00u);
 			}
-			if (is_null || kp.value_bytes == 0)
+			if (is_null || kp.value_bytes == 0 || pos >= 8)
 				continue;
 
 			const uint8_t avail = static_cast<uint8_t>(
-				std::min<uint8_t>(kp.value_bytes, static_cast<uint8_t>(8 - (dst - buf))));
-			EncodeChunkColumnValue(kp.kind, kp.col_flags, chunk, slot, row_idx, avail, kp.asc, dst);
+				std::min<size_t>(kp.value_bytes, 8 - pos));
+			EncodeChunkColumnValue(kp.kind, kp.col_flags, chunk, slot, row_idx, avail, kp.asc, buf + pos);
 		}
 
 		return prefix_detail::LoadBE64(buf);
@@ -527,68 +532,62 @@ struct PrefixSortPlan {
 	                                                 bool is_null,
 	                                                 uint64_t raw_bits) noexcept
 	{
-		alignas(8) uint8_t buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-		uint8_t *dst = buf;
-		if (has_null)
-		{
-			*dst++ = is_null
-				? (nulls_first ? 0x00u : 0x01u)
-				: (nulls_first ? 0x01u : 0x00u);
-		}
+		const uint64_t null_byte = is_null
+			? (nulls_first ? UINT64_C(0x00) : UINT64_C(0x01))
+			: (nulls_first ? UINT64_C(0x01) : UINT64_C(0x00));
 		if (is_null)
-			return prefix_detail::LoadBE64(buf);
+			return has_null ? (null_byte << 56) : UINT64_C(0);
 
-		uint8_t tmp[8];
-		uint8_t need = 0;
+		uint64_t encoded = 0;
+		uint64_t mask = 0;
 		using yaap::core::PhysicalType;
 		switch (storage_phys)
 		{
 			case PhysicalType::INT8:
-				tmp[0] = static_cast<uint8_t>(raw_bits);
-				need = 1;
+				encoded = (raw_bits & UINT64_C(0xFF)) << 56;
+				mask = UINT64_C(0xFF) << 56;
 				break;
 			case PhysicalType::INT16:
-				prefix_detail::StoreBE16(tmp, static_cast<uint16_t>(raw_bits) ^ 0x8000U);
-				need = 2;
+				encoded = ((raw_bits ^ UINT64_C(0x8000)) & UINT64_C(0xFFFF)) << 48;
+				mask = UINT64_C(0xFFFF) << 48;
 				break;
 			case PhysicalType::INT32:
-				prefix_detail::StoreBE32(tmp, static_cast<uint32_t>(raw_bits) ^ 0x80000000U);
-				need = 4;
+				encoded = ((raw_bits ^ UINT64_C(0x80000000)) & UINT64_C(0xFFFFFFFF)) << 32;
+				mask = UINT64_C(0xFFFFFFFF) << 32;
 				break;
 			case PhysicalType::UINT32:
-				prefix_detail::StoreBE32(tmp, static_cast<uint32_t>(raw_bits));
-				need = 4;
+				encoded = (raw_bits & UINT64_C(0xFFFFFFFF)) << 32;
+				mask = UINT64_C(0xFFFFFFFF) << 32;
 				break;
 			case PhysicalType::INT64:
-				prefix_detail::StoreBE64(tmp, raw_bits ^ (UINT64_C(1) << 63));
-				need = 8;
+				encoded = raw_bits ^ (UINT64_C(1) << 63);
+				mask = ~UINT64_C(0);
 				break;
 			case PhysicalType::FLOAT32:
 			{
 				const uint32_t u32 = static_cast<uint32_t>(raw_bits);
 				float fv = 0.0f;
 				std::memcpy(&fv, &u32, sizeof(fv));
-				prefix_detail::StoreBE32(tmp, prefix_detail::EncodeFloat32Key(fv));
-				need = 4;
+				encoded = static_cast<uint64_t>(prefix_detail::EncodeFloat32Key(fv)) << 32;
+				mask = UINT64_C(0xFFFFFFFF) << 32;
 				break;
 			}
 			case PhysicalType::FLOAT64:
 			{
 				double dv = 0.0;
 				std::memcpy(&dv, &raw_bits, sizeof(dv));
-				prefix_detail::StoreBE64(tmp, prefix_detail::EncodeFloat64Key(dv));
-				need = 8;
+				encoded = prefix_detail::EncodeFloat64Key(dv);
+				mask = ~UINT64_C(0);
 				break;
 			}
 			default:
 				return 0;
 		}
-		const uint8_t avail = static_cast<uint8_t>(
-			std::min<uint8_t>(need, static_cast<uint8_t>(8 - (dst - buf))));
-		std::memcpy(dst, tmp, avail);
 		if (!asc)
-			prefix_detail::InvertBytes(dst, avail);
-		return prefix_detail::LoadBE64(buf);
+			encoded ^= mask;
+		if (has_null)
+			return (null_byte << 56) | (encoded >> 8);
+		return encoded;
 	}
 
 private:

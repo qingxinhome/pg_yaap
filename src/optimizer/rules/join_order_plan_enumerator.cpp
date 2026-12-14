@@ -258,7 +258,7 @@ bool JoinOrderPlanEnumerator::EnumerateCmp(uint64_t left, uint64_t right, uint64
 }
 
 bool JoinOrderPlanEnumerator::EmitCSG(uint64_t node) {
-    if (__builtin_popcountll(node) == component_relation_count_) {
+    if (static_cast<size_t>(__builtin_popcountll(node)) == component_relation_count_) {
         return true;
     }
     uint64_t exclusion = LowerRelationsMask(LowestRelationIndex(node)) | node;

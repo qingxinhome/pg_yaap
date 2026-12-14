@@ -87,7 +87,7 @@ public:
 			return;
 		buf_[used_++] = c;
 	}
-
+	__attribute__((format(printf, 2, 3)))
 	void Printf(const char *fmt, ...) noexcept
 	{
 		if (!ok_)
@@ -1242,13 +1242,21 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 			while (dir_len > 1 && dir_clean[dir_len - 1] == '/')
 				dir_clean[--dir_len] = '\0';
 
-			char path[MAXPGPATH];
-			std::snprintf(path, sizeof(path),
-			              "%s/yaap_trace_%d_%llu_%llu.json",
-			              dir_clean,
-			              shared->leader_pid,
-			              static_cast<unsigned long long>(shared->execution_id),
-			              static_cast<unsigned long long>(shared->origin_ns));
+			char path[MAXPGPATH + 128];
+			const int path_len = std::snprintf(
+				path, sizeof(path),
+				"%s/yaap_trace_%d_%llu_%llu.json",
+				dir_clean,
+				shared->leader_pid,
+				static_cast<unsigned long long>(shared->execution_id),
+				static_cast<unsigned long long>(shared->origin_ns));
+			if (path_len < 0 || static_cast<size_t>(path_len) >= MAXPGPATH)
+			{
+				elog(WARNING,
+				     "pg_yaap[trace] trace file path exceeds MAXPGPATH (%d bytes)",
+				     path_len);
+				return;
+			}
 
 			int fd = OpenTransientFilePerm(path,
 			                               O_WRONLY | O_CREAT | O_EXCL | PG_BINARY,

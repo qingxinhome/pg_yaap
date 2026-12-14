@@ -30,7 +30,7 @@ namespace {
  */
 static constexpr uint64_t kTupleDataCollectionMaxFlatAllocBytes = 3ull * 1024ull * 1024ull * 1024ull;
 
-static inline uint32_t
+[[maybe_unused]] static inline uint32_t
 HeapBytesNeededForStringLength(uint32_t len)
 {
 	return len > 8 ? len : 0;
