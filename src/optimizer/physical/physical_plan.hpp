@@ -135,6 +135,7 @@ public:
     TableIndex table_index;
     std::vector<Expression*> select_list;
     std::vector<std::string> output_names;
+    bool preserve_throwing_expressions = false;
 
     PhysicalProjection(TableIndex table_index,
                        std::vector<Expression*> select_list,

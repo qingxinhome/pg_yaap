@@ -1905,17 +1905,35 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			std::vector<Expression*> kept_selects;
 			std::vector<OutputColumn> kept_outputs;
 			std::vector<ColumnBinding> passthrough_candidates;
+			auto keep_for_side_effect = [&](const Expression* e) -> bool {
+				return proj.preserve_throwing_expressions &&
+				       e != nullptr &&
+				       e->type != ExpressionType::BOUND_CONSTANT &&
+				       !core::IsGuaranteedNonThrowingExpr(
+				           e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
+			};
 			if (required_from_parent == nullptr || required_from_parent->empty()) {
 				if (required_from_parent != nullptr && required_from_parent->empty() && !proj.select_list.empty()) {
-					kept_selects.push_back(proj.select_list[0]);
-					kept_outputs.push_back(proj.outputs[0]);
+					if (proj.preserve_throwing_expressions) {
+						for (size_t i = 0; i < proj.select_list.size(); ++i) {
+							if (keep_for_side_effect(proj.select_list[i])) {
+								kept_selects.push_back(proj.select_list[i]);
+								kept_outputs.push_back(proj.outputs[i]);
+							}
+						}
+					}
+					if (kept_selects.empty()) {
+						kept_selects.push_back(proj.select_list[0]);
+						kept_outputs.push_back(proj.outputs[0]);
+					}
 				} else {
 					kept_selects = proj.select_list;
 					kept_outputs = proj.outputs;
 				}
 			} else {
 				for (size_t i = 0; i < proj.select_list.size(); ++i) {
-					if (ContainsBinding(*required_from_parent, proj.outputs[i].binding)) {
+					if (ContainsBinding(*required_from_parent, proj.outputs[i].binding) ||
+					    keep_for_side_effect(proj.select_list[i])) {
 						kept_selects.push_back(proj.select_list[i]);
 						kept_outputs.push_back(proj.outputs[i]);
 					}
@@ -2686,6 +2704,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalProje
     auto projection = std::make_unique<PhysicalProjection>(op.table_index,
                                                             std::vector<Expression*>{}, op.output_names,
                                                             EstimateCardinality(op));
+    projection->preserve_throwing_expressions = op.preserve_throwing_expressions;
     projection->select_list = projection->OwnExpressions(op.expressions);
     projection->outputs.reserve(projection->select_list.size());
     for (size_t idx = 0; idx < projection->select_list.size(); ++idx) {

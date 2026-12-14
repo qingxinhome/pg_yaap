@@ -94,6 +94,7 @@ public:
 	std::vector<std::unique_ptr<Expression>> expressions;
 	std::vector<std::string> output_names;
 	std::vector<std::string> output_semantic_keys;
+	bool preserve_throwing_expressions = false;
 	explicit LogicalProjection(TableIndex table_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_PROJECTION), table_index(table_index) {}
 };

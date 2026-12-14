@@ -444,37 +444,101 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 }
 
 inline bool
-TryEvalStaticBoolWhen(const yaap::Expression *cond, bool &out_truth) noexcept
+TryEvalStaticBool3Val(const yaap::Expression *cond, bool &out_is_null, bool &out_val) noexcept
 {
-	if (cond == nullptr || cond->type != yaap::ExpressionType::BOUND_CONSTANT)
+	if (cond == nullptr)
 		return false;
-	const auto *c = static_cast<const yaap::BoundConstantExpression *>(cond);
-	if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+	if (cond->type == yaap::ExpressionType::BOUND_CONSTANT)
+	{
+		const auto *c = static_cast<const yaap::BoundConstantExpression *>(cond);
+		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+			return false;
+		if (c->IsNull())
+		{
+			out_is_null = true;
+			out_val = false;
+			return true;
+		}
+		if (c->return_type.id != LogicalTypeId::BOOLEAN)
+			return false;
+		if (c->val.HasInt64())
+		{
+			out_is_null = false;
+			out_val = (c->val.GetInt64() != 0);
+			return true;
+		}
+		const std::string &t = c->Text();
+		if (t == "true" || t == "TRUE" || t == "t" || t == "1")
+		{
+			out_is_null = false;
+			out_val = true;
+			return true;
+		}
+		if (t == "false" || t == "FALSE" || t == "f" || t == "0")
+		{
+			out_is_null = false;
+			out_val = false;
+			return true;
+		}
 		return false;
-	if (c->IsNull())
-	{
-		out_truth = false;
-		return true;
 	}
-	if (c->return_type.id != LogicalTypeId::BOOLEAN)
-		return false;
-	if (c->val.HasInt64())
+	if (cond->type == yaap::ExpressionType::BOUND_CONJUNCTION)
 	{
-		out_truth = (c->val.GetInt64() != 0);
-		return true;
-	}
-	const std::string &t = c->Text();
-	if (t == "true" || t == "TRUE" || t == "t" || t == "1")
-	{
-		out_truth = true;
-		return true;
-	}
-	if (t == "false" || t == "FALSE" || t == "f" || t == "0")
-	{
-		out_truth = false;
+		const auto *conj = static_cast<const yaap::BoundConjunctionExpression *>(cond);
+		if (conj->conjunction_kind == yaap::ConjunctionKind::NOT)
+		{
+			if (conj->children.size() != 1)
+				return false;
+			bool cn = false, cv = false;
+			if (!TryEvalStaticBool3Val(conj->children[0].get(), cn, cv))
+				return false;
+			out_is_null = cn;
+			out_val = cn ? false : !cv;
+			return true;
+		}
+		if (conj->children.empty())
+			return false;
+		const bool is_and = (conj->conjunction_kind == yaap::ConjunctionKind::AND);
+		bool saw_null = false;
+		bool saw_short = false;
+		for (const auto &ch : conj->children)
+		{
+			bool cn = false, cv = false;
+			if (!TryEvalStaticBool3Val(ch.get(), cn, cv))
+				return false;
+			if (cn)
+				saw_null = true;
+			else if (cv == !is_and)
+				saw_short = true;
+		}
+		if (saw_short)
+		{
+			out_is_null = false;
+			out_val = !is_and;
+			return true;
+		}
+		if (saw_null)
+		{
+			out_is_null = true;
+			out_val = false;
+			return true;
+		}
+		out_is_null = false;
+		out_val = is_and;
 		return true;
 	}
 	return false;
+}
+
+inline bool
+TryEvalStaticBoolWhen(const yaap::Expression *cond, bool &out_truth) noexcept
+{
+	bool is_null = false;
+	bool val = false;
+	if (!TryEvalStaticBool3Val(cond, is_null, val))
+		return false;
+	out_truth = (!is_null && val);
+	return true;
 }
 
 bool
@@ -2765,6 +2829,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					subquery_expr->subplan_semantic_key = subq_str.get();
 			}
 			::Query *sub_q = reinterpret_cast<::Query *>(sublink->subselect);
+			bool simplified_exists = false;
 			if (sublink->subLinkType == EXISTS_SUBLINK &&
 				sub_q->commandType == CMD_SELECT &&
 				sub_q->setOperations == nullptr &&
@@ -2807,6 +2872,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				}
 				if (limit_simplifiable)
 				{
+					simplified_exists = true;
 					sub_q = InvokePgKernelCall([&]() {
 						auto *cloned = static_cast<::Query *>(copyObjectImpl(sub_q));
 						cloned->limitCount = nullptr;
@@ -2830,6 +2896,20 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			auto plan = child.BindQuery(sub_q);
 			if (!plan)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink subquery");
+			if (sublink->subLinkType == EXISTS_SUBLINK && !simplified_exists)
+			{
+				yaap::LogicalOperator *cur = plan.get();
+				while (cur != nullptr &&
+					   (cur->type == yaap::LogicalOperatorType::LOGICAL_LIMIT ||
+						cur->type == yaap::LogicalOperatorType::LOGICAL_ORDER ||
+						cur->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT) &&
+					   cur->children.size() == 1)
+				{
+					cur = cur->children[0].get();
+				}
+				if (cur != nullptr && cur->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
+					static_cast<yaap::LogicalProjection *>(cur)->preserve_throwing_expressions = true;
+			}
 			next_table_index_ = child.next_table_index_;
 			if (sublink->subLinkType == ARRAY_SUBLINK)
 			{

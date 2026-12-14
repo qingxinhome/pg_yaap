@@ -233,8 +233,16 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 } else if (projection.expressions[idx] &&
                            projection.expressions[idx]->type != ExpressionType::BOUND_CONSTANT &&
                            projection.expressions[idx]->return_type.IsValid()) {
-                    projection.expressions[idx] = std::make_unique<BoundConstantExpression>(
-                        core::Value::Null(projection.expressions[idx]->return_type));
+                    if (projection.preserve_throwing_expressions &&
+                        !core::IsGuaranteedNonThrowingExpr(
+                            projection.expressions[idx].get(),
+                            /*allow_window_ref=*/true,
+                            /*allow_single_table_i16_sum_i64=*/false)) {
+                        CollectExpressionBindings(projection.expressions[idx].get(), child_required);
+                    } else {
+                        projection.expressions[idx] = std::make_unique<BoundConstantExpression>(
+                            core::Value::Null(projection.expressions[idx]->return_type));
+                    }
                 }
             }
             PruneRequiredColumns(op.children[0], child_required, false);
