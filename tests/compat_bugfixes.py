@@ -2787,6 +2787,156 @@ ANALYZE arch_win_right;
     )
 
 
+def test_pr79_review_fixes():
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE pr79_nn (id int NOT NULL, v int NOT NULL);
+INSERT INTO pr79_nn VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);
+CREATE TABLE pr79_rhs (id int NOT NULL, v int NOT NULL);
+INSERT INTO pr79_rhs VALUES (1, 20), (2, 10), (3, 50), (4, 40), (5, 30);
+CREATE TABLE pr79_empty (id int);
+CREATE TABLE pr79_multi (x int);
+INSERT INTO pr79_multi VALUES (1), (2);
+ANALYZE pr79_nn;
+ANALYZE pr79_rhs;
+ANALYZE pr79_empty;
+ANALYZE pr79_multi;
+""")
+
+    # 1. Conditioned SEMI/ANTI/MARK joins MUST preserve ORDER BY ... LIMIT 1 on RHS.
+    for qname, qsql in (
+        (
+            'pr79_conditioned_semi_in_limit_1',
+            'SELECT id, v FROM pr79_nn '
+            'WHERE v IN (SELECT v FROM pr79_rhs ORDER BY id LIMIT 1) '
+            'ORDER BY id;',
+        ),
+        (
+            'pr79_conditioned_anti_all_limit_1',
+            'SELECT id, v FROM pr79_nn '
+            'WHERE v > ALL (SELECT v FROM pr79_rhs ORDER BY id LIMIT 1) '
+            'ORDER BY id;',
+        ),
+        (
+            'pr79_conditioned_mark_not_in_limit_1',
+            'SELECT id, v FROM pr79_nn '
+            'WHERE v NOT IN (SELECT v FROM pr79_rhs ORDER BY id LIMIT 1) '
+            'ORDER BY id;',
+        ),
+        (
+            'pr79_conditioned_mark_select_in_limit_1',
+            'SELECT id, (v IN (SELECT v FROM pr79_rhs ORDER BY id LIMIT 1)) AS hit '
+            'FROM pr79_nn ORDER BY id;',
+        ),
+    ):
+        assert_parity(qname, qsql, expect_yaap=True, workers_list=(1, 2))
+
+    # 2. Unbounded multi-row scalar subquery inside empty / non-matching LATERAL branch must not raise 21000,
+    #    while safe LIMIT 1 scalar subquery still runs on YAAP.
+    for qname, qsql in (
+        (
+            'pr79_lateral_empty_branch_multi_row_scalar_subq',
+            'SELECT o.id, sub.s FROM pr79_nn o '
+            'CROSS JOIN LATERAL ('
+            '  SELECT (SELECT x FROM pr79_multi) AS s '
+            '  FROM pr79_empty i WHERE i.id = o.id'
+            ') sub ORDER BY o.id;',
+        ),
+        (
+            'pr79_lateral_nomatch_branch_multi_row_scalar_subq',
+            'SELECT o.id, sub.s FROM pr79_nn o '
+            'CROSS JOIN LATERAL ('
+            '  SELECT (SELECT x FROM pr79_multi) AS s '
+            '  FROM pr79_nn i WHERE i.id = o.id + 1000'
+            ') sub ORDER BY o.id;',
+        ),
+        (
+            'pr79_lateral_safe_limit1_scalar_subq',
+            'SELECT o.id, sub.s FROM pr79_nn o '
+            'CROSS JOIN LATERAL ('
+            '  SELECT (SELECT x FROM pr79_multi ORDER BY x LIMIT 1) AS s '
+            '  FROM pr79_nn i WHERE i.id <= o.id ORDER BY i.id LIMIT 1'
+            ') sub ORDER BY o.id;',
+        ),
+    ):
+        assert_parity(qname, qsql, expect_yaap=True, workers_list=(1, 2))
+
+    # 3. Revoked STABLE SECURITY DEFINER user function must not execute during bind or EXPLAIN.
+    sec_role = f'yaap_pr79_unpriv_{os.getpid()}'
+    try:
+        checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP ROLE IF EXISTS {sec_role};
+CREATE ROLE {sec_role} NOLOGIN;
+GRANT USAGE ON SCHEMA {SCHEMA} TO {sec_role};
+CREATE FUNCTION {SCHEMA}.pr79_secret_stable(x int) RETURNS int
+LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
+BEGIN
+    RAISE NOTICE 'PR79_SECRET_FN_EXECUTED';
+    RETURN x;
+END;
+$$;
+REVOKE ALL ON FUNCTION {SCHEMA}.pr79_secret_stable(int) FROM PUBLIC;
+""")
+        exp_res = run_sql(
+            setup_prefix(workers=1, enabled=True, extra=f'SET ROLE {sec_role};\n')
+            + f'EXPLAIN (COSTS OFF) SELECT {SCHEMA}.pr79_secret_stable(1);'
+        )
+        if (
+            exp_res.returncode == 0
+            or 'PR79_SECRET_FN_EXECUTED' in exp_res.stderr
+            or 'PR79_SECRET_FN_EXECUTED' in exp_res.stdout
+            or 'permission denied' not in exp_res.stderr.lower()
+        ):
+            raise AssertionError(
+                f'pr79_revoked_stable_secdef_explain unexpected result:\nstdout={exp_res.stdout}\nstderr={exp_res.stderr}'
+            )
+        print('[PASS] pr79_revoked_stable_secdef_explain_no_exec', flush=True)
+
+        sel_res = run_sql(
+            setup_prefix(workers=1, enabled=True, extra=f'SET ROLE {sec_role};\n')
+            + f'SELECT {SCHEMA}.pr79_secret_stable(1);'
+        )
+        if (
+            sel_res.returncode == 0
+            or 'PR79_SECRET_FN_EXECUTED' in sel_res.stderr
+            or 'PR79_SECRET_FN_EXECUTED' in sel_res.stdout
+            or 'permission denied' not in sel_res.stderr.lower()
+        ):
+            raise AssertionError(
+                f'pr79_revoked_stable_secdef_select unexpected result:\nstdout={sel_res.stdout}\nstderr={sel_res.stderr}'
+            )
+        print('[PASS] pr79_revoked_stable_secdef_select_permission_denied', flush=True)
+    finally:
+        run_sql(f'DROP FUNCTION IF EXISTS {SCHEMA}.pr79_secret_stable(int);\nDROP ROLE IF EXISTS {sec_role};\n')
+
+    # 4. Built-in polymorphic STABLE functions (to_json, to_jsonb, format) stay on YAAP with fmgr_info_set_expr.
+    for qname, qsql in (
+        ('pr79_builtin_poly_stable_to_json', 'SELECT pg_catalog.to_json(id)::text FROM pr79_nn ORDER BY id;'),
+        ('pr79_builtin_poly_stable_to_jsonb', 'SELECT pg_catalog.to_jsonb(1)::text FROM pr79_nn ORDER BY id;'),
+        ('pr79_builtin_poly_stable_format', "SELECT pg_catalog.format('%s-%s', 42, id) FROM pr79_nn ORDER BY id;"),
+    ):
+        assert_parity(qname, qsql, expect_yaap=True, workers_list=(1, 2))
+
+    # 5. Widening int2->int4 cast around bad interval typmod must still trigger prosupport validation.
+    for qname, q_cast_tm in (
+        (
+            'pr79_prosupport_widened_cast_typmod_where_false',
+            "SELECT pg_catalog.interval(make_interval(days => id), CAST('40'::int2 AS int4)) "
+            'FROM pr79_nn WHERE FALSE;',
+        ),
+        (
+            'pr79_prosupport_widened_cast_typmod_null_cmp',
+            'SELECT id FROM pr79_nn '
+            "WHERE pg_catalog.interval(make_interval(days => id), CAST('40'::int2 AS int4)) <= NULL::interval;",
+        ),
+    ):
+        pg_tm = run_sql(setup_prefix(workers=1, enabled=False) + q_cast_tm)
+        if pg_tm.returncode == 0 or 'invalid interval typmod' not in pg_tm.stderr.lower():
+            raise AssertionError(f'{qname} PG baseline mismatch:\n{pg_tm.stderr}')
+        assert_error(qname, q_cast_tm, 'invalid interval typmod', expect_yaap=None, workers_list=(1, 2))
+
+
 def main():
     setup_schema()
     try:
@@ -2824,6 +2974,7 @@ def main():
         test_fuzz_mask_spill_null_fixes()
         test_nightly_sqlsmith_20261214_fixes()
         test_sqlsmith_architectural_remediation_20261214()
+        test_pr79_review_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

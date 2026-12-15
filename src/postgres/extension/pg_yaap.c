@@ -2007,9 +2007,16 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 			}
 			PG_CATCH();
 			{
+				const int errcode_val = geterrcode();
+				const bool rethrow_err =
+					(errcode_val == ERRCODE_QUERY_CANCELED ||
+					 errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
+					 errcode_val == ERRCODE_OUT_OF_MEMORY);
+
 				CurrentResourceOwner = saved_resowner;
 				MemoryContextSwitchTo(saved_cxt);
-				FlushErrorState();
+				if (!rethrow_err)
+					FlushErrorState();
 				if (tmp_resowner != NULL)
 				{
 					ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
@@ -2023,6 +2030,8 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 					MemoryContextDelete(tmp_cxt);
 					tmp_cxt = NULL;
 				}
+				if (rethrow_err)
+					PG_RE_THROW();
 				walk_query = query;
 			}
 			PG_END_TRY();

@@ -172,7 +172,9 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 		const auto *fe = reinterpret_cast<const FuncExpr *>(n);
 		if (fe->funcretset)
 			return false;
-		if (InvokePgKernelCall([fid = fe->funcid]() { return func_volatile(fid); }) == PROVOLATILE_VOLATILE)
+		const char provol = InvokePgKernelCall([fid = fe->funcid]() { return func_volatile(fid); });
+		if (!(provol == PROVOLATILE_IMMUTABLE ||
+			  (provol == PROVOLATILE_STABLE && fe->funcid < FirstNormalObjectId)))
 			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, fe->args)
@@ -190,8 +192,11 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 		Oid opfid = oe->opfuncid;
 		if (!OidIsValid(opfid))
 			opfid = InvokePgKernelCall([opno = oe->opno]() { return get_opcode(opno); });
-		if (!OidIsValid(opfid) ||
-			InvokePgKernelCall([opfid]() { return func_volatile(opfid); }) == PROVOLATILE_VOLATILE)
+		if (!OidIsValid(opfid))
+			return false;
+		const char provol = InvokePgKernelCall([opfid]() { return func_volatile(opfid); });
+		if (!(provol == PROVOLATILE_IMMUTABLE ||
+			  (provol == PROVOLATILE_STABLE && opfid < FirstNormalObjectId)))
 			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, oe->args)
@@ -372,13 +377,35 @@ EvalShallowConstOrStableNode(::Node *shallow)
 	}
 
 	const int nargs = list_length(args);
-	if (!OidIsValid(fn_oid) || nargs > FUNC_MAX_ARGS)
+	if (!OidIsValid(fn_oid) || res_type == RECORDOID || nargs > FUNC_MAX_ARGS)
 		return folded;
+	if (fn_oid >= FirstNormalObjectId)
+		return folded;
+	if (object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+		return folded;
+
+	{
+		HeapTuple proc_tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn_oid));
+		if (!HeapTupleIsValid(proc_tup))
+			return folded;
+		Form_pg_proc proc_form = reinterpret_cast<Form_pg_proc>(GETSTRUCT(proc_tup));
+		const bool allow_probe =
+			(proc_form->prolang == INTERNALlanguageId) &&
+			!proc_form->proretset &&
+			!proc_form->prosecdef &&
+			proc_form->prorettype != RECORDOID &&
+			(proc_form->provolatile == PROVOLATILE_IMMUTABLE ||
+			 proc_form->provolatile == PROVOLATILE_STABLE);
+		ReleaseSysCache(proc_tup);
+		if (!allow_probe)
+			return folded;
+	}
 
 	FmgrInfo flinfo;
 	fmgr_info(fn_oid, &flinfo);
 	if (flinfo.fn_retset)
 		return folded;
+	fmgr_info_set_expr(folded, &flinfo);
 
 	LOCAL_FCINFO(fcinfo, FUNC_MAX_ARGS);
 	InitFunctionCallInfoData(*fcinfo, &flinfo, static_cast<short>(nargs), input_coll, nullptr, nullptr);
@@ -1488,7 +1515,8 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	const char provol = InvokePgKernelCall([&]() {
 		return func_volatile(static_cast<Oid>(func_oid));
 	});
-	if (provol == PROVOLATILE_VOLATILE)
+	if (!(provol == PROVOLATILE_IMMUTABLE ||
+		  (provol == PROVOLATILE_STABLE && static_cast<Oid>(func_oid) < FirstNormalObjectId)))
 		return;
 
 	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
@@ -1498,6 +1526,7 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	MemoryContext volatile tmp_mcxt = nullptr;
 	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
 	ResourceOwner volatile tmp_resowner = nullptr;
+	ErrorData *volatile rethrow_edata = nullptr;
 	::Node *volatile raw_expr = pg_expr;
 	PG_TRY();
 	{
@@ -1520,6 +1549,14 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	}
 	PG_CATCH();
 	{
+		const int errcode_val = geterrcode();
+		if (errcode_val == ERRCODE_QUERY_CANCELED ||
+			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
+			errcode_val == ERRCODE_OUT_OF_MEMORY)
+		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			rethrow_edata = CopyErrorData();
+		}
 		CurrentResourceOwner = saved_resowner;
 		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
@@ -1539,6 +1576,8 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 		eval_ok = false;
 	}
 	PG_END_TRY();
+	if (rethrow_edata != nullptr)
+		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
 
 	if (!eval_ok)
 	{

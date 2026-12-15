@@ -369,6 +369,24 @@ class TestFalsePositiveGuards(unittest.TestCase):
         self.assertEqual(out_xx.category, BUG_INTERNAL_ERROR)
         self.assertEqual(out_xx.bug_status, BUG_INTERNAL_ERROR)
 
+        # Resource/cancel/unsupported/catalog errors MUST still report BUG_ERROR_MISMATCH
+        for bad_state, bad_msg in (
+            ("53200", "out of memory"),
+            ("57014", "canceling statement due to user request"),
+            ("0A000", "feature not supported"),
+            ("42703", "column does not exist"),
+        ):
+            h_bad = self._make_mock_harness(
+                pg_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+                yaap_res=SessionResult(ok=False, sqlstate=bad_state, error_msg=bad_msg),
+                explain_res=exp_yaap,
+            )
+            out_bad = h_bad.evaluate_statement(
+                sql_multi_err, analyze_sql_determinism(sql_multi_err), recover_on_crash=False
+            )
+            self.assertEqual(out_bad.category, BUG_ERROR_MISMATCH, bad_state)
+            self.assertEqual(out_bad.bug_status, BUG_ERROR_MISMATCH, bad_state)
+
         # current_query() and pg_advisory_* / pg_try_advisory_* are recognized as volatile
         for v_sql in (
             "SELECT pg_catalog.current_query()",
