@@ -7,6 +7,7 @@
 #include "mark_join_cleanup.hpp"
 #include "optimizer/logical/constant_null_folding.hpp"
 #include "optimizer/logical/filter_rewrite_utils.hpp"
+#include "optimizer/logical/logical_utils.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/rules/optimizer_core.hpp"
 
@@ -106,6 +107,36 @@ bool IsNonThrowingExpr(const Expression* e) noexcept {
         e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
 }
 
+bool IsProvablyAtMostOneRow(const LogicalOperator* op) {
+    const LogicalOperator* cur = op;
+    while (cur && (cur->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+                   cur->type == LogicalOperatorType::LOGICAL_FILTER ||
+                   cur->type == LogicalOperatorType::LOGICAL_ORDER)) {
+        cur = cur->children.empty() ? nullptr : cur->children[0].get();
+    }
+    if (!cur) {
+        return false;
+    }
+    if (cur->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+        return static_cast<const LogicalAggregate*>(cur)->groups.empty();
+    }
+    if (cur->type == LogicalOperatorType::LOGICAL_LIMIT) {
+        const auto* lim = static_cast<const LogicalLimit*>(cur);
+        if (lim->limit_with_ties) {
+            return false;
+        }
+        int64_t lv = -1;
+        return TryExtractConstNonNegInt64(lim->limit_count.get(), lv) && lv <= 1;
+    }
+    if (cur->type == LogicalOperatorType::LOGICAL_DUMMY) {
+        return true;
+    }
+    if (cur->type == LogicalOperatorType::LOGICAL_VALUES) {
+        return static_cast<const LogicalValues*>(cur)->rows.size() <= 1;
+    }
+    return false;
+}
+
 bool SubtreeIsNonThrowingForEmptyPrune(const LogicalOperator* op) {
     if (!op) {
         return true;
@@ -162,37 +193,18 @@ bool SubtreeIsNonThrowingForEmptyPrune(const LogicalOperator* op) {
             const auto* j = static_cast<const LogicalComparisonJoin*>(op);
             if (!all_safe(j->conditions)) return false;
             if (j->join_type == JOIN_SINGLE &&
-                (op->children.size() != 2 ||
-                 !op->children[1] ||
-                 op->children[1]->type != LogicalOperatorType::LOGICAL_LIMIT ||
-                 static_cast<const LogicalLimit*>(op->children[1].get())->limit_with_ties)) {
-                /* Only allow JOIN_SINGLE when provably <= 1 row (LIMIT 1 or scalar agg). */
-                const LogicalOperator* rhs = (op->children.size() == 2) ? op->children[1].get() : nullptr;
-                while (rhs && (rhs->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-                               rhs->type == LogicalOperatorType::LOGICAL_FILTER)) {
-                    rhs = rhs->children.empty() ? nullptr : rhs->children[0].get();
-                }
-                bool ok_single = false;
-                if (rhs && rhs->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
-                    static_cast<const LogicalAggregate*>(rhs)->groups.empty()) {
-                    ok_single = true;
-                } else if (rhs && rhs->type == LogicalOperatorType::LOGICAL_LIMIT &&
-                           !static_cast<const LogicalLimit*>(rhs)->limit_with_ties) {
-                    int64_t lv = -1;
-                    if (TryExtractConstNonNegInt64(
-                            static_cast<const LogicalLimit*>(rhs)->limit_count.get(), lv) &&
-                        lv <= 1) {
-                        ok_single = true;
-                    }
-                }
-                if (!ok_single) {
-                    return false;
-                }
+                (op->children.size() != 2 || !IsProvablyAtMostOneRow(op->children[1].get()))) {
+                return false;
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES: {
+            for (const auto& row : static_cast<const LogicalValues*>(op)->rows) {
+                if (!all_safe(row)) return false;
             }
             break;
         }
         case LogicalOperatorType::LOGICAL_DUMMY:
-        case LogicalOperatorType::LOGICAL_VALUES:
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
         case LogicalOperatorType::LOGICAL_DELIM_GET:
         case LogicalOperatorType::LOGICAL_CTE_REF:
@@ -311,132 +323,6 @@ void CollectExprBindings(const Expression* e, std::set<BindingKey>& out) {
             return;
         default:
             return;
-    }
-}
-
-void RewriteExprBindingsWithMap(Expression* e, const std::map<BindingKey, ColumnBinding>& rep) {
-    if (!e || rep.empty()) return;
-    switch (e->type) {
-        case ExpressionType::BOUND_COLUMN_REF: {
-            auto* cr = static_cast<BoundColumnRefExpression*>(e);
-            auto it = rep.find({cr->binding.table_index.index, cr->binding.column_index.index});
-            if (it != rep.end()) {
-                cr->binding = it->second;
-            }
-            return;
-        }
-        case ExpressionType::BOUND_FUNCTION: {
-            auto* fn = static_cast<BoundFunctionExpression*>(e);
-            for (auto& ch : fn->children) RewriteExprBindingsWithMap(ch.get(), rep);
-            RewriteExprBindingsWithMap(fn->filter_expr.get(), rep);
-            return;
-        }
-        case ExpressionType::BOUND_AGGREGATE: {
-            auto* agg = static_cast<BoundAggregateExpression*>(e);
-            for (auto& ch : agg->children) RewriteExprBindingsWithMap(ch.get(), rep);
-            RewriteExprBindingsWithMap(agg->filter_expr.get(), rep);
-            for (auto& ok : agg->order_by) RewriteExprBindingsWithMap(ok.expr.get(), rep);
-            for (auto& da : agg->direct_args) RewriteExprBindingsWithMap(da.get(), rep);
-            return;
-        }
-        case ExpressionType::BOUND_CONJUNCTION:
-            for (auto& ch : static_cast<BoundConjunctionExpression*>(e)->children) {
-                RewriteExprBindingsWithMap(ch.get(), rep);
-            }
-            return;
-        case ExpressionType::BOUND_CASE: {
-            auto* c = static_cast<BoundCaseExpression*>(e);
-            for (auto& chk : c->case_checks) {
-                RewriteExprBindingsWithMap(chk.when_expr.get(), rep);
-                RewriteExprBindingsWithMap(chk.then_expr.get(), rep);
-            }
-            RewriteExprBindingsWithMap(c->else_expr.get(), rep);
-            return;
-        }
-        case ExpressionType::BOUND_CAST:
-            RewriteExprBindingsWithMap(static_cast<BoundCastExpression*>(e)->child.get(), rep);
-            return;
-        default:
-            return;
-    }
-}
-
-void RewritePlanBindingsWithMap(LogicalOperator* op, const std::map<BindingKey, ColumnBinding>& rep) {
-    if (!op || rep.empty()) return;
-    switch (op->type) {
-        case LogicalOperatorType::LOGICAL_GET:
-            for (auto& e : static_cast<LogicalGet*>(op)->filters) RewriteExprBindingsWithMap(e.get(), rep);
-            break;
-        case LogicalOperatorType::LOGICAL_VALUES:
-            for (auto& r : static_cast<LogicalValues*>(op)->rows) {
-                for (auto& e : r) RewriteExprBindingsWithMap(e.get(), rep);
-            }
-            break;
-        case LogicalOperatorType::LOGICAL_FILTER:
-            for (auto& e : static_cast<LogicalFilter*>(op)->expressions) RewriteExprBindingsWithMap(e.get(), rep);
-            break;
-        case LogicalOperatorType::LOGICAL_PROJECTION:
-            for (auto& e : static_cast<LogicalProjection*>(op)->expressions) RewriteExprBindingsWithMap(e.get(), rep);
-            break;
-        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
-            auto* agg = static_cast<LogicalAggregate*>(op);
-            for (auto& e : agg->groups) RewriteExprBindingsWithMap(e.get(), rep);
-            for (auto& e : agg->expressions) RewriteExprBindingsWithMap(e.get(), rep);
-            break;
-        }
-        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
-            auto* j = static_cast<LogicalComparisonJoin*>(op);
-            for (auto& e : j->conditions) RewriteExprBindingsWithMap(e.get(), rep);
-            if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-                op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
-                auto* dj = static_cast<LogicalDependentJoin*>(op);
-                for (auto& cb : dj->correlated_columns) {
-                    auto it = rep.find({cb.table_index.index, cb.column_index.index});
-                    if (it != rep.end()) cb = it->second;
-                }
-            }
-            break;
-        }
-        case LogicalOperatorType::LOGICAL_ORDER:
-            for (auto& o : static_cast<LogicalOrder*>(op)->orders) RewriteExprBindingsWithMap(o.expression.get(), rep);
-            break;
-        case LogicalOperatorType::LOGICAL_DISTINCT:
-            for (auto& e : static_cast<LogicalDistinct*>(op)->expressions) RewriteExprBindingsWithMap(e.get(), rep);
-            break;
-        case LogicalOperatorType::LOGICAL_WINDOW: {
-            auto* win = static_cast<LogicalWindow*>(op);
-            for (auto& e : win->partitions) RewriteExprBindingsWithMap(e.get(), rep);
-            for (auto& o : win->orders) RewriteExprBindingsWithMap(o.expression.get(), rep);
-            for (auto& w : win->window_exprs) {
-                for (auto& a : w.args) RewriteExprBindingsWithMap(a.get(), rep);
-                RewriteExprBindingsWithMap(w.filter_expr.get(), rep);
-            }
-            break;
-        }
-        case LogicalOperatorType::LOGICAL_LIMIT: {
-            auto* lim = static_cast<LogicalLimit*>(op);
-            RewriteExprBindingsWithMap(lim->limit_count.get(), rep);
-            RewriteExprBindingsWithMap(lim->limit_offset.get(), rep);
-            break;
-        }
-        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-            RewriteExprBindingsWithMap(static_cast<LogicalExpandRows*>(op)->repeat_count.get(), rep);
-            break;
-        case LogicalOperatorType::LOGICAL_DELIM_GET: {
-            auto* dg = static_cast<LogicalDelimGet*>(op);
-            for (auto& cb : dg->outer_bindings) {
-                auto it = rep.find({cb.table_index.index, cb.column_index.index});
-                if (it != rep.end()) cb = it->second;
-            }
-            break;
-        }
-        default:
-            break;
-    }
-    for (auto& ch : op->children) {
-        RewritePlanBindingsWithMap(ch.get(), rep);
     }
 }
 
@@ -622,7 +508,9 @@ void HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator>& nod
                 HoistUncorrelatedSingleJoinsFromSpine(node->children[0], outer_tables, hoisted_singles);
                 std::set<size_t> forbidden = outer_tables;
                 decorrelate_detail::CollectExposedOutputTables(node->children[0].get(), forbidden);
-                if (!SubtreeReferencesAnyTableSet(node->children[1].get(), forbidden)) {
+                if (!SubtreeReferencesAnyTableSet(node->children[1].get(), forbidden) &&
+                    IsProvablyAtMostOneRow(node->children[1].get()) &&
+                    SubtreeIsNonThrowingForEmptyPrune(node->children[1].get())) {
                     auto left_child = std::move(node->children[0]);
                     auto single_shell = std::move(node);
                     node = std::move(left_child);
@@ -641,7 +529,9 @@ void HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator>& nod
     }
 }
 
-void StripSemiAntiMarkRedundantLimit(std::unique_ptr<LogicalOperator>& right_child, bool& changed) {
+void StripSemiAntiMarkRedundantLimit(std::unique_ptr<LogicalOperator>& right_child,
+                                     bool can_strip_positive_limit,
+                                     bool& changed) {
     std::unique_ptr<LogicalOperator>* slot = &right_child;
     while (*slot && (*slot)->type == LogicalOperatorType::LOGICAL_PROJECTION &&
            (*slot)->children.size() == 1) {
@@ -678,7 +568,8 @@ void StripSemiAntiMarkRedundantLimit(std::unique_ptr<LogicalOperator>& right_chi
     if (!TryExtractConstNonNegInt64(lim->limit_count.get(), cnt)) {
         return;
     }
-    if (cnt >= 1) {
+    if (cnt >= 1 && can_strip_positive_limit &&
+        SubtreeIsNonThrowingForEmptyPrune(lim->children[0].get())) {
         *slot = std::move(lim->children[0]);
         changed = true;
     } else if (cnt == 0) {
@@ -725,7 +616,7 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
     auto* join = static_cast<LogicalComparisonJoin*>(plan.get());
     if ((join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI || join->join_type == JOIN_MARK) &&
         !join->null_aware_mark) {
-        StripSemiAntiMarkRedundantLimit(plan->children[1], changed);
+        StripSemiAntiMarkRedundantLimit(plan->children[1], join->conditions.empty(), changed);
         if ((join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI) &&
             SubtreeIsStaticallyEmptyPreDecorrelate(plan->children[1].get()) &&
             SubtreeIsNonThrowingForEmptyPrune(plan->children[1].get())) {
@@ -843,6 +734,9 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
                 replacements[pkey] = target;
                 top_proj->expressions[p] = std::make_unique<BoundConstantExpression>(
                     core::Value::Null(cr->return_type));
+                if (p < top_proj->output_semantic_keys.size()) {
+                    top_proj->output_semantic_keys[p].clear();
+                }
                 changed = true;
             }
         }
@@ -850,7 +744,7 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
 
     if (!replacements.empty()) {
         for (auto& cond : join->conditions) {
-            RewriteExprBindingsWithMap(cond.get(), replacements);
+            RemapExpressionBindings(cond.get(), replacements);
         }
     }
 
@@ -1102,7 +996,7 @@ std::unique_ptr<LogicalOperator> PlannerNormalizer::Normalize(std::unique_ptr<Lo
         const std::set<size_t> empty_outer_tables;
         PrepareDependentJoinsForDecorrelation(plan, empty_outer_tables, lifted_replacements, iteration_changed);
         if (!lifted_replacements.empty()) {
-            RewritePlanBindingsWithMap(plan.get(), lifted_replacements);
+            RemapPlanColumnBindings(plan.get(), lifted_replacements);
             plan = remove_unused_columns.Optimize(std::move(plan));
         }
         RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);

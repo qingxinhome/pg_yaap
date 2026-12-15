@@ -824,11 +824,7 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 
 		YaapTraceScoped emit_scope(YaapTraceEventType::OUTPUT_EMIT, YaapTraceCategory::EXECUTION);
 		auto *store = ResolveTdc(ctx_.dsa, tdc_dp);
-		const bool cont = store != nullptr
-			? yaap::postgres::InvokePgKernelCall([&]() { return DrainOneSlot(store); })
-			: true;
-		if (!cont)
-		{
+		auto release_slot_on_error = [&]() {
 			if (store != nullptr)
 				ResetSlotTdc(store);
 			YaapLWLockAcquireTraced(&shared_payload_->mutex, LW_EXCLUSIVE, YaapTraceLockSite::OUTPUT_SINK);
@@ -836,9 +832,24 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 			SignalReceiverDoneLocked();
 			const bool wake = (shared_payload_->waiting_workers > 0);
 			LWLockRelease(&shared_payload_->mutex);
-
 			if (wake && queue_ != nullptr)
 				queue_->WakeRegisteredWorkers();
+		};
+		bool cont = true;
+		try
+		{
+			cont = store != nullptr
+				? yaap::postgres::InvokePgKernelCall([&]() { return DrainOneSlot(store); })
+				: true;
+		}
+		catch (...)
+		{
+			release_slot_on_error();
+			throw;
+		}
+		if (!cont)
+		{
+			release_slot_on_error();
 			return false;
 		}
 
@@ -848,14 +859,55 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 			store->heap_capacity > shared_payload_->default_heap_capacity;
 		if (oversized)
 		{
-			shrink_new_dp = TupleDataCollectionAllocate(
-				ctx_.dsa, kOutputRingSlotRowCapacity,
-				layout_->row_width, shared_payload_->default_heap_capacity);
+			try
+			{
+				shrink_new_dp = yaap::postgres::InvokePgKernelCall([&]() {
+					return TupleDataCollectionAllocate(
+						ctx_.dsa, kOutputRingSlotRowCapacity,
+						layout_->row_width, shared_payload_->default_heap_capacity);
+				});
+			}
+			catch (const yaap::postgres::PgKernelErrorException &e)
+			{
+				if (e.sqlerrcode() == ERRCODE_OUT_OF_MEMORY)
+				{
+					shrink_new_dp = InvalidDsaPointer;
+				}
+				else
+				{
+					release_slot_on_error();
+					throw;
+				}
+			}
+			catch (...)
+			{
+				release_slot_on_error();
+				throw;
+			}
 			if (DsaPointerIsValid(shrink_new_dp))
 			{
-				auto *fresh = ResolveTdc(ctx_.dsa, shrink_new_dp);
-				TupleDataCollectionInit(fresh, kOutputRingSlotRowCapacity,
-					layout_->row_width, layout_dp_, shared_payload_->default_heap_capacity);
+				try
+				{
+					yaap::postgres::InvokePgKernelCall([&]() {
+						auto *fresh = ResolveTdc(ctx_.dsa, shrink_new_dp);
+						TupleDataCollectionInit(fresh, kOutputRingSlotRowCapacity,
+							layout_->row_width, layout_dp_, shared_payload_->default_heap_capacity);
+					});
+				}
+				catch (...)
+				{
+					try
+					{
+						yaap::postgres::InvokePgKernelCall([&]() {
+							dsa_free(ctx_.dsa, shrink_new_dp);
+						});
+					}
+					catch (...)
+					{
+					}
+					release_slot_on_error();
+					throw;
+				}
 				shrink_old_dp = tdc_dp;
 			}
 			else
@@ -876,7 +928,11 @@ LeaderOutputSession::DrainReadyRingSlotsInternal()
 		LWLockRelease(&shared_payload_->mutex);
 
 		if (DsaPointerIsValid(shrink_old_dp))
-			dsa_free(ctx_.dsa, shrink_old_dp);
+		{
+			yaap::postgres::InvokePgKernelCall([&]() {
+				dsa_free(ctx_.dsa, shrink_old_dp);
+			});
+		}
 		if (wake && queue_ != nullptr)
 			queue_->WakeRegisteredWorkers();
 	}

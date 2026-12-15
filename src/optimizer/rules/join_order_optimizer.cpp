@@ -1061,7 +1061,7 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
 
         std::vector<std::unique_ptr<Expression>> step_conds;
         for (size_t fi = 0; fi < residual_filters.size(); ++fi) {
-            if (!residual_filters[fi]) continue;
+            if (!residual_filters[fi] || res_refs[fi].empty()) continue;
             bool all_cov = true;
             for (size_t t : res_refs[fi]) {
                 if (current_tables.count(t) == 0) { all_cov = false; break; }

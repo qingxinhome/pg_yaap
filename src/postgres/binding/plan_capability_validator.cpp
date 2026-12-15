@@ -488,21 +488,6 @@ VerifyPgProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 		return nullptr;
 	};
 
-	bool has_nonnull_const = false;
-	for (const auto &ch : fn.children)
-	{
-		if (const auto *c = unwrap_const(ch.get()))
-		{
-			if (!c->IsNull() && !(c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0))
-			{
-				has_nonnull_const = true;
-				break;
-			}
-		}
-	}
-	if (!has_nonnull_const)
-		return true;
-
 	PgFuncBindingPayload payload{};
 	std::memcpy(&payload, fn.bound_fn.host_payload.data(), sizeof(payload));
 	if (payload.func_oid == 0 || fn.children.size() != payload.n_args || fn.children.size() > 16)
@@ -516,6 +501,7 @@ VerifyPgProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 		int64_t i64 = 0;
 	};
 	ConstArgSpec specs[16]{};
+	bool has_const_int_or_bool = false;
 	for (size_t i = 0; i < fn.children.size(); ++i)
 	{
 		specs[i].oid = static_cast<Oid>(payload.arg_codecs[i].pg_type_oid);
@@ -537,15 +523,19 @@ VerifyPgProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 			{
 				specs[i].is_const = true;
 				specs[i].i64 = c->val.GetInt64();
+				has_const_int_or_bool = true;
 			}
 		}
 	}
+	if (!has_const_int_or_bool)
+		return true;
 
 	volatile bool ok = true;
 	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
 	MemoryContext volatile tmp_mcxt = nullptr;
 	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
 	ResourceOwner volatile tmp_resowner = nullptr;
+	ErrorData *volatile rethrow_edata = nullptr;
 	const size_t nargs = fn.children.size();
 	PG_TRY();
 	{
@@ -624,6 +614,14 @@ VerifyPgProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 	}
 	PG_CATCH();
 	{
+		const int errcode_val = geterrcode();
+		if (errcode_val == ERRCODE_QUERY_CANCELED ||
+			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
+			errcode_val == ERRCODE_OUT_OF_MEMORY)
+		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			rethrow_edata = CopyErrorData();
+		}
 		CurrentResourceOwner = saved_resowner;
 		MemoryContextSwitchTo(saved_mcxt);
 		FlushErrorState();
@@ -643,6 +641,8 @@ VerifyPgProsupportSimplify(const yaap::BoundFunctionExpression &fn)
 		ok = false;
 	}
 	PG_END_TRY();
+	if (rethrow_edata != nullptr)
+		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
 	return ok;
 }
 

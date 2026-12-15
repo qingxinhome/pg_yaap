@@ -808,6 +808,12 @@ def _is_timeout_error(sqlstate: str, msg: str) -> bool:
     return "canceling statement due to statement timeout" in msg.lower()
 
 
+def _is_valid_eval_order_error_sqlstate(sqlstate: str) -> bool:
+    return bool(sqlstate) and (
+        sqlstate.startswith(("22", "21")) or sqlstate in {"42601", "42804", "42846"}
+    )
+
+
 def _classify_psycopg_error(
     is_interface_error: bool,
     conn_closed: bool,
@@ -1892,17 +1898,15 @@ class SqlsmithHarness:
                     and len(yaap_res.sqlstate) >= 2
                     and pg_res.sqlstate[:2] == yaap_res.sqlstate[:2]
                 )
-                # Both engines rejected the query with non-YAAP-internal runtime/type/syntax
-                # errors (and neither side is a privilege-check mismatch 42501); vectorized
-                # column/batch evaluation order legitimately surfaces a different first error
-                # (e.g. 22008 make_date vs 42601 daterange flags) on multi-error inputs.
+                # Both engines rejected the query with non-YAAP-internal data, cardinality,
+                # or syntax/cast/datatype mismatch errors; vectorized column/batch evaluation
+                # order legitimately surfaces a different first error (e.g. 22008 make_date vs
+                # 42601 daterange flags) on multi-error inputs, while OOM/cancel/feature/catalog
+                # errors MUST still surface as mismatches.
                 both_valid_data_errors = (
-                    bool(pg_res.sqlstate)
-                    and bool(yaap_res.sqlstate)
-                    and not yaap_res.sqlstate.startswith("XX")
+                    _is_valid_eval_order_error_sqlstate(pg_res.sqlstate)
+                    and _is_valid_eval_order_error_sqlstate(yaap_res.sqlstate)
                     and "yaap" not in yaap_res.error_msg.lower()
-                    and pg_res.sqlstate != "42501"
-                    and yaap_res.sqlstate != "42501"
                 )
                 if same_state or both_valid_data_errors:
                     return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)

@@ -63,16 +63,34 @@ bool MayTriggerProsupportOnConstArg(const BoundFunctionExpression* fn) {
     if (!fn || !fn->bound_fn.IsValid() || !fn->bound_fn.properties.has_support_fn) {
         return false;
     }
+    auto unwrap_const = [](const Expression* e) -> const BoundConstantExpression* {
+        while (e && e->type == ExpressionType::BOUND_CAST) {
+            const auto& cast = static_cast<const BoundCastExpression&>(*e);
+            if (cast.bound_fn.IsNative() &&
+                (cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastReinterpret ||
+                 (cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastIntToInt &&
+                  cast.child &&
+                  cast.child->return_type.StoragePhysicalType() <= cast.return_type.StoragePhysicalType()))) {
+                e = cast.child.get();
+            } else {
+                break;
+            }
+        }
+        if (e && e->type == ExpressionType::BOUND_CONSTANT) {
+            return static_cast<const BoundConstantExpression*>(e);
+        }
+        return nullptr;
+    };
     /* SupportRequestSimplify hooks (e.g. interval_support, numeric_support,
      * varchar_support) validate non-null constant arguments such as typmods at
      * plan time. Preserve the call for VerifyPgProsupportSimplify whenever any
      * non-null constant argument is present; when all arguments are variables,
      * expressions, or NULL constants, prosupport performs no typmod rejection. */
     for (const auto& ch : fn->children) {
-        if (!ch || ch->type != ExpressionType::BOUND_CONSTANT) {
+        const auto* c = unwrap_const(ch.get());
+        if (!c) {
             continue;
         }
-        const auto* c = static_cast<const BoundConstantExpression*>(ch.get());
         if (!IsParamConstant(c) && !c->IsNull() &&
             (c->return_type.IsIntegral() || c->return_type.id == core::LogicalTypeId::BOOLEAN)) {
             return true;
