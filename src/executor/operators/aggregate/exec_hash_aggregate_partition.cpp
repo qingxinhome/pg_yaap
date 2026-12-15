@@ -1067,11 +1067,15 @@ EnsureHashAggGlobalSegmentResident(ExecCtx &ctx,
 				}
 			}
 			if (!freed)
+			{
+				ctx.PollLeaderWork();
 				pg_usleep(200L);
+			}
 			continue;
 		}
 		if (after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING))
 		{
+			ctx.PollLeaderWork();
 			pg_usleep(100L);
 			continue;
 		}

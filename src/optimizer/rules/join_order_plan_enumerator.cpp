@@ -491,8 +491,11 @@ bool JoinOrderPlanEnumerator::SolveJoinOrderApproximately() {
                         if (!fptr) {
                             continue;
                         }
-                        if ((fptr->left_set.mask & active[i]) != 0 &&
-                            (fptr->left_set.mask & active[j]) != 0) {
+                        const uint64_t fmask = IsSemiOrAntiJoinType(fptr->join_type)
+                            ? fptr->left_set.mask
+                            : (fptr->left_set.mask | fptr->right_set.mask);
+                        if ((fmask & active[i]) != 0 &&
+                            (fmask & active[j]) != 0) {
                             shares_hyperedge = true;
                             break;
                         }

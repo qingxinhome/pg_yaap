@@ -4,6 +4,7 @@
 #include "optimizer/logical/logical_utils.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <utility>
 
@@ -37,6 +38,7 @@ void CollectExpressionBindings(Expression *expression, std::set<BindingKey> &out
             for (auto &child : function->children) {
                 CollectExpressionBindings(child.get(), out);
             }
+            CollectExpressionBindings(function->filter_expr.get(), out);
             return;
         }
         case ExpressionType::BOUND_AGGREGATE: {
@@ -97,6 +99,94 @@ void CollectExpressionListBindings(const std::vector<std::unique_ptr<T>> &expres
 void CollectOrderBindings(const std::vector<OrderByNode> &orders, std::set<BindingKey> &out) {
     for (const auto &order : orders) {
         CollectExpressionBindings(order.expression.get(), out);
+    }
+}
+
+void CollectSubtreeExpressionBindings(const LogicalOperator *op, std::set<BindingKey> &out) {
+    if (!op) {
+        return;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            CollectExpressionListBindings(static_cast<const LogicalGet *>(op)->filters, out);
+            break;
+        case LogicalOperatorType::LOGICAL_VALUES:
+            for (const auto &row : static_cast<const LogicalValues *>(op)->rows) {
+                CollectExpressionListBindings(row, out);
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_FILTER:
+            CollectExpressionListBindings(static_cast<const LogicalFilter *>(op)->expressions, out);
+            break;
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            CollectExpressionListBindings(static_cast<const LogicalProjection *>(op)->expressions, out);
+            break;
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            const auto *agg = static_cast<const LogicalAggregate *>(op);
+            CollectExpressionListBindings(agg->groups, out);
+            CollectExpressionListBindings(agg->expressions, out);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+            CollectExpressionListBindings(static_cast<const LogicalComparisonJoin *>(op)->conditions, out);
+            break;
+        case LogicalOperatorType::LOGICAL_ORDER:
+            CollectOrderBindings(static_cast<const LogicalOrder *>(op)->orders, out);
+            break;
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            CollectExpressionListBindings(static_cast<const LogicalDistinct *>(op)->expressions, out);
+            break;
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            const auto *win = static_cast<const LogicalWindow *>(op);
+            CollectExpressionListBindings(win->partitions, out);
+            CollectOrderBindings(win->orders, out);
+            for (const auto &wexpr : win->window_exprs) {
+                CollectExpressionListBindings(wexpr.args, out);
+                CollectExpressionBindings(wexpr.filter_expr.get(), out);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto *lim = static_cast<const LogicalLimit *>(op);
+            CollectExpressionBindings(lim->limit_count.get(), out);
+            CollectExpressionBindings(lim->limit_offset.get(), out);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            CollectExpressionBindings(static_cast<const LogicalExpandRows *>(op)->repeat_count.get(), out);
+            break;
+        case LogicalOperatorType::LOGICAL_DELIM_GET:
+            for (const auto &b : static_cast<const LogicalDelimGet *>(op)->outer_bindings) {
+                AddBinding(b, out);
+            }
+            for (const auto &b : static_cast<const LogicalDelimGet *>(op)->correlated_columns) {
+                AddBinding(b, out);
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+            for (const auto &b : static_cast<const LogicalMaterializedCTE *>(op)->output_bindings) {
+                AddBinding(b, out);
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            const auto *rec = static_cast<const LogicalRecursiveCTE *>(op);
+            for (const auto &b : rec->output_bindings) AddBinding(b, out);
+            for (const auto &b : rec->recursive_output_bindings) AddBinding(b, out);
+            break;
+        }
+        default:
+            break;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+        op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+        for (const auto &b : static_cast<const LogicalDependentJoin *>(op)->correlated_columns) {
+            AddBinding(b, out);
+        }
+    }
+    for (const auto &ch : op->children) {
+        CollectSubtreeExpressionBindings(ch.get(), out);
     }
 }
 
@@ -284,7 +374,18 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             }
 
             AddBindingsForTables(required, left_tables, left_required);
-            AddBindingsForTables(required, right_tables, right_required);
+            bool right_outputs_exposed = true;
+            if (op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+                const auto &join_meta = static_cast<const LogicalComparisonJoin &>(op);
+                if (join_meta.join_type == JOIN_SEMI ||
+                    join_meta.join_type == JOIN_ANTI ||
+                    join_meta.join_type == JOIN_MARK) {
+                    right_outputs_exposed = false;
+                }
+            }
+            if (right_outputs_exposed) {
+                AddBindingsForTables(required, right_tables, right_required);
+            }
 
             if (op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
                 auto &join = static_cast<LogicalComparisonJoin &>(op);
@@ -304,11 +405,13 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
                 op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
                 auto &join = static_cast<LogicalComparisonJoin &>(op);
-                CollectExpressionListBindings(join.conditions, left_required);
-                AddBindingsForTables(left_required, right_tables, right_required);
-                AddBindingsForTables(right_required, left_tables, left_required);
-                if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-                    op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+                std::set<BindingKey> cond_bindings;
+                CollectExpressionListBindings(join.conditions, cond_bindings);
+                AddBindingsForTables(cond_bindings, left_tables, left_required);
+                AddBindingsForTables(cond_bindings, right_tables, right_required);
+                if ((op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                     op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+                    !join.dependent) {
                     auto &dependent = static_cast<LogicalDependentJoin &>(op);
                     for (const auto &binding : dependent.correlated_columns) {
                         AddBinding(binding, left_required);
@@ -316,8 +419,31 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 }
             }
 
-            PruneRequiredColumns(op.children[0], left_required, false);
+            /* Prune the inner child first so any dead outer column references in
+             * unused LATERAL/EXISTS targetList expressions are eliminated before
+             * determining which outer columns are still required from children[0]. */
             PruneRequiredColumns(op.children[1], right_required, false);
+            if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
+                (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+                 static_cast<const LogicalComparisonJoin &>(op).dependent)) {
+                std::set<BindingKey> surviving_right_refs;
+                CollectSubtreeExpressionBindings(op.children[1].get(), surviving_right_refs);
+                AddBindingsForTables(surviving_right_refs, left_tables, left_required);
+                if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
+                    static_cast<LogicalComparisonJoin &>(op).dependent) {
+                    auto &dependent = static_cast<LogicalDependentJoin &>(op);
+                    dependent.correlated_columns.erase(
+                        std::remove_if(dependent.correlated_columns.begin(),
+                                       dependent.correlated_columns.end(),
+                                       [&](const ColumnBinding &b) {
+                                           return left_tables.count(b.table_index.index) > 0 &&
+                                                  !ContainsBinding(left_required, b);
+                                       }),
+                        dependent.correlated_columns.end());
+                }
+            }
+            PruneRequiredColumns(op.children[0], left_required, false);
             return;
         }
         case LogicalOperatorType::LOGICAL_ORDER: {
@@ -345,10 +471,62 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             if (op.children.empty()) {
                 return;
             }
+            auto &window = static_cast<LogicalWindow &>(op);
+            if (!all_outputs_required && op.children[0]) {
+                bool any_win_output_used = false;
+                for (size_t i = 0; i < window.window_exprs.size(); ++i) {
+                    if (ContainsBinding(required, ColumnBinding{window.table_index, ProjectionIndex{i}})) {
+                        any_win_output_used = true;
+                        break;
+                    }
+                }
+                if (!any_win_output_used) {
+                    auto is_safe_expr = [](const Expression *e) {
+                        return core::IsGuaranteedNonThrowingExpr(
+                            e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
+                    };
+                    bool safe_to_drop = true;
+                    for (const auto &p : window.partitions) {
+                        if (!is_safe_expr(p.get())) { safe_to_drop = false; break; }
+                    }
+                    for (const auto &o : window.orders) {
+                        if (!is_safe_expr(o.expression.get())) { safe_to_drop = false; break; }
+                    }
+                    for (const auto &we : window.window_exprs) {
+                        if (!safe_to_drop) break;
+                        const bool kind_safe =
+                            we.kind == WindowFunctionKind::ROW_NUMBER ||
+                            we.kind == WindowFunctionKind::RANK ||
+                            we.kind == WindowFunctionKind::DENSE_RANK ||
+                            we.kind == WindowFunctionKind::PERCENT_RANK ||
+                            we.kind == WindowFunctionKind::CUME_DIST ||
+                            we.kind == WindowFunctionKind::COUNT ||
+                            we.kind == WindowFunctionKind::COUNT_STAR ||
+                            we.kind == WindowFunctionKind::MIN ||
+                            we.kind == WindowFunctionKind::MAX ||
+                            we.kind == WindowFunctionKind::FIRST_VALUE ||
+                            we.kind == WindowFunctionKind::LAST_VALUE ||
+                            we.kind == WindowFunctionKind::LAG ||
+                            we.kind == WindowFunctionKind::LEAD;
+                        if (!kind_safe || !is_safe_expr(we.filter_expr.get())) {
+                            safe_to_drop = false;
+                            break;
+                        }
+                        for (const auto &a : we.args) {
+                            if (!is_safe_expr(a.get())) { safe_to_drop = false; break; }
+                        }
+                    }
+                    if (safe_to_drop) {
+                        auto kept_child = std::move(op.children[0]);
+                        op_ptr = std::move(kept_child);
+                        PruneRequiredColumns(op_ptr, required, false);
+                        return;
+                    }
+                }
+            }
             std::set<BindingKey> child_required;
             const std::set<size_t> child_tables = OutputTablesOf(op.children[0].get());
             AddBindingsForTables(required, child_tables, child_required);
-            auto &window = static_cast<LogicalWindow &>(op);
             CollectExpressionListBindings(window.partitions, child_required);
             CollectOrderBindings(window.orders, child_required);
             for (const auto &wexpr : window.window_exprs) {
@@ -400,6 +578,272 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
     }
 }
 
+void RemapExprBindings(Expression *e, const std::map<BindingKey, ColumnBinding> &rep) {
+    if (!e || rep.empty()) {
+        return;
+    }
+    switch (e->type) {
+        case ExpressionType::BOUND_COLUMN_REF: {
+            auto *cr = static_cast<BoundColumnRefExpression *>(e);
+            auto it = rep.find(ToBindingKey(cr->binding));
+            if (it != rep.end()) {
+                cr->binding = it->second;
+            }
+            return;
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            auto *fn = static_cast<BoundFunctionExpression *>(e);
+            for (auto &ch : fn->children) RemapExprBindings(ch.get(), rep);
+            RemapExprBindings(fn->filter_expr.get(), rep);
+            return;
+        }
+        case ExpressionType::BOUND_AGGREGATE: {
+            auto *agg = static_cast<BoundAggregateExpression *>(e);
+            for (auto &ch : agg->children) RemapExprBindings(ch.get(), rep);
+            RemapExprBindings(agg->filter_expr.get(), rep);
+            for (auto &ok : agg->order_by) RemapExprBindings(ok.expr.get(), rep);
+            for (auto &da : agg->direct_args) RemapExprBindings(da.get(), rep);
+            return;
+        }
+        case ExpressionType::BOUND_CONJUNCTION:
+            for (auto &ch : static_cast<BoundConjunctionExpression *>(e)->children) {
+                RemapExprBindings(ch.get(), rep);
+            }
+            return;
+        case ExpressionType::BOUND_SUBQUERY: {
+            auto *sq = static_cast<BoundSubqueryExpression *>(e);
+            for (auto &ch : sq->children) RemapExprBindings(ch.get(), rep);
+            return;
+        }
+        case ExpressionType::BOUND_CASE: {
+            auto *c = static_cast<BoundCaseExpression *>(e);
+            for (auto &chk : c->case_checks) {
+                RemapExprBindings(chk.when_expr.get(), rep);
+                RemapExprBindings(chk.then_expr.get(), rep);
+            }
+            RemapExprBindings(c->else_expr.get(), rep);
+            return;
+        }
+        case ExpressionType::BOUND_CAST:
+            RemapExprBindings(static_cast<BoundCastExpression *>(e)->child.get(), rep);
+            return;
+        default:
+            return;
+    }
+}
+
+void RemapPlanBindings(LogicalOperator *op, const std::map<BindingKey, ColumnBinding> &rep) {
+    if (!op || rep.empty()) {
+        return;
+    }
+    auto remap_cb = [&](ColumnBinding &cb) {
+        auto it = rep.find(ToBindingKey(cb));
+        if (it != rep.end()) {
+            cb = it->second;
+        }
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            for (auto &e : static_cast<LogicalGet *>(op)->filters) RemapExprBindings(e.get(), rep);
+            break;
+        case LogicalOperatorType::LOGICAL_VALUES:
+            for (auto &r : static_cast<LogicalValues *>(op)->rows) {
+                for (auto &e : r) RemapExprBindings(e.get(), rep);
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_FILTER:
+            for (auto &e : static_cast<LogicalFilter *>(op)->expressions) RemapExprBindings(e.get(), rep);
+            break;
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            for (auto &e : static_cast<LogicalProjection *>(op)->expressions) RemapExprBindings(e.get(), rep);
+            break;
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            auto *agg = static_cast<LogicalAggregate *>(op);
+            for (auto &e : agg->groups) RemapExprBindings(e.get(), rep);
+            for (auto &e : agg->expressions) RemapExprBindings(e.get(), rep);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            auto *j = static_cast<LogicalComparisonJoin *>(op);
+            for (auto &e : j->conditions) RemapExprBindings(e.get(), rep);
+            if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+                for (auto &cb : static_cast<LogicalDependentJoin *>(op)->correlated_columns) remap_cb(cb);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_ORDER:
+            for (auto &o : static_cast<LogicalOrder *>(op)->orders) RemapExprBindings(o.expression.get(), rep);
+            break;
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            for (auto &e : static_cast<LogicalDistinct *>(op)->expressions) RemapExprBindings(e.get(), rep);
+            break;
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            auto *win = static_cast<LogicalWindow *>(op);
+            for (auto &e : win->partitions) RemapExprBindings(e.get(), rep);
+            for (auto &o : win->orders) RemapExprBindings(o.expression.get(), rep);
+            for (auto &w : win->window_exprs) {
+                for (auto &a : w.args) RemapExprBindings(a.get(), rep);
+                RemapExprBindings(w.filter_expr.get(), rep);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            auto *lim = static_cast<LogicalLimit *>(op);
+            RemapExprBindings(lim->limit_count.get(), rep);
+            RemapExprBindings(lim->limit_offset.get(), rep);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            RemapExprBindings(static_cast<LogicalExpandRows *>(op)->repeat_count.get(), rep);
+            break;
+        case LogicalOperatorType::LOGICAL_DELIM_GET: {
+            auto *dg = static_cast<LogicalDelimGet *>(op);
+            for (auto &cb : dg->outer_bindings) remap_cb(cb);
+            for (auto &cb : dg->correlated_columns) remap_cb(cb);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+            for (auto &cb : static_cast<LogicalMaterializedCTE *>(op)->output_bindings) remap_cb(cb);
+            break;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+            auto *rec = static_cast<LogicalRecursiveCTE *>(op);
+            for (auto &cb : rec->output_bindings) remap_cb(cb);
+            for (auto &cb : rec->recursive_output_bindings) remap_cb(cb);
+            break;
+        }
+        default:
+            break;
+    }
+    for (auto &ch : op->children) {
+        RemapPlanBindings(ch.get(), rep);
+    }
+}
+
+void CompactDeadProjectionColumns(LogicalOperator *op,
+                                  bool positional_outputs,
+                                  const std::set<BindingKey> &all_refs,
+                                  std::map<BindingKey, ColumnBinding> &remapped) {
+    if (!op) {
+        return;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            auto *proj = static_cast<LogicalProjection *>(op);
+            if (!positional_outputs && proj->expressions.size() > 1) {
+                const size_t n = proj->expressions.size();
+                std::vector<size_t> kept_indices;
+                kept_indices.reserve(n);
+                for (size_t idx = 0; idx < n; ++idx) {
+                    const bool is_ref = all_refs.count({proj->table_index.index, idx}) > 0;
+                    const bool must_preserve =
+                        proj->preserve_throwing_expressions &&
+                        (proj->pinned_expression_indices.count(idx) > 0 ||
+                         !core::IsGuaranteedNonThrowingExpr(
+                             proj->expressions[idx].get(),
+                             /*allow_window_ref=*/true,
+                             /*allow_single_table_i16_sum_i64=*/false));
+                    if (is_ref || must_preserve) {
+                        kept_indices.push_back(idx);
+                    }
+                }
+                if (kept_indices.empty()) {
+                    kept_indices.push_back(0);
+                    proj->expressions[0] = std::make_unique<BoundConstantExpression>(
+                        core::Value::Null(core::LogicalType::Integer()));
+                }
+                if (kept_indices.size() < n) {
+                    const bool sync_names = (proj->output_names.size() == n);
+                    const bool sync_keys = (proj->output_semantic_keys.size() == n);
+                    std::vector<std::unique_ptr<Expression>> new_exprs;
+                    std::vector<std::string> new_names;
+                    std::vector<std::string> new_keys;
+                    std::set<size_t> new_pinned;
+                    new_exprs.reserve(kept_indices.size());
+                    if (sync_names) new_names.reserve(kept_indices.size());
+                    if (sync_keys) new_keys.reserve(kept_indices.size());
+
+                    for (size_t new_idx = 0; new_idx < kept_indices.size(); ++new_idx) {
+                        const size_t old_idx = kept_indices[new_idx];
+                        new_exprs.push_back(std::move(proj->expressions[old_idx]));
+                        if (sync_names) new_names.push_back(std::move(proj->output_names[old_idx]));
+                        if (sync_keys) new_keys.push_back(std::move(proj->output_semantic_keys[old_idx]));
+                        if (proj->pinned_expression_indices.count(old_idx) > 0) {
+                            new_pinned.insert(new_idx);
+                        }
+                        if (new_idx != old_idx) {
+                            remapped[{proj->table_index.index, old_idx}] =
+                                ColumnBinding{proj->table_index, ProjectionIndex{new_idx}};
+                        }
+                    }
+                    proj->expressions = std::move(new_exprs);
+                    if (sync_names) proj->output_names = std::move(new_names);
+                    if (sync_keys) proj->output_semantic_keys = std::move(new_keys);
+                    proj->pinned_expression_indices = std::move(new_pinned);
+                }
+            }
+            for (auto &ch : op->children) {
+                CompactDeadProjectionColumns(ch.get(), false, all_refs, remapped);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_FILTER:
+        case LogicalOperatorType::LOGICAL_ORDER:
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_WINDOW:
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            for (auto &ch : op->children) {
+                CompactDeadProjectionColumns(ch.get(), positional_outputs, all_refs, remapped);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_DISTINCT: {
+            const bool child_pos =
+                positional_outputs || static_cast<const LogicalDistinct *>(op)->expressions.empty();
+            for (auto &ch : op->children) {
+                CompactDeadProjectionColumns(ch.get(), child_pos, all_refs, remapped);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+            for (auto &ch : op->children) {
+                CompactDeadProjectionColumns(ch.get(), false, all_refs, remapped);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto *j = static_cast<const LogicalComparisonJoin *>(op);
+            const bool right_hidden =
+                (j->join_type == JOIN_SEMI || j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK);
+            for (size_t c = 0; c < op->children.size(); ++c) {
+                const bool child_pos = (c == 1 && right_hidden) ? false : positional_outputs;
+                CompactDeadProjectionColumns(op->children[c].get(), child_pos, all_refs, remapped);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+            for (size_t c = 0; c < op->children.size(); ++c) {
+                const bool child_pos = (c == 0) ? false : positional_outputs;
+                CompactDeadProjectionColumns(op->children[c].get(), child_pos, all_refs, remapped);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+            for (size_t c = 0; c < op->children.size(); ++c) {
+                const bool child_pos = (c < 2) ? true : positional_outputs;
+                CompactDeadProjectionColumns(op->children[c].get(), child_pos, all_refs, remapped);
+            }
+            return;
+        default:
+            for (auto &ch : op->children) {
+                CompactDeadProjectionColumns(ch.get(), true, all_refs, remapped);
+            }
+            return;
+    }
+}
+
 } // namespace
 
 OptimizerPass RemoveUnusedColumns::Pass() const {
@@ -411,6 +855,13 @@ std::unique_ptr<LogicalOperator> RemoveUnusedColumns::Optimize(std::unique_ptr<L
         return nullptr;
     }
     PruneRequiredColumns(plan, {}, true);
+    std::set<BindingKey> all_refs;
+    CollectSubtreeExpressionBindings(plan.get(), all_refs);
+    std::map<BindingKey, ColumnBinding> remapped;
+    CompactDeadProjectionColumns(plan.get(), /*positional_outputs=*/true, all_refs, remapped);
+    if (!remapped.empty()) {
+        RemapPlanBindings(plan.get(), remapped);
+    }
 	return plan;
 }
 

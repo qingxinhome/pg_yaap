@@ -2619,6 +2619,174 @@ GRANT EXECUTE ON FUNCTION {SCHEMA}.yaap_acl_eq(int4, int4) TO {unpriv_role};
         )
 
 
+def test_sqlsmith_architectural_remediation_20261214():
+    # 1. RangeJoin initial row-store capacity cap (> 16,384 build rows) + 0-key INNER vectorized residual.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE arch_rj_probe (id int, v int);
+INSERT INTO arch_rj_probe SELECT g, g * 10 FROM generate_series(1, 25) g;
+CREATE TABLE arch_rj_build (id int, v int, pad text);
+INSERT INTO arch_rj_build SELECT g, g, repeat('r', 48) FROM generate_series(1, 18000) g;
+ANALYZE arch_rj_probe;
+ANALYZE arch_rj_build;
+""")
+    assert_parity(
+        'arch20261214_range_join_large_build_tdc_cap',
+        'SELECT count(*), min(b.id), max(b.id) '
+        'FROM arch_rj_probe p JOIN arch_rj_build b ON b.v <= p.v;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+
+    # 2. PlanCapabilityValidator 128-bit statistical aggregate boundary & unbounded NUMERIC exp/factorial fallback.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE arch_num_boundary (id int, big_d numeric(30, 4), small_d numeric(8, 2), ext_d18 numeric(18, 3));
+INSERT INTO arch_num_boundary VALUES
+  (1, 100000000000000000000.1234, 12.50, -999999999999999.999),
+  (2, 200000000000000000000.5678, 25.00,  999999999999999.999),
+  (3, 300000000000000000000.9012, 37.50,                0.000),
+  (4, 100000000000000000000.1234, 12.50,               -0.001),
+  (5, 200000000000000000000.5678, 25.00,              123.456);
+ANALYZE arch_num_boundary;
+""")
+    assert_parity(
+        'arch20261214_var_pop_overflow_128bit_fallback',
+        'SELECT round(var_pop(big_d), 4), round(var_samp(big_d), 4), round(stddev_pop(big_d), 4) '
+        'FROM arch_num_boundary;',
+        expect_yaap=False,
+    )
+    assert_parity(
+        'arch20261214_var_pop_fits_128bit_stays_yaap',
+        'SELECT round(var_pop(small_d), 6), round(stddev_samp(small_d), 6), '
+        '(var_pop(ext_d18) > 399990000000000000000000000000::numeric AND '
+        ' var_pop(ext_d18) < 400010000000000000000000000000::numeric), '
+        '(var_samp(ext_d18) FILTER (WHERE id <= 2) > 1999900000000000000000000000000::numeric AND '
+        ' var_samp(ext_d18) FILTER (WHERE id <= 2) < 2000100000000000000000000000000::numeric) '
+        'FROM arch_num_boundary;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'arch20261214_unbounded_numeric_exp_factorial_fallback',
+        'SELECT exp(2::numeric), factorial(25::bigint);',
+        expect_yaap=False,
+    )
+
+    # 3. Folded-out SubLink permission check parity (unprivileged role on pg_catalog.pg_subscription under WHERE FALSE).
+    sub_role = f'yaap_fold_sublink_unpriv_{os.getpid()}'
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP ROLE IF EXISTS {sub_role};
+CREATE ROLE {sub_role} NOLOGIN;
+GRANT USAGE ON SCHEMA {SCHEMA} TO {sub_role};
+GRANT SELECT ON arch_num_boundary TO {sub_role};
+""")
+    assert_parity(
+        'arch20261214_folded_dead_sublink_pg_subscription_acl',
+        'SELECT id FROM arch_num_boundary '
+        'WHERE (1 = 0) AND EXISTS (SELECT 1 FROM pg_catalog.pg_subscription) ORDER BY id;',
+        expect_yaap=True,
+        extra_setup=f'SET ROLE {sub_role};\n',
+        workers_list=(1, 2),
+    )
+
+    # 4. PostgreSQL prosupport plan-time typmod validation vs WHERE strict-NULL comparison folding.
+    for qname, qsql, err_sub in (
+        (
+            'arch20261214_prosupport_interval_const_typmod_propagated',
+            'SELECT pg_catalog.interval(make_interval(days => sub.id), sub.bad_tm) '
+            'FROM (SELECT id, 40 AS bad_tm FROM arch_num_boundary WHERE FALSE) sub;',
+            'interval typmod',
+        ),
+        (
+            'arch20261214_stable_const_error_in_empty_scan_delegated',
+            'SELECT id FROM arch_num_boundary '
+            'WHERE id < 0 AND pg_catalog.to_timestamp(\'not_a_year\', \'YYYY\') IS NOT NULL;',
+            'invalid value "not_" for "YYYY"',
+        ),
+        (
+            'arch20261214_const_range_flags_error_under_where_null',
+            'SELECT pg_catalog.int8range(NULL, NULL, NULL) WHERE NULL;',
+            'range constructor flags argument must not be null',
+        ),
+    ):
+        pg_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
+        if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
+            raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
+        assert_error(
+            qname,
+            qsql,
+            err_sub,
+            expect_yaap=None,
+            workers_list=(1, 2),
+        )
+    assert_parity(
+        'arch20261214_strict_null_cmp_with_variable_interval_typmod',
+        'SELECT id FROM (VALUES (0), (1), (2)) v(id) '
+        'WHERE pg_catalog.interval(\'1 day\'::interval, v.id) <= NULL::interval;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'arch20261214_strict_null_regex_prosupport_fold_exists',
+        'SELECT id FROM arch_num_boundary r0 '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM arch_rj_probe r1 '
+        '  WHERE CASE WHEN (CAST(NULL AS name) ~* CAST(NULL AS text) OR r0.id IS NULL) '
+        '             THEN CAST(NULL AS xid) ELSE CAST(NULL AS xid) END '
+        '        <> pg_catalog.xid(CAST(NULL AS xid8))'
+        ');',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 5. Bind-time COALESCE short-circuit after non-null constant.
+    assert_parity(
+        'arch20261214_coalesce_non_null_const_short_circuits_dead_tail',
+        'SELECT id, COALESCE(\'fixed\', (1 / 0)::text, pg_catalog.to_timestamp(\'bad\', \'YYYY\')::text) '
+        'FROM arch_num_boundary ORDER BY id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 6. LATERAL (... LIMIT k) dead wide-column projection compaction + leader_participation OutputRing drain under soft_limit=1.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE arch_win_left (id int, grp int, payload text);
+INSERT INTO arch_win_left
+SELECT g, g % 16, 'p_' || lpad((g % 50)::text, 4, '0') || repeat('w', 64)
+FROM generate_series(1, 320) g;
+CREATE TABLE arch_win_right (id int, grp int, payload text);
+INSERT INTO arch_win_right
+SELECT g, g % 16, 'p_' || lpad((g % 50)::text, 4, '0') || repeat('w', 64)
+FROM generate_series(1, 320) g;
+ANALYZE arch_win_left;
+ANALYZE arch_win_right;
+""")
+    assert_parity(
+        'arch20261214_lateral_limit_dead_cols_window_leader_ring_drain',
+        'SELECT count(*), min(w0), max(w0) FROM ('
+        '  SELECT max(sub.keep_v) OVER (PARTITION BY sub.c_const ORDER BY r0.grp, r0.id) AS w0 '
+        '  FROM arch_win_left r0, '
+        '  LATERAL ('
+        '    SELECT r0.grp AS dead0, r0.payload AS dead1, r1.payload AS dead2, '
+        '           r0.id AS dead3, r1.grp AS keep_v, 74 AS c_const, '
+        '           (SELECT max(id) FROM arch_num_boundary) AS dead_sq '
+        '    FROM arch_win_right r1 '
+        '    WHERE (CAST(NULL AS text) >= r0.payload) OR (r1.payload <= r0.payload) '
+        '    LIMIT 45'
+        '  ) sub'
+        ') q;',
+        expect_yaap=True,
+        extra_setup=(
+            'SET pg_yaap.leader_participation = on;\n'
+            'SET pg_yaap.memory_limit = 64;\n'
+            'SET pg_yaap.memory_soft_limit = 1;\n'
+        ),
+        workers_list=(1, 4),
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -2655,6 +2823,7 @@ def main():
         test_review_findings()
         test_fuzz_mask_spill_null_fixes()
         test_nightly_sqlsmith_20261214_fixes()
+        test_sqlsmith_architectural_remediation_20261214()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

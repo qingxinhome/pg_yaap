@@ -218,6 +218,7 @@ AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 			ereport(ERROR, (errmsg("pg_yaap: materialize segment in unexpected state %u", state)));
 		}
 		CHECK_FOR_INTERRUPTS();
+		ctx.PollLeaderWork();
 		pg_usleep(100L);
 	}
 	ereport(ERROR, (errmsg("pg_yaap: materialize segment read lease failed")));

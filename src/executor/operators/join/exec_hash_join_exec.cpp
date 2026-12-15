@@ -84,6 +84,7 @@ ReleaseSegmentedHashJoinChain(ExecCtx &ctx, dsa_pointer desc_dp,
 			CHECK_FOR_INTERRUPTS();
 			if (!discard_resident || ++attempts >= 100000)
 				ereport(ERROR, (errmsg("pg_yaap: hash join segmented chain retire failed")));
+			ctx.PollLeaderWork();
 			pg_usleep(kHashJoinSegmentWaitPollUs);
 		}
 		dp = next;
@@ -1543,6 +1544,78 @@ ExecHashJoin::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Opera
 			}
 		}
 		return OperatorResultType::NEED_MORE_INPUT;
+	}
+
+	if (batch == nullptr && !partitioned_build &&
+		join_mode == HashJoinMatchMode::SINGLE &&
+		probe_layout->column_count == 0 &&
+		build_key_layout->column_count == 0 &&
+		!has_join_filter &&
+		in_logical > 0)
+	{
+		const uint32_t total_build_rows = payload->segmented_build
+			? payload->segmented_row_count
+			: (build_keys != nullptr ? pg_atomic_read_u32(&build_keys->row_count) : 0u);
+		if (total_build_rows > 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_CARDINALITY_VIOLATION),
+					 errmsg("more than one row returned by a subquery used as an expression")));
+		if (total_build_rows == 1)
+		{
+			InitializeHashJoinOutputState(ctx, *this, op_state, join_mode);
+			out.reset();
+			const bool needs_build_row = (build_row_layout->column_count > 0);
+			auto emit_single_row_batch = [&](const TupleDataCollection *b_tdc, const uint8_t *b_row) {
+				uint16_t probe_rows_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const uint8_t *build_rows_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const TupleDataCollection *build_tdcs_buf[PIPELINE_DEFAULT_CHUNK_SIZE];
+				for (uint16_t i = 0; i < in_logical; ++i)
+				{
+					probe_rows_buf[i] = in.physical_row(i);
+					build_rows_buf[i] = b_row;
+					build_tdcs_buf[i] = b_tdc;
+				}
+				CopyRowsByResolvedMappingBatch(in,
+					probe_rows_buf,
+					build_tdcs_buf,
+					build_rows_buf,
+					op_state.fast_probe.resolved_output_columns.data(),
+					op_state.fast_probe.output_column_count,
+					out,
+					0,
+					in_logical);
+				out.count = in_logical;
+			};
+			if (payload->segmented_build)
+			{
+				HashJoinReadWindow window(ctx, payload->segment_arena_dp);
+				PG_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+				{
+					yaap::postgres::InvokeWithCppToPgBridge([&]() {
+						TupleDataCollection *resolved_store = nullptr;
+						const uint8_t *b_row = needs_build_row
+							? AcquireSegmentedHashJoinRowFromRefs(ctx, payload,
+								selected_row_refs_dp, 0, &window, false, &resolved_store, true)
+							: nullptr;
+						if (needs_build_row && b_row == nullptr)
+							ereport(ERROR, (errmsg("pg_yaap: hash join segmented payload row unavailable")));
+						emit_single_row_batch(resolved_store, b_row);
+					});
+				}
+				PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
+				window.Release();
+			}
+			else
+			{
+				const uint8_t *b_row = needs_build_row
+					? TupleDataCollectionGetRowConst(build_rows, 0)
+					: nullptr;
+				emit_single_row_batch(build_rows, b_row);
+			}
+			op_state.cursor.current_input_drained = true;
+			op_state.initialized = true;
+			return OperatorResultType::HAVE_MORE_OUTPUT;
+		}
 	}
 
 	const uint32_t *bucket_heads = partitioned_build || batch != nullptr ? nullptr :

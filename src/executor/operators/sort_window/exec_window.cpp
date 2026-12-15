@@ -231,6 +231,7 @@ AcquireWindowSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
 		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (PipelineCancelRequested(ctx))
 			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: window segment reload canceled");
+		ctx.PollLeaderWork();
 		pg_usleep(200L);
 	}
 	YAAP_ERROR("pg_yaap: window segment reload timed out");
@@ -3272,10 +3273,10 @@ ExecWindow::GetGlobalSinkState(ExecCtx &ctx)
 	state->use_local_topk = (state->rank_limit > 0 &&
 		state->n_window_funcs == 1 &&
 		state->window_funcs != nullptr &&
-		state->n_order_keys > 0 &&
 		(state->window_funcs[0].kind == WindowFuncKind::ROW_NUMBER ||
-		 state->window_funcs[0].kind == WindowFuncKind::RANK ||
-		 state->window_funcs[0].kind == WindowFuncKind::DENSE_RANK));
+		 (state->n_order_keys > 0 &&
+		  (state->window_funcs[0].kind == WindowFuncKind::RANK ||
+		   state->window_funcs[0].kind == WindowFuncKind::DENSE_RANK))));
 
 	dsa_pointer payload_dp = DsaPointerIsValid(shared_payload_dp_)
 		? shared_payload_dp_ : LoadSharedPayloadFromDescriptor(this);
@@ -3550,6 +3551,7 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				if (PipelineCancelRequested(ctx))
 					return SourceResultType::FINISHED;
+				ctx.PollLeaderWork();
 				pg_usleep(500L);
 			}
 

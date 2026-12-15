@@ -74,6 +74,16 @@ struct ExecCtx {
 	uint32_t       task_index = UINT32_MAX;
 	/* Resolved once per epoch in Leader and Workers from PipelineSharedControl. */
 	yaap::core::RuntimeParamTableView runtime_params{};
+	/* Optional leader-only callback invoked during blocking operator polls
+	 * (e.g. segment reload/retire or window pinner-admission waits) so the
+	 * participating leader drains OutputRing and unblocks workers holding pins. */
+	void         (*poll_leader_hook)(void *arg) = nullptr;
+	void          *poll_leader_arg = nullptr;
+
+	inline void PollLeaderWork() const {
+		if (poll_leader_hook != nullptr)
+			poll_leader_hook(poll_leader_arg);
+	}
 };
 
 }

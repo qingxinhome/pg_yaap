@@ -210,6 +210,7 @@ AcquireCrossProductSegmentRead(ExecCtx &ctx,
 			ereport(ERROR, (errmsg("pg_yaap: cross product segment in unexpected state %u", state)));
 		}
 		CHECK_FOR_INTERRUPTS();
+		ctx.PollLeaderWork();
 		pg_usleep(100L);
 	}
 	ereport(ERROR, (errmsg("pg_yaap: cross product segment read lease failed")));
@@ -400,8 +401,8 @@ ExecCrossProduct::InitializeSharedSinkState(ExecCtx &ctx)
 	LWLockInitialize(&payload->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
 	payload->local_build_registry_dp = dsa_allocate0(ctx.dsa,
 		static_cast<size_t>(payload->local_state_slot_count) * sizeof(CrossProductLocalBuildRegistryEntry));
-	const uint32_t global_row_capacity = std::min<uint32_t>(
-		std::max<uint32_t>(1024u, max_rows_), kInitialCrossProductRows);
+	const uint32_t global_row_capacity =
+		TupleDataCollectionInitialRowCapacity(max_rows_, 1u, kInitialCrossProductRows);
 	InitCrossProductGlobalSegment(ctx, payload, right_payload_layout_dp_,
 		right_layout, global_row_capacity);
 	if (!payload->segment_backed)
@@ -469,10 +470,8 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	}
 
 	const uint32_t local_slot_count = std::max<uint32_t>(1, global.payload->local_state_slot_count);
-	const uint64_t per_slot =
-		(static_cast<uint64_t>(max_rows_) + local_slot_count - 1u) / local_slot_count;
-	const uint32_t local_row_capacity = static_cast<uint32_t>(
-		std::min<uint64_t>(std::max<uint64_t>(1024u, per_slot), kInitialCrossProductRows));
+	const uint32_t local_row_capacity =
+		TupleDataCollectionInitialRowCapacity(max_rows_, local_slot_count, kInitialCrossProductRows);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_layout,
 		local_row_capacity);
 	state->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,

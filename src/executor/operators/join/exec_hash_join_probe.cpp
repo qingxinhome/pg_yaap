@@ -294,6 +294,7 @@ void Acquire(ExecCtx &ctx, ExecHashJoin &join, dsa_pointer arena,
 					continue;
 			}
 		}
+		ctx.PollLeaderWork();
 		pg_usleep(100L);
 	}
 	elog(ERROR, "pg_yaap: paired hash join could not acquire segment %u", segment->segment_id);
@@ -305,6 +306,7 @@ void Retire(ExecCtx &ctx, dsa_pointer arena, const buffer::YaapSegmentHandle &ha
 		if (buffer::YaapSharedSegmentRetire(ctx.dsa, Budget(ctx), arena, handle, true)) return;
 		if (PipelineCancelRequested(ctx))
 			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("pg_yaap: probe retirement canceled")));
+		ctx.PollLeaderWork();
 		pg_usleep(100L);
 	}
 	elog(ERROR, "pg_yaap: probe partition retirement failed");

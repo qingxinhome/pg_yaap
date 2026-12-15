@@ -133,6 +133,20 @@ uint32_t TupleDataCollectionGrowHeapCapacity(const TupleDataLayout *layout,
 	                                          const TupleDataCollection *old_tdc,
 	                                          uint32_t new_row_capacity,
 	                                          uint32_t required_heap_bytes);
+static constexpr uint32_t kTdcMaxInitialOperatorRows = 16384u;
+
+inline uint32_t
+TupleDataCollectionInitialRowCapacity(uint32_t max_rows,
+	                                  uint32_t slot_count = 1u,
+	                                  uint32_t max_initial_rows = kTdcMaxInitialOperatorRows) noexcept
+{
+	const uint32_t slots = slot_count > 0 ? slot_count : 1u;
+	const uint32_t cap = max_initial_rows >= 1024u ? max_initial_rows : 1024u;
+	const uint64_t per_slot = (static_cast<uint64_t>(max_rows) + slots - 1u) / slots;
+	const uint64_t bounded = per_slot < 1024u ? 1024u : (per_slot > cap ? cap : per_slot);
+	return static_cast<uint32_t>(bounded);
+}
+
 uint32_t TupleDataCollectionClampRowCapacity(uint32_t proposed_row_capacity,
 	                                        uint32_t row_width,
 	                                        uint32_t required_heap_bytes,

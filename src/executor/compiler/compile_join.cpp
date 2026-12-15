@@ -1062,7 +1062,11 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	std::vector<HashJoinFilterInputDesc> filter_inputs;
 	yaap::core::ExprProgram join_filter_program;
 	std::vector<Expression *> deferred_post_join_filters;
-	if (!TryBuildJoinFilterProgram(residuals,
+	const bool prefer_vectorized_post_filter =
+		(join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER &&
+		 left_keys.empty() && right_keys.empty() && !residuals.empty());
+	if (prefer_vectorized_post_filter ||
+		!TryBuildJoinFilterProgram(residuals,
 								   probe_outputs, probe_cols, probe_schema,
 								   build_outputs, build_cols, build_schema,
 								   lctx.runtime_resolver,

@@ -23,6 +23,8 @@
 #include "nodes/params.h"
 #include "nodes/primnodes.h"
 #include "nodes/readfuncs.h"
+#include "optimizer/clauses.h"
+#include "optimizer/optimizer.h"
 #include "optimizer/planner.h"
 #include "parser/parsetree.h"
 #include "parser/scansup.h"
@@ -34,7 +36,9 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -1952,16 +1956,98 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 	if (IsA(node, Query))
 	{
 		Query	   *query = (Query *) node;
-		List	   *saved_rteperminfos = ctx->current_rteperminfos;
-		int			saved_level = ctx->query_level;
-		bool		stop;
+		Query	   * volatile walk_query = query;
+		List	   * volatile saved_rteperminfos = ctx->current_rteperminfos;
+		volatile int saved_level = ctx->query_level;
+		MemoryContext volatile saved_cxt = CurrentMemoryContext;
+		MemoryContext volatile tmp_cxt = NULL;
+		ResourceOwner volatile saved_resowner = CurrentResourceOwner;
+		ResourceOwner volatile tmp_resowner = NULL;
+		volatile bool stop = false;
 
-		ctx->current_rteperminfos = query->rteperminfos;
+		/*
+		 * Match PostgreSQL's planner order (preprocess_expression ->
+		 * eval_const_expressions before SS_process_sublinks): if a SubLink sits
+		 * inside a dead expression branch or strict-NULL call (e.g.
+		 * `(SELECT ... FROM pg_subscription) ~* NULL`), PostgreSQL folds the
+		 * SubLink away before flattening its rangetable/permInfos.  RangeTblEntry
+		 * items in query->rtable itself are preserved untouched.
+		 */
+		if (query->hasSubLinks)
+		{
+			PG_TRY();
+			{
+				Query *qcopy;
+
+				tmp_cxt = AllocSetContextCreate(saved_cxt,
+												"yaap_perm_sublink_fold",
+												ALLOCSET_SMALL_SIZES);
+				tmp_resowner = ResourceOwnerCreate(saved_resowner,
+												   "yaap_perm_sublink_fold");
+				CurrentResourceOwner = tmp_resowner;
+				MemoryContextSwitchTo(tmp_cxt);
+				qcopy = copyObject(query);
+				qcopy->targetList = (List *) eval_const_expressions(NULL, (Node *) qcopy->targetList);
+				if (qcopy->jointree != NULL)
+					qcopy->jointree = (FromExpr *) eval_const_expressions(NULL, (Node *) qcopy->jointree);
+				if (qcopy->havingQual != NULL)
+					qcopy->havingQual = eval_const_expressions(NULL, qcopy->havingQual);
+				if (qcopy->limitOffset != NULL)
+					qcopy->limitOffset = eval_const_expressions(NULL, qcopy->limitOffset);
+				if (qcopy->limitCount != NULL)
+					qcopy->limitCount = eval_const_expressions(NULL, qcopy->limitCount);
+				MemoryContextSwitchTo(saved_cxt);
+				CurrentResourceOwner = saved_resowner;
+				ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+				ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+				ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+				ResourceOwnerDelete(tmp_resowner);
+				tmp_resowner = NULL;
+				walk_query = qcopy;
+			}
+			PG_CATCH();
+			{
+				CurrentResourceOwner = saved_resowner;
+				MemoryContextSwitchTo(saved_cxt);
+				FlushErrorState();
+				if (tmp_resowner != NULL)
+				{
+					ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+					ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+					ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+					ResourceOwnerDelete(tmp_resowner);
+					tmp_resowner = NULL;
+				}
+				if (tmp_cxt != NULL)
+				{
+					MemoryContextDelete(tmp_cxt);
+					tmp_cxt = NULL;
+				}
+				walk_query = query;
+			}
+			PG_END_TRY();
+		}
+
+		ctx->current_rteperminfos = walk_query->rteperminfos;
 		ctx->query_level++;
-		stop = query_tree_walker(query, pg_yaap_flatten_permissions_walker, context,
-								 QTW_EXAMINE_RTES_BEFORE);
+		PG_TRY();
+		{
+			stop = query_tree_walker(walk_query, pg_yaap_flatten_permissions_walker, context,
+									 QTW_EXAMINE_RTES_BEFORE);
+		}
+		PG_CATCH();
+		{
+			ctx->current_rteperminfos = saved_rteperminfos;
+			ctx->query_level = saved_level;
+			if (tmp_cxt != NULL)
+				MemoryContextDelete(tmp_cxt);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 		ctx->current_rteperminfos = saved_rteperminfos;
 		ctx->query_level = saved_level;
+		if (tmp_cxt != NULL)
+			MemoryContextDelete(tmp_cxt);
 		return stop;
 	}
 	if (IsA(node, RangeTblEntry))

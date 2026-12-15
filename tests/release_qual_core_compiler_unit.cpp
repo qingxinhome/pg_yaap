@@ -33,9 +33,11 @@
 #include "expression/expression.hpp"
 #include "functions/function_registry.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
+#include "optimizer/logical/constant_null_folding.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
 #include "optimizer/planner/decorrelate_dependent_join.hpp"
+#include "optimizer/planner/planner_normalizer.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "rules/optimizer_core.hpp"
 #include "types/decimal.hpp"
@@ -2145,9 +2147,14 @@ TestSqlsmithBugfixRegressions()
 		const auto *l_inner = static_cast<const yaap::LogicalProjection *>(opt_plan->children[0].get());
 		assert(l_inner->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 		if (preserve)
+		{
+			assert(l_inner->expressions.size() == 2);
 			assert(l_inner->expressions[1]->type == yaap::ExpressionType::BOUND_FUNCTION);
+		}
 		else
-			assert(l_inner->expressions[1]->type == yaap::ExpressionType::BOUND_CONSTANT);
+		{
+			assert(l_inner->expressions.size() == 1);
+		}
 
 		yaap::PhysicalPlanGenerator ppg;
 		auto phys = ppg.Plan(*opt_plan);
@@ -2507,6 +2514,320 @@ TestSqlsmithBugfixRegressions()
 	}
 }
 
+static void
+TestSqlsmithArchitecturalRemediation20261214()
+{
+	static_assert(yaap::core::ComputeVarianceDecimalScale(0, 0, false) == 16,
+				  "integer variance keeps 16 fractional digits");
+	static_assert(yaap::core::ComputeVarianceDecimalScale(10, 2, true) == 16,
+				  "DECIMAL(10,2) variance keeps 16 fractional digits (2*8 + 16 <= 37)");
+	static_assert(yaap::core::ComputeVarianceDecimalScale(18, 3, true) == 7,
+				  "DECIMAL(18,3) variance clamps scale to 7 so 2*15 + 7 == 37 fits 128-bit bank");
+
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 9000u + tid, name);
+		g->estimated_cardinality = 256;
+		for (size_t c = 0; c < ncols; ++c)
+		{
+			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
+			g->output_types.push_back(yaap::ColumnTypeInfo{LogicalType::Integer()});
+			g->projected_columns.push_back(yaap::ProjectionIndex{c});
+		}
+		return g;
+	};
+
+	/* 1. Shared constant/NULL folding:
+	 *    - Top-level filter truth context normalizes strict comparison vs NULL into Boolean(false);
+	 *    - All-NULL-branch non-throwing CASE folds to Const(NULL), whereas throwing WHEN is preserved;
+	 *    - has_support_fn with non-null constant arg is preserved, while NULL-only args fold to NULL. */
+	{
+		std::unique_ptr<yaap::Expression> cmp_null = yaap::MakeBoundComparison(
+			"<=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"t1", "c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer())));
+		yaap::FoldConstantNullExpr(cmp_null, /*in_filter_truth_context=*/true);
+		assert(cmp_null != nullptr && cmp_null->type == yaap::ExpressionType::BOUND_CONSTANT);
+		const auto *cmp_c = static_cast<const yaap::BoundConstantExpression *>(cmp_null.get());
+		assert(!cmp_c->IsNull() && cmp_c->val.HasInt64() && cmp_c->val.GetInt64() == 0);
+
+		/* Non-throwing CASE WHEN c0 = 1 THEN NULL ELSE NULL END -> Const(NULL) */
+		auto safe_case = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Integer());
+		auto eq_cmp = yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"t1", "c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+		eq_cmp->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "=",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+		safe_case->case_checks.push_back(yaap::CaseCheck{
+			std::move(eq_cmp),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer()))});
+		safe_case->else_expr = std::make_unique<yaap::BoundConstantExpression>(
+			Value::Null(LogicalType::Integer()));
+		std::unique_ptr<yaap::Expression> safe_case_ptr = std::move(safe_case);
+		yaap::FoldConstantNullExpr(safe_case_ptr, /*in_filter_truth_context=*/false);
+		assert(safe_case_ptr->type == yaap::ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const yaap::BoundConstantExpression *>(safe_case_ptr.get())->IsNull());
+
+		/* Throwing WHEN (1 / c0 > 0) must NOT fold away */
+		auto throw_div = std::make_unique<yaap::BoundFunctionExpression>("/");
+		throw_div->return_type = LogicalType::Integer();
+		throw_div->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		throw_div->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+		throw_div->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"t1", "c0", LogicalType::Integer()));
+		auto throw_when = yaap::MakeBoundComparison(
+			">", std::move(throw_div),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
+		auto throw_case = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Integer());
+		throw_case->case_checks.push_back(yaap::CaseCheck{
+			std::move(throw_when),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer()))});
+		throw_case->else_expr = std::make_unique<yaap::BoundConstantExpression>(
+			Value::Null(LogicalType::Integer()));
+		std::unique_ptr<yaap::Expression> throw_case_ptr = std::move(throw_case);
+		yaap::FoldConstantNullExpr(throw_case_ptr, /*in_filter_truth_context=*/false);
+		assert(throw_case_ptr->type == yaap::ExpressionType::BOUND_CASE);
+
+		/* has_support_fn preservation vs NULL-only folding */
+		BoundFunction support_fn;
+		support_fn.provider = FunctionProviderKind::HOST_ADAPTER;
+		support_fn.host_payload = {1};
+		support_fn.signature.name = "interval_scale";
+		support_fn.signature.arg_types = {LogicalType::Varchar(), LogicalType::Integer()};
+		support_fn.signature.return_type = LogicalType::Varchar();
+		support_fn.properties.deterministic = true;
+		support_fn.properties.default_null_behavior = true;
+		support_fn.properties.has_support_fn = true;
+
+		auto fn_with_const = std::make_unique<yaap::BoundFunctionExpression>("interval");
+		fn_with_const->return_type = LogicalType::Varchar();
+		fn_with_const->bound_fn = support_fn;
+		fn_with_const->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Varchar())));
+		fn_with_const->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(40, "40")));
+		std::unique_ptr<yaap::Expression> fn_const_ptr = std::move(fn_with_const);
+		yaap::FoldConstantNullExpr(fn_const_ptr, /*in_filter_truth_context=*/false);
+		assert(fn_const_ptr->type == yaap::ExpressionType::BOUND_FUNCTION);
+
+		auto fn_all_null = std::make_unique<yaap::BoundFunctionExpression>("icregexeq");
+		fn_all_null->return_type = LogicalType::Boolean();
+		fn_all_null->bound_fn = support_fn;
+		fn_all_null->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Varchar())));
+		fn_all_null->children.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Varchar())));
+		std::unique_ptr<yaap::Expression> fn_null_ptr = std::move(fn_all_null);
+		yaap::FoldConstantNullExpr(fn_null_ptr, /*in_filter_truth_context=*/false);
+		assert(fn_null_ptr->type == yaap::ExpressionType::BOUND_CONSTANT);
+		assert(static_cast<const yaap::BoundConstantExpression *>(fn_null_ptr.get())->IsNull());
+	}
+
+	/* 2. RemoveUnusedColumns:
+	 *    - Eliminates dead non-throwing LogicalWindow whose window bindings are unused;
+	 *    - Compacts dead columns out of non-positional LogicalProjection and remaps bindings. */
+	{
+		auto g = make_int_get(1, "base_w", 3);
+		auto sub_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{2});
+		for (size_t c = 0; c < 3; ++c)
+		{
+			sub_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{c}},
+				"base_w", "c" + std::to_string(c), LogicalType::Integer()));
+			sub_proj->output_names.push_back("p" + std::to_string(c));
+		}
+		sub_proj->children.push_back(std::move(g));
+
+		/* Live window referencing sub_proj col 2, topped by dead window (table 4) */
+		auto live_win = std::make_unique<yaap::LogicalWindow>(yaap::TableIndex{3});
+		live_win->function_names.push_back("row_number");
+		live_win->output_names.push_back("rn_live");
+		yaap::WindowExprNode we_live;
+		we_live.function_name = "row_number";
+		we_live.kind = yaap::WindowFunctionKind::ROW_NUMBER;
+		we_live.return_type = LogicalType::Bigint();
+		live_win->window_exprs.push_back(std::move(we_live));
+		live_win->partitions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{2}},
+			"sub_proj", "p2", LogicalType::Integer()));
+		live_win->children.push_back(std::move(sub_proj));
+
+		auto dead_win = std::make_unique<yaap::LogicalWindow>(yaap::TableIndex{4});
+		dead_win->function_names.push_back("row_number");
+		dead_win->output_names.push_back("rn_dead");
+		yaap::WindowExprNode we_dead;
+		we_dead.function_name = "row_number";
+		we_dead.kind = yaap::WindowFunctionKind::ROW_NUMBER;
+		we_dead.return_type = LogicalType::Bigint();
+		dead_win->window_exprs.push_back(std::move(we_dead));
+		dead_win->children.push_back(std::move(live_win));
+
+		/* Root projection keeps 2 positional outputs: sub_proj.p2 and live_win.rn_live */
+		auto root_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{5});
+		root_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{2}},
+			"sub_proj", "p2", LogicalType::Integer()));
+		root_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
+			"live_win", "rn_live", LogicalType::Bigint()));
+		root_proj->output_names = {"out_p2", "out_rn"};
+		root_proj->children.push_back(std::move(dead_win));
+
+		yaap::RemoveUnusedColumns ruc;
+		auto out = ruc.Optimize(std::move(root_proj));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
+		const auto *out_root = static_cast<const yaap::LogicalProjection *>(out.get());
+		assert(out_root->expressions.size() == 2);
+		/* dead_win (table 4) must be eliminated, leaving live_win (table 3) directly below root_proj */
+		assert(out_root->children[0]->type == yaap::LogicalOperatorType::LOGICAL_WINDOW);
+		const auto *out_win = static_cast<const yaap::LogicalWindow *>(out_root->children[0].get());
+		assert(out_win->table_index.index == 3);
+		/* sub_proj (table 2) must be compacted from 3 columns down to 1 column (new index 0) */
+		const auto *out_sub = static_cast<const yaap::LogicalProjection *>(out_win->children[0].get());
+		assert(out_sub->expressions.size() == 1);
+		const auto *remapped_root_cr =
+			static_cast<const yaap::BoundColumnRefExpression *>(out_root->expressions[0].get());
+		assert(remapped_root_cr->binding.table_index.index == 2);
+		assert(remapped_root_cr->binding.column_index.index == 0);
+		const auto *remapped_win_cr =
+			static_cast<const yaap::BoundColumnRefExpression *>(out_win->partitions[0].get());
+		assert(remapped_win_cr->binding.table_index.index == 2);
+		assert(remapped_win_cr->binding.column_index.index == 0);
+	}
+
+	/* 3. PlannerNormalizer pre-decorrelation convergence:
+	 *    - Hoists outer-only filter & uncorrelated JOIN_SINGLE out of LATERAL (JOIN_INNER),
+	 *      lifts outer pass-through projection columns, and converts directly into CrossProduct;
+	 *    - Strips redundant LIMIT from JOIN_SEMI (EXISTS). */
+	{
+		auto outer_g = make_int_get(1, "outer_l", 2);
+		auto inner_g = make_int_get(2, "inner_r", 1);
+		auto scalar_g = make_int_get(3, "scalar_s", 1);
+		auto scalar_lim = std::make_unique<yaap::LogicalLimit>();
+		scalar_lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(1, "1"));
+		scalar_lim->children.push_back(std::move(scalar_g));
+
+		/* Inner filter only references outer_l.c0 */
+		auto outer_only_cmp = yaap::MakeBoundComparison(
+			">",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"outer_l", "c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(10, "10")));
+		outer_only_cmp->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, ">",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+		auto inner_flt = std::make_unique<yaap::LogicalFilter>();
+		inner_flt->expressions.push_back(std::move(outer_only_cmp));
+		inner_flt->children.push_back(std::move(inner_g));
+
+		auto inner_sj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE);
+		inner_sj->children.push_back(std::move(inner_flt));
+		inner_sj->children.push_back(std::move(scalar_lim));
+
+		/* Inner projection outputs: [outer_l.c1, scalar_s.c0, inner_r.c0] */
+		auto inner_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{4});
+		inner_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+			"outer_l", "c1", LogicalType::Integer()));
+		inner_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
+			"scalar_s", "c0", LogicalType::Integer()));
+		inner_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"inner_r", "c0", LogicalType::Integer()));
+		inner_proj->output_names = {"o_c1", "s_c0", "i_c0"};
+		inner_proj->children.push_back(std::move(inner_sj));
+
+		auto inner_lim = std::make_unique<yaap::LogicalLimit>();
+		inner_lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(20, "20"));
+		inner_lim->children.push_back(std::move(inner_proj));
+
+		auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_INNER);
+		dep->dependent = true;
+		dep->correlated_columns.push_back(yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}});
+		dep->correlated_columns.push_back(yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}});
+		dep->children.push_back(std::move(outer_g));
+		dep->children.push_back(std::move(inner_lim));
+
+		/* Also wrap a SEMI join with redundant LIMIT 5 above dep */
+		auto semi_rhs = make_int_get(5, "exists_t", 1);
+		auto semi_lim = std::make_unique<yaap::LogicalLimit>();
+		semi_lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(5, "5"));
+		semi_lim->children.push_back(std::move(semi_rhs));
+		auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+		semi->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{4}, yaap::ProjectionIndex{2}},
+				"inner_proj", "i_c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{5}, yaap::ProjectionIndex{0}},
+				"exists_t", "c0", LogicalType::Integer())));
+		semi->children.push_back(std::move(dep));
+		semi->children.push_back(std::move(semi_lim));
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{6});
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{4}, yaap::ProjectionIndex{0}},
+			"inner_proj", "o_c1", LogicalType::Integer()));
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{4}, yaap::ProjectionIndex{1}},
+			"inner_proj", "s_c0", LogicalType::Integer()));
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{4}, yaap::ProjectionIndex{2}},
+			"inner_proj", "i_c0", LogicalType::Integer()));
+		top_proj->output_names = {"r0", "r1", "r2"};
+		top_proj->children.push_back(std::move(semi));
+
+		yaap::PlannerNormalizer normalizer;
+		auto norm = normalizer.Normalize(std::move(top_proj));
+		assert(norm != nullptr);
+
+		bool has_dep_join = false;
+		bool has_delim_get = false;
+		bool has_window = false;
+		bool has_cross_product = false;
+		bool semi_has_limit = false;
+		std::vector<const yaap::LogicalOperator *> stack{norm.get()};
+		while (!stack.empty())
+		{
+			const auto *cur = stack.back();
+			stack.pop_back();
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
+				has_dep_join = true;
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_DELIM_GET)
+				has_delim_get = true;
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_WINDOW)
+				has_window = true;
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
+				has_cross_product = true;
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+				static_cast<const yaap::LogicalComparisonJoin *>(cur)->join_type == yaap::JOIN_SEMI &&
+				cur->children.size() == 2 &&
+				cur->children[1]->type == yaap::LogicalOperatorType::LOGICAL_LIMIT)
+				semi_has_limit = true;
+			for (const auto &ch : cur->children)
+				stack.push_back(ch.get());
+		}
+		assert(!has_dep_join);
+		assert(!has_delim_get);
+		assert(!has_window);
+		assert(has_cross_product);
+		assert(!semi_has_limit);
+	}
+}
+
 }  // namespace
 
 int
@@ -2520,6 +2841,7 @@ main()
 	TestKernelReviewOptimizerFixes();
 	TestCrossScaleDecimalComparisonNoOverflowAndSliceCapacity();
 	TestSqlsmithBugfixRegressions();
+	TestSqlsmithArchitecturalRemediation20261214();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

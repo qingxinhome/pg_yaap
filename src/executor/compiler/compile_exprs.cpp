@@ -666,11 +666,22 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 			out.kind = TdcAggKind::VAR_POP;
 		out.input_numeric_scale = (compiled.type.id == LogicalTypeId::DECIMAL)
 			? compiled.type.scale : int16_t{0};
-		const bool is_dec_in = (compiled.type.id == yaap::core::LogicalTypeId::DECIMAL);
-		out.numeric_scale = static_cast<int16_t>(yaap::core::ComputeAvgDecimalScale(
-			is_dec_in ? static_cast<int>(compiled.type.precision) : 0,
-			static_cast<int>(out.input_numeric_scale),
-			is_dec_in));
+		if (agg->return_type.id == yaap::core::LogicalTypeId::DECIMAL)
+		{
+			out.numeric_scale = static_cast<int16_t>(agg->return_type.scale);
+		}
+		else
+		{
+			const bool is_dec_in = (compiled.type.id == yaap::core::LogicalTypeId::DECIMAL);
+			const int in_prec = is_dec_in ? static_cast<int>(compiled.type.precision) : 0;
+			const int8_t stat_scale =
+				(agg->bound_agg.IsVarSamp() || agg->bound_agg.IsVarPop())
+					? yaap::core::ComputeVarianceDecimalScale(
+						  in_prec, static_cast<int>(out.input_numeric_scale), is_dec_in)
+					: yaap::core::ComputeAvgDecimalScale(
+						  in_prec, static_cast<int>(out.input_numeric_scale), is_dec_in);
+			out.numeric_scale = static_cast<int16_t>(stat_scale);
+		}
 		out.out_type = LogicalType::Decimal(38, static_cast<int8_t>(out.numeric_scale));
 		out.output_phys = PhysicalType::INT128;
 		return true;

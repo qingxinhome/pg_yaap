@@ -26,6 +26,23 @@ ComputeAvgDecimalScale(int in_prec, int in_scale, bool is_decimal_input) noexcep
 	return static_cast<int8_t>((safe_scale < 18) ? safe_scale : 18);
 }
 
+inline constexpr int8_t
+ComputeVarianceDecimalScale(int in_prec, int in_scale, bool is_decimal_input) noexcept
+{
+	if (!is_decimal_input)
+		return 16;
+	if (in_scale > 18)
+		return static_cast<int8_t>(in_scale);
+	const int in_int = (in_prec > in_scale) ? (in_prec - in_scale) : 0;
+	const int two_int = 2 * in_int;
+	const int min_scale = (2 * in_scale < 6) ? 6 : ((2 * in_scale < 16) ? (2 * in_scale) : 16);
+	const int desired = (in_scale + 4 > 16) ? (in_scale + 4) : 16;
+	const int desired_clamped = (desired < 18) ? desired : 18;
+	const int headroom_scale = (37 - two_int > min_scale) ? (37 - two_int) : min_scale;
+	const int safe_scale = (desired_clamped < headroom_scale) ? desired_clamped : headroom_scale;
+	return static_cast<int8_t>((safe_scale < 18) ? safe_scale : 18);
+}
+
 enum class VecNumericWidth : uint8_t {
 	None = 0,
 	Int64 = 1,

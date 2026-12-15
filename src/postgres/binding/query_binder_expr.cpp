@@ -172,7 +172,7 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 		const auto *fe = reinterpret_cast<const FuncExpr *>(n);
 		if (fe->funcretset)
 			return false;
-		if (InvokePgKernelCall([fid = fe->funcid]() { return func_volatile(fid); }) != PROVOLATILE_IMMUTABLE)
+		if (InvokePgKernelCall([fid = fe->funcid]() { return func_volatile(fid); }) == PROVOLATILE_VOLATILE)
 			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, fe->args)
@@ -191,7 +191,7 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 		if (!OidIsValid(opfid))
 			opfid = InvokePgKernelCall([opno = oe->opno]() { return get_opcode(opno); });
 		if (!OidIsValid(opfid) ||
-			InvokePgKernelCall([opfid]() { return func_volatile(opfid); }) != PROVOLATILE_IMMUTABLE)
+			InvokePgKernelCall([opfid]() { return func_volatile(opfid); }) == PROVOLATILE_VOLATILE)
 			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, oe->args)
@@ -328,6 +328,94 @@ PgNumericDatumFits128BitInPgTry(Datum raw_datum, bool allow_bounded_scale_round 
 }
 
 ::Node *
+EvalShallowConstOrStableNode(::Node *shallow)
+{
+	::Node *folded = eval_const_expressions(nullptr, shallow);
+	if (folded == nullptr || IsA(folded, Const))
+		return folded;
+
+	Oid fn_oid = InvalidOid;
+	Oid input_coll = InvalidOid;
+	Oid res_type = InvalidOid;
+	int32 res_typmod = -1;
+	Oid res_coll = InvalidOid;
+	::List *args = NIL;
+	if (IsA(folded, FuncExpr))
+	{
+		const auto *fe = reinterpret_cast<const FuncExpr *>(folded);
+		if (fe->funcretset || fe->funcvariadic)
+			return folded;
+		fn_oid = fe->funcid;
+		input_coll = fe->inputcollid;
+		res_type = fe->funcresulttype;
+		res_typmod = exprTypmod(folded);
+		res_coll = fe->funccollid;
+		args = fe->args;
+	}
+	else if (IsA(folded, OpExpr))
+	{
+		auto *oe = reinterpret_cast<OpExpr *>(folded);
+		if (oe->opretset)
+			return folded;
+		if (!OidIsValid(oe->opfuncid))
+			set_opfuncid(oe);
+		fn_oid = oe->opfuncid;
+		input_coll = oe->inputcollid;
+		res_type = oe->opresulttype;
+		res_typmod = exprTypmod(folded);
+		res_coll = oe->opcollid;
+		args = oe->args;
+	}
+	else
+	{
+		return folded;
+	}
+
+	const int nargs = list_length(args);
+	if (!OidIsValid(fn_oid) || nargs > FUNC_MAX_ARGS)
+		return folded;
+
+	FmgrInfo flinfo;
+	fmgr_info(fn_oid, &flinfo);
+	if (flinfo.fn_retset)
+		return folded;
+
+	LOCAL_FCINFO(fcinfo, FUNC_MAX_ARGS);
+	InitFunctionCallInfoData(*fcinfo, &flinfo, static_cast<short>(nargs), input_coll, nullptr, nullptr);
+	int idx = 0;
+	bool any_null = false;
+	const ListCell *lc = nullptr;
+	foreach(lc, args)
+	{
+		const ::Node *an = static_cast<const ::Node *>(lfirst(lc));
+		if (!IsA(an, Const))
+			return folded;
+		const auto *ac = reinterpret_cast<const Const *>(an);
+		fcinfo->args[idx].value = ac->constvalue;
+		fcinfo->args[idx].isnull = ac->constisnull;
+		if (ac->constisnull)
+			any_null = true;
+		++idx;
+	}
+
+	int16 typlen = 0;
+	bool typbyval = false;
+	get_typlenbyval(res_type, &typlen, &typbyval);
+	if (flinfo.fn_strict && any_null)
+	{
+		return reinterpret_cast<::Node *>(
+			makeConst(res_type, res_typmod, res_coll, typlen, static_cast<Datum>(0), true, typbyval));
+	}
+
+	Datum res = FunctionCallInvoke(fcinfo);
+	const bool is_null = fcinfo->isnull;
+	if (!is_null && !typbyval)
+		res = datumCopy(res, typbyval, typlen);
+	return reinterpret_cast<::Node *>(
+		makeConst(res_type, res_typmod, res_coll, typlen, res, is_null, typbyval));
+}
+
+::Node *
 FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fits_128)
 {
 	if (n == nullptr || !fits_128)
@@ -365,7 +453,7 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		RelabelType *shallow = makeNode(RelabelType);
 		*shallow = *rt;
 		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
 		check_folded_numeric(folded);
 		return folded;
 	}
@@ -379,7 +467,7 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		CoerceToDomain *shallow = makeNode(CoerceToDomain);
 		*shallow = *ctd;
 		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
 		check_folded_numeric(folded);
 		return folded;
 	}
@@ -393,7 +481,7 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		CoerceViaIO *shallow = makeNode(CoerceViaIO);
 		*shallow = *cio;
 		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
 		check_folded_numeric(folded);
 		return folded;
 	}
@@ -413,7 +501,7 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		FuncExpr *shallow = makeNode(FuncExpr);
 		*shallow = *fe;
 		shallow->args = folded_args;
-		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
 		check_folded_numeric(folded);
 		return folded;
 	}
@@ -433,12 +521,12 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		OpExpr *shallow = makeNode(OpExpr);
 		*shallow = *oe;
 		shallow->args = folded_args;
-		::Node *folded = eval_const_expressions(nullptr, reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
 		check_folded_numeric(folded);
 		return folded;
 	}
 	::Node *copied = static_cast<::Node *>(copyObjectImpl(n));
-	::Node *folded = eval_const_expressions(nullptr, copied);
+	::Node *folded = EvalShallowConstOrStableNode(copied);
 	check_folded_numeric(folded);
 	return folded;
 }
@@ -1387,10 +1475,11 @@ void
 QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 												   uint32_t func_oid,
 												   uint32_t result_type_oid,
-												   const ::List *args)
+												   const ::List *args,
+												   bool delegate_eval_error)
 {
 	if (pg_expr == nullptr ||
-		static_cast<Oid>(result_type_oid) != NUMERICOID ||
+		(!delegate_eval_error && static_cast<Oid>(result_type_oid) != NUMERICOID) ||
 		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
 		!PgArgListIsAllConsts(args))
 	{
@@ -1399,7 +1488,7 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	const char provol = InvokePgKernelCall([&]() {
 		return func_volatile(static_cast<Oid>(func_oid));
 	});
-	if (provol != PROVOLATILE_IMMUTABLE)
+	if (provol == PROVOLATILE_VOLATILE)
 		return;
 
 	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
@@ -1451,17 +1540,23 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	}
 	PG_END_TRY();
 
-	if (eval_ok)
+	if (!eval_ok)
 	{
-		if (!fits_128)
+		if (delegate_eval_error)
 		{
 			throw yaap::UnsupportedQueryException(
-				"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
+				"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
 		}
-		std::vector<const ::Node *> subtree_nodes;
-		CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
-		verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
+		return;
 	}
+	if (!fits_128)
+	{
+		throw yaap::UnsupportedQueryException(
+			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
+	}
+	std::vector<const ::Node *> subtree_nodes;
+	CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
+	verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
 }
 
 std::unique_ptr<yaap::BoundConstantExpression>
@@ -1683,9 +1778,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		}
 
-		VerifyImmutableConstNumericFits128Bit(
-			pg_expr, func->funcid, func->funcresulttype, effective_args);
-
 		std::vector<std::unique_ptr<yaap::Expression>> translated_args;
 		ListCell *lc;
 		foreach(lc, effective_args)
@@ -1696,7 +1788,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			translated_args.push_back(std::move(ch));
 		}
 
-		return FunctionBinder::BindFuncExpr(
+		auto bound_func_expr = FunctionBinder::BindFuncExpr(
 			static_cast<uint32_t>(func->funcid),
 			static_cast<uint32_t>(func->funcresulttype),
 			SafeExprTypmod(pg_expr),
@@ -1705,6 +1797,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			std::move(translated_args),
 			type_registry_,
 			static_cast<bool>(func->funcvariadic));
+		const bool is_host_adapter =
+			bound_func_expr &&
+			bound_func_expr->type == yaap::ExpressionType::BOUND_FUNCTION &&
+			static_cast<const yaap::BoundFunctionExpression *>(bound_func_expr.get())->bound_fn.provider ==
+				yaap::core::FunctionProviderKind::HOST_ADAPTER;
+		VerifyImmutableConstNumericFits128Bit(
+			pg_expr, func->funcid, func->funcresulttype, effective_args, is_host_adapter);
+		return bound_func_expr;
 	}
 
 	if (IsA(pg_expr, OpExpr))
@@ -1713,9 +1813,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (op->opretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning operator");
 		InvokePgKernelCall([&]() { set_opfuncid(op); });
-
-		VerifyImmutableConstNumericFits128Bit(
-			pg_expr, op->opfuncid, op->opresulttype, op->args);
 
 		const std::string op_name = LookupOpNameStr(op->opno);
 		std::vector<std::unique_ptr<yaap::Expression>> args;
@@ -1801,7 +1898,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		}
 
-		return FunctionBinder::BindOpExpr(
+		auto bound_op_expr = FunctionBinder::BindOpExpr(
 			op_name.c_str(),
 			static_cast<uint32_t>(op->opfuncid),
 			static_cast<uint32_t>(op->opresulttype),
@@ -1810,6 +1907,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			static_cast<uint32_t>(op->inputcollid),
 			std::move(args),
 			type_registry_);
+		const bool is_host_adapter =
+			bound_op_expr &&
+			bound_op_expr->type == yaap::ExpressionType::BOUND_FUNCTION &&
+			static_cast<const yaap::BoundFunctionExpression *>(bound_op_expr.get())->bound_fn.provider ==
+				yaap::core::FunctionProviderKind::HOST_ADAPTER;
+		VerifyImmutableConstNumericFits128Bit(
+			pg_expr, op->opfuncid, op->opresulttype, op->args, is_host_adapter);
+		return bound_op_expr;
 	}
 
 	if (IsA(pg_expr, DistinctExpr))
@@ -2622,8 +2727,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			auto arg = BindExpression(static_cast<::Node *>(lfirst(lc)));
 			if (!arg)
 				throw yaap::UnsupportedQueryException("Failed to bind CoalesceExpr argument");
+			const bool stop_after_const =
+				arg->type == yaap::ExpressionType::BOUND_CONSTANT &&
+				!static_cast<const yaap::BoundConstantExpression *>(arg.get())->IsNull() &&
+				!(static_cast<const yaap::BoundConstantExpression *>(arg.get())->Text().size() >= 6 &&
+				  static_cast<const yaap::BoundConstantExpression *>(arg.get())->Text().compare(0, 6, "param$") == 0);
 			branch_ptrs.push_back(arg.get());
 			raw_children.push_back(std::move(arg));
+			if (stop_after_const)
+				break;
 		}
 		if (coal_typmod < VARHDRSZ)
 			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, branch_ptrs);
@@ -2923,9 +3035,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				const int in_prec = is_dec_in
 					? static_cast<int>(aggregate->children[0]->return_type.precision)
 					: 0;
-				const int8_t avg_scale = yaap::core::ComputeAvgDecimalScale(
-					in_prec, static_cast<int>(in_scale), is_dec_in);
-				aggregate->return_type = LogicalType::Decimal(38, avg_scale);
+				const int8_t stat_scale =
+					(aggregate->bound_agg.IsVarSamp() || aggregate->bound_agg.IsVarPop())
+						? yaap::core::ComputeVarianceDecimalScale(
+							  in_prec, static_cast<int>(in_scale), is_dec_in)
+						: yaap::core::ComputeAvgDecimalScale(
+							  in_prec, static_cast<int>(in_scale), is_dec_in);
+				aggregate->return_type = LogicalType::Decimal(38, stat_scale);
 			}
 			else if ((aggregate->bound_agg.IsMin() ||
 					  aggregate->bound_agg.IsMax() ||

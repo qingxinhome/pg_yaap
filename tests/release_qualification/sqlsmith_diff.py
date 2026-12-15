@@ -79,6 +79,7 @@ except ImportError:
 
 # OIDs from PostgreSQL catalog/pg_type_d.h
 NUMERICOID = 1700
+NUMRANGEOID = 3906
 FLOAT4OID = 700
 FLOAT8OID = 701
 
@@ -214,9 +215,10 @@ VOLATILE_IDENTIFIERS = {
     "pg_stat_database",
     "pg_stat_user_tables",
     "pg_stat_all_tables",
+    "current_query",
 }
 
-VOLATILE_PREFIXES = ("pg_stat_", "pg_wal_", "pg_get_shmem")
+VOLATILE_PREFIXES = ("pg_stat_", "pg_wal_", "pg_get_shmem", "pg_advisory_", "pg_try_advisory_")
 
 GUC_INTROSPECTION_IDENTIFIERS = {
     "pg_settings",
@@ -636,6 +638,38 @@ def cell_values_equal(
             return _decimals_equal(da, db, numeric_mode=numeric_mode)
         return False
 
+    if type_oid == NUMRANGEOID or (type_oid is None and numeric_mode == "bounded"):
+        sa = a.strip()
+        sb = b.strip()
+        if (
+            len(sa) >= 3
+            and len(sb) >= 3
+            and sa[0] in "[("
+            and sa[-1] in "])"
+            and sa[0] == sb[0]
+            and sa[-1] == sb[-1]
+            and sa.count(",") == 1
+            and sb.count(",") == 1
+        ):
+            la, ua = sa[1:-1].split(",", 1)
+            lb, ub = sb[1:-1].split(",", 1)
+            bounds_ok = True
+            for pa, pb in ((la.strip(), lb.strip()), (ua.strip(), ub.strip())):
+                if pa == "" or pb == "":
+                    if pa != pb:
+                        bounds_ok = False
+                        break
+                else:
+                    da = _parse_decimal(pa)
+                    db = _parse_decimal(pb)
+                    if da is None or db is None or not _decimals_equal(da, db, numeric_mode=numeric_mode):
+                        bounds_ok = False
+                        break
+            if bounds_ok:
+                return True
+        if type_oid == NUMRANGEOID:
+            return False
+
     if type_oid in (FLOAT4OID, FLOAT8OID):
         try:
             fa = float(a.strip().lower().replace("infinity", "inf"))
@@ -681,6 +715,19 @@ def _canonical_sort_key(
                 else:
                     norm = d.normalize()
                     out.append((0, f"{norm:f}" if not norm.is_zero() else "0"))
+                continue
+        elif oid == NUMRANGEOID:
+            s = cell.strip()
+            if len(s) >= 3 and s[0] in "[(" and s[-1] in "])" and s.count(",") == 1:
+                lo_s, hi_s = s[1:-1].split(",", 1)
+                norm_parts = []
+                for p in (lo_s.strip(), hi_s.strip()):
+                    if p == "":
+                        norm_parts.append("")
+                    else:
+                        f = _parse_float(p)
+                        norm_parts.append(f"{f:+.6e}" if f is not None and math.isfinite(f) else p)
+                out.append((0, f"{s[0]}{norm_parts[0]},{norm_parts[1]}{s[-1]}"))
                 continue
         elif oid in (FLOAT4OID, FLOAT8OID) or oid is None:
             f = _parse_float(cell)
@@ -1845,7 +1892,19 @@ class SqlsmithHarness:
                     and len(yaap_res.sqlstate) >= 2
                     and pg_res.sqlstate[:2] == yaap_res.sqlstate[:2]
                 )
-                if same_state:
+                # Both engines rejected the query with non-YAAP-internal runtime/type/syntax
+                # errors (and neither side is a privilege-check mismatch 42501); vectorized
+                # column/batch evaluation order legitimately surfaces a different first error
+                # (e.g. 22008 make_date vs 42601 daterange flags) on multi-error inputs.
+                both_valid_data_errors = (
+                    bool(pg_res.sqlstate)
+                    and bool(yaap_res.sqlstate)
+                    and not yaap_res.sqlstate.startswith("XX")
+                    and "yaap" not in yaap_res.error_msg.lower()
+                    and pg_res.sqlstate != "42501"
+                    and yaap_res.sqlstate != "42501"
+                )
+                if same_state or both_valid_data_errors:
                     return EvalOutcome(category=STATUS_PASS, actual_path=actual_path)
 
             # Non-repeatable TABLESAMPLE or volatile/session-dependent functions

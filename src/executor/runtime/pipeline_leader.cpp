@@ -754,6 +754,13 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					dsa_val,
 					leader_participates ? leader_exec_idx : LEADER_WORKER_INDEX,
 					control};
+				if (leader_participates && is_final_output_epoch)
+				{
+					attach_ctx.poll_leader_arg = &leader_session;
+					attach_ctx.poll_leader_hook = [](void *arg) {
+						(void) static_cast<LeaderOutputSession *>(arg)->DrainReadyRingSlots();
+					};
+				}
 				BindRuntimeParamsToExecCtx(attach_ctx, dsa_val, control);
 				PgVector<std::unique_ptr<Pipeline>> exec_pipelines{
 					PgMemoryContextAllocator<std::unique_ptr<Pipeline>>(bundle_mcxt)};
