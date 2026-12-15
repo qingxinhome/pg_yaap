@@ -146,9 +146,14 @@ PgNumericDatumFits128Bit(Datum raw_datum, bool allow_bounded_scale_round = false
 }
 
 inline bool
-PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, int depth = 0)
+PgNodeIsImmutableConstTree(const ::Node *n,
+						   bool allow_builtin_stable = true,
+						   int depth = 0,
+						   int *node_budget = nullptr)
 {
 	if (n == nullptr || depth > 16)
+		return false;
+	if (node_budget != nullptr && --(*node_budget) < 0)
 		return false;
 	if (IsA(n, Const))
 		return true;
@@ -156,19 +161,26 @@ PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, in
 		return PgNodeIsImmutableConstTree(
 			reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(n)->arg),
 			allow_builtin_stable,
-			depth + 1);
+			depth + 1,
+			node_budget);
 	if (IsA(n, CoerceToDomain))
 	{
 		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
 		return !InvokePgKernelCall([dt = ctd->resulttype]() { return DomainHasConstraints(dt); }) &&
 			   PgNodeIsImmutableConstTree(
-				   reinterpret_cast<const ::Node *>(ctd->arg), allow_builtin_stable, depth + 1);
+				   reinterpret_cast<const ::Node *>(ctd->arg),
+				   allow_builtin_stable,
+				   depth + 1,
+				   node_budget);
 	}
 	if (IsA(n, CoerceViaIO))
 	{
 		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
 		return PgNodeIsImmutableConstTree(
-				   reinterpret_cast<const ::Node *>(cio->arg), allow_builtin_stable, depth + 1) &&
+				   reinterpret_cast<const ::Node *>(cio->arg),
+				   allow_builtin_stable,
+				   depth + 1,
+				   node_budget) &&
 			   !InvokePgKernelCall([n, allow_builtin_stable]() {
 				   return allow_builtin_stable
 					   ? contain_volatile_functions(const_cast<::Node *>(n))
@@ -188,7 +200,10 @@ PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, in
 		foreach(lc, fe->args)
 		{
 			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
+					static_cast<const ::Node *>(lfirst(lc)),
+					allow_builtin_stable,
+					depth + 1,
+					node_budget))
 				return false;
 		}
 		return true;
@@ -211,7 +226,10 @@ PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, in
 		foreach(lc, oe->args)
 		{
 			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
+					static_cast<const ::Node *>(lfirst(lc)),
+					allow_builtin_stable,
+					depth + 1,
+					node_budget))
 				return false;
 		}
 		return true;
@@ -220,15 +238,22 @@ PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, in
 }
 
 inline bool
-PgArgListIsAllConsts(const ::List *args, bool allow_builtin_stable = true)
+PgArgListIsAllConsts(const ::List *args,
+					 bool allow_builtin_stable = true,
+					 int max_nodes = std::numeric_limits<int>::max())
 {
 	if (args == nullptr)
 		return true;
+	int budget = max_nodes;
+	int *budget_ptr = (max_nodes < std::numeric_limits<int>::max()) ? &budget : nullptr;
 	const ListCell *lc = nullptr;
 	foreach(lc, args)
 	{
 		if (!PgNodeIsImmutableConstTree(
-				static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, 0))
+				static_cast<const ::Node *>(lfirst(lc)),
+				allow_builtin_stable,
+				0,
+				budget_ptr))
 			return false;
 	}
 	return true;
@@ -1481,40 +1506,34 @@ CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 
 }  // namespace binder_detail
 
-static std::unique_ptr<yaap::Expression>
-TryFoldImmutableHostConstToExpr(::Node *pg_expr,
-								uint32_t func_oid,
-								const ::List *pg_args,
-								const yaap::Expression *bound_expr,
-								TypeRegistry &type_registry,
-								bool &out_evaluated)
-{
-	out_evaluated = false;
-	if (pg_expr == nullptr || bound_expr == nullptr ||
-		bound_expr->type != yaap::ExpressionType::BOUND_FUNCTION)
+struct ScopedCopiedDatum {
+	Datum d = static_cast<Datum>(0);
+	bool need_free = false;
+	~ScopedCopiedDatum()
 	{
-		return nullptr;
+		if (need_free && DatumGetPointer(d) != nullptr)
+			InvokePgKernelCall([ptr = DatumGetPointer(d)]() { pfree(ptr); });
 	}
-	const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(bound_expr);
-	if (fn->bound_fn.provider != yaap::core::FunctionProviderKind::HOST_ADAPTER)
-		return nullptr;
-	for (const auto &ch : fn->children)
-	{
-		if (!ch || ch->type != yaap::ExpressionType::BOUND_CONSTANT)
-			return nullptr;
-		const auto *c = static_cast<const yaap::BoundConstantExpression *>(ch.get());
-		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
-			return nullptr;
-	}
-	if (!PgArgListIsAllConsts(pg_args, /*allow_builtin_stable=*/false))
-		return nullptr;
-	const char provol = InvokePgKernelCall([&]() {
-		return func_volatile(static_cast<Oid>(func_oid));
-	});
-	if (provol != PROVOLATILE_IMMUTABLE)
-		return nullptr;
+};
 
-	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
+struct FoldedPgConstCopy {
+	bool eval_ok = false;
+	bool fits_128 = true;
+	bool got_const = false;
+	Oid type = InvalidOid;
+	int32 typmod = -1;
+	Oid coll = InvalidOid;
+	Datum datum = static_cast<Datum>(0);
+	bool isnull = false;
+	bool byval = true;
+};
+
+static FoldedPgConstCopy
+FoldAndCopyConstNodeInPgTry(::Node *pg_expr,
+							bool allow_scale_round,
+							bool allow_builtin_stable)
+{
+	FoldedPgConstCopy out{};
 	volatile bool eval_ok = false;
 	volatile bool fits_128 = true;
 	volatile bool got_const = false;
@@ -1533,13 +1552,13 @@ TryFoldImmutableHostConstToExpr(::Node *pg_expr,
 	PG_TRY();
 	{
 		tmp_mcxt = AllocSetContextCreate(
-			saved_mcxt, "yaap_const_host_fold", ALLOCSET_SMALL_SIZES);
-		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_host_fold");
+			saved_mcxt, "yaap_const_fold", ALLOCSET_SMALL_SIZES);
+		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_fold");
 		CurrentResourceOwner = tmp_resowner;
 		MemoryContextSwitchTo(tmp_mcxt);
 		bool local_fits = true;
 		::Node *folded = FoldAndVerifyConstNodeBottomUp(
-			raw_expr, allow_scale_round, /*allow_builtin_stable=*/false, local_fits);
+			raw_expr, allow_scale_round, allow_builtin_stable, local_fits);
 		fits_128 = local_fits;
 		if (local_fits && folded != nullptr && IsA(folded, Const))
 		{
@@ -1598,37 +1617,78 @@ TryFoldImmutableHostConstToExpr(::Node *pg_expr,
 	if (rethrow_edata != nullptr)
 		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
 
+	out.eval_ok = eval_ok;
+	out.fits_128 = fits_128;
+	out.got_const = got_const;
+	out.type = out_type;
+	out.typmod = out_typmod;
+	out.coll = out_coll;
+	out.datum = out_datum;
+	out.isnull = out_isnull;
+	out.byval = out_byval;
+	return out;
+}
+
+static std::unique_ptr<yaap::Expression>
+TryFoldImmutableHostConstToExpr(::Node *pg_expr,
+								uint32_t func_oid,
+								const ::List *pg_args,
+								const yaap::Expression *bound_expr,
+								TypeRegistry &type_registry,
+								bool &out_evaluated)
+{
+	out_evaluated = false;
+	if (pg_expr == nullptr || bound_expr == nullptr ||
+		bound_expr->type != yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		return nullptr;
+	}
+	const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(bound_expr);
+	if (fn->bound_fn.provider != yaap::core::FunctionProviderKind::HOST_ADAPTER)
+		return nullptr;
+	for (const auto &ch : fn->children)
+	{
+		if (!ch || ch->type != yaap::ExpressionType::BOUND_CONSTANT)
+			return nullptr;
+		const auto *c = static_cast<const yaap::BoundConstantExpression *>(ch.get());
+		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+			return nullptr;
+	}
+	if (!PgArgListIsAllConsts(pg_args, /*allow_builtin_stable=*/false))
+		return nullptr;
+	const char provol = InvokePgKernelCall([&]() {
+		return func_volatile(static_cast<Oid>(func_oid));
+	});
+	if (provol != PROVOLATILE_IMMUTABLE)
+		return nullptr;
+
+	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
+	const FoldedPgConstCopy folded_copy = FoldAndCopyConstNodeInPgTry(
+		pg_expr, allow_scale_round, /*allow_builtin_stable=*/false);
+
 	out_evaluated = true;
-	if (!eval_ok)
+	if (!folded_copy.eval_ok)
 	{
 		throw yaap::UnsupportedQueryException(
 			"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
 	}
-	if (!fits_128)
+	if (!folded_copy.fits_128)
 	{
 		throw yaap::UnsupportedQueryException(
 			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
 	}
-	if (!got_const)
+	if (!folded_copy.got_const)
 		return nullptr;
 
-	struct DatumCopyGuard {
-		Datum d;
-		bool need_free;
-		~DatumCopyGuard()
-		{
-			if (need_free && DatumGetPointer(d) != nullptr)
-				InvokePgKernelCall([ptr = DatumGetPointer(d)]() { pfree(ptr); });
-		}
-	} datum_guard{out_datum, !out_isnull && !out_byval};
+	ScopedCopiedDatum datum_guard{folded_copy.datum, !folded_copy.isnull && !folded_copy.byval};
 
 	yaap::core::Value val;
 	if (!yaap::postgres::PgEdgeCodec::DatumToValue(
-			out_type,
-			out_typmod,
-			out_coll,
-			out_datum,
-			out_isnull,
+			folded_copy.type,
+			folded_copy.typmod,
+			folded_copy.coll,
+			folded_copy.datum,
+			folded_copy.isnull,
 			type_registry,
 			&type_registry,
 			val,
@@ -2163,6 +2223,36 @@ QueryBinder::BindExpression(::Node *pg_expr)
 							return BindConstDatum(INT4OID, -1, InvalidOid, static_cast<uintptr_t>(Int32GetDatum(static_cast<int32>(res))), false);
 						if (op->opresulttype == INT8OID)
 							return BindConstDatum(INT8OID, -1, InvalidOid, static_cast<uintptr_t>(Int64GetDatum(res)), false);
+					}
+				}
+				const bool is_param_const =
+					(!lhs->IsNull() && lhs->Text().size() >= 6 && lhs->Text().compare(0, 6, "param$") == 0) ||
+					(!rhs->IsNull() && rhs->Text().size() >= 6 && rhs->Text().compare(0, 6, "param$") == 0);
+				if (!is_param_const &&
+					lhs->return_type.id == LogicalTypeId::DECIMAL &&
+					rhs->return_type.id == LogicalTypeId::DECIMAL &&
+					op->opresulttype == NUMERICOID &&
+					(op->opfuncid == F_NUMERIC_ADD ||
+					 op->opfuncid == F_NUMERIC_SUB ||
+					 op->opfuncid == F_NUMERIC_MUL) &&
+					PgArgListIsAllConsts(op->args, /*allow_builtin_stable=*/false, /*max_nodes=*/64))
+				{
+					const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
+					const FoldedPgConstCopy folded_copy = FoldAndCopyConstNodeInPgTry(
+						pg_expr, allow_scale_round, /*allow_builtin_stable=*/false);
+					ScopedCopiedDatum datum_guard{
+						folded_copy.datum, !folded_copy.isnull && !folded_copy.byval};
+					if (folded_copy.eval_ok && folded_copy.fits_128 && folded_copy.got_const)
+					{
+						std::vector<const ::Node *> subtree_nodes;
+						CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
+						verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
+						return BindConstDatum(
+							static_cast<uint32_t>(folded_copy.type),
+							folded_copy.typmod,
+							static_cast<uint32_t>(folded_copy.coll),
+							static_cast<uintptr_t>(folded_copy.datum),
+							folded_copy.isnull);
 					}
 				}
 			}

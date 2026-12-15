@@ -673,11 +673,15 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 		if (!tle)
 			throw yaap::UnsupportedQueryException("Distinct reference not found in targetList");
 
-		auto distinct_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
-		if (!distinct_expr)
-			throw yaap::UnsupportedQueryException("Failed to bind DISTINCT expression");
-		PromoteScalarSubqueryExpression(distinct_expr, input, *this);
-		distinct_expr = RewriteToProducedBinding(input.get(), std::move(distinct_expr));
+		std::unique_ptr<yaap::Expression> distinct_expr;
+		if (!TryResolveTargetListBinding(pg_query, tle, input.get(), distinct_expr))
+		{
+			distinct_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
+			if (!distinct_expr)
+				throw yaap::UnsupportedQueryException("Failed to bind DISTINCT expression");
+			PromoteScalarSubqueryExpression(distinct_expr, input, *this);
+			distinct_expr = RewriteToProducedBinding(input.get(), std::move(distinct_expr));
+		}
 		distinct->expressions.push_back(std::move(distinct_expr));
 	}
 

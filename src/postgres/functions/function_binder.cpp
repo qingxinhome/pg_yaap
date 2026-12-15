@@ -7,6 +7,7 @@ extern "C" {
 #include "fmgr.h"
 #include "mb/pg_wchar.h"
 #include "utils/builtins.h"
+#include "utils/date.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
@@ -18,6 +19,7 @@ extern "C" {
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"
+#include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
 #include "postgres/types/type_binder.hpp"
 #include "functions/function_registry.hpp"
@@ -26,6 +28,7 @@ extern "C" {
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <string>
 
 namespace yaap::postgres {
@@ -218,6 +221,134 @@ ResolveNumericBinOpResultType(Oid result_type_oid,
 		out = yaap::ComputeDecimalBinaryResultType(
 			kid, lhs->return_type, rhs->return_type, has_const);
 	}
+}
+
+inline const char *
+CmpKindSymbol(CmpKind k) noexcept
+{
+	switch (k)
+	{
+		case CmpKind::EQ: return "=";
+		case CmpKind::NE: return "<>";
+		case CmpKind::LT: return "<";
+		case CmpKind::LE: return "<=";
+		case CmpKind::GT: return ">";
+		case CmpKind::GE: return ">=";
+		default:          break;
+	}
+	return "=";
+}
+
+inline bool
+IsParamPlaceholder(const yaap::BoundConstantExpression *c) noexcept
+{
+	return c != nullptr && !c->IsNull() &&
+		   c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0;
+}
+
+inline std::unique_ptr<yaap::Expression>
+TryReduceDateTimestampConstCmp(Oid func_oid,
+							   std::vector<std::unique_ptr<yaap::Expression>> &children,
+							   TypeRegistry &reg)
+{
+	if (children.size() != 2 || !children[0] || !children[1])
+		return nullptr;
+
+	size_t date_idx = 0;
+	CmpKind cmp_kind = CmpKind::EQ;
+	switch (func_oid)
+	{
+		case F_DATE_EQ_TIMESTAMP: date_idx = 0; cmp_kind = CmpKind::EQ; break;
+		case F_DATE_NE_TIMESTAMP: date_idx = 0; cmp_kind = CmpKind::NE; break;
+		case F_DATE_LT_TIMESTAMP: date_idx = 0; cmp_kind = CmpKind::LT; break;
+		case F_DATE_LE_TIMESTAMP: date_idx = 0; cmp_kind = CmpKind::LE; break;
+		case F_DATE_GT_TIMESTAMP: date_idx = 0; cmp_kind = CmpKind::GT; break;
+		case F_DATE_GE_TIMESTAMP: date_idx = 0; cmp_kind = CmpKind::GE; break;
+		case F_TIMESTAMP_EQ_DATE: date_idx = 1; cmp_kind = CmpKind::EQ; break;
+		case F_TIMESTAMP_NE_DATE: date_idx = 1; cmp_kind = CmpKind::NE; break;
+		case F_TIMESTAMP_LT_DATE: date_idx = 1; cmp_kind = CmpKind::GT; break;
+		case F_TIMESTAMP_LE_DATE: date_idx = 1; cmp_kind = CmpKind::GE; break;
+		case F_TIMESTAMP_GT_DATE: date_idx = 1; cmp_kind = CmpKind::LT; break;
+		case F_TIMESTAMP_GE_DATE: date_idx = 1; cmp_kind = CmpKind::LE; break;
+		default:
+			return nullptr;
+	}
+
+	const size_t ts_idx = 1u - date_idx;
+	if (children[date_idx]->return_type.id != LogicalTypeId::DATE ||
+		children[ts_idx]->type != yaap::ExpressionType::BOUND_CONSTANT ||
+		children[ts_idx]->return_type.id != LogicalTypeId::TIMESTAMP)
+	{
+		return nullptr;
+	}
+
+	const auto *ts_const = static_cast<const yaap::BoundConstantExpression *>(children[ts_idx].get());
+	if (ts_const->IsNull() || IsParamPlaceholder(ts_const) || !ts_const->val.HasInt64())
+		return nullptr;
+
+	const int64_t ts = ts_const->val.GetInt64();
+	DateADT target_day = 0;
+	CmpKind eff_cmp = cmp_kind;
+	if (ts == DT_NOBEGIN)
+	{
+		target_day = DATEVAL_NOBEGIN;
+	}
+	else if (ts == DT_NOEND)
+	{
+		target_day = DATEVAL_NOEND;
+	}
+	else
+	{
+		constexpr int64_t kUsecsPerDay = USECS_PER_DAY;
+		int64_t day64 = ts / kUsecsPerDay;
+		int64_t rem = ts % kUsecsPerDay;
+		if (rem < 0)
+		{
+			rem += kUsecsPerDay;
+			--day64;
+		}
+		if (day64 <= std::numeric_limits<int32_t>::min() ||
+			day64 >= std::numeric_limits<int32_t>::max())
+		{
+			return nullptr;
+		}
+		if (rem > 0)
+		{
+			if (eff_cmp == CmpKind::EQ || eff_cmp == CmpKind::NE)
+				return nullptr;
+			if (eff_cmp == CmpKind::LT)
+				eff_cmp = CmpKind::LE;
+			else if (eff_cmp == CmpKind::GE)
+				eff_cmp = CmpKind::GT;
+		}
+		target_day = static_cast<DateADT>(day64);
+	}
+
+	yaap::core::Value date_val;
+	if (!PgEdgeCodec::DatumToValue(
+			DATEOID,
+			-1,
+			InvalidOid,
+			DateADTGetDatum(target_day),
+			false,
+			reg,
+			&reg,
+			date_val,
+			nullptr))
+	{
+		return nullptr;
+	}
+
+	std::vector<std::unique_ptr<yaap::Expression>> cmp_args;
+	cmp_args.reserve(2);
+	cmp_args.push_back(std::move(children[date_idx]));
+	cmp_args.push_back(std::make_unique<yaap::BoundConstantExpression>(std::move(date_val)));
+	return MakeNativeCall(
+		CmpKindSymbol(eff_cmp),
+		NativeKernelId::kCmpI32,
+		std::move(cmp_args),
+		LogicalType::Boolean(),
+		KernelBindData::Cmp(eff_cmp));
 }
 
 }  // namespace
@@ -606,6 +737,12 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	const volatile int32_t result_typmod = result_typmod_in;
 	/* Result typmod used when the call falls through to the host adapter. */
 	volatile int32_t host_result_typmod = result_typmod;
+
+	if (auto reduced_cmp = TryReduceDateTimestampConstCmp(
+			static_cast<Oid>(func_oid), children, reg))
+	{
+		return reduced_cmp;
+	}
 
 	/* Check table-driven native binary ops & comparisons first. */
 	switch (static_cast<Oid>(func_oid))

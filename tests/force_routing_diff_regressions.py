@@ -345,13 +345,20 @@ def main() -> int:
         # BUG-11: statement_timeout during DSM cleanup never leaks QueryCancelPending into next query
         verify_interrupt_hygiene(cluster, pg_bin)
 
-        # Issue 1: Host unconstrained NUMERIC 128-bit bank (factorial(20), large to_number)
+        # Issue 1: Host unconstrained NUMERIC 128-bit bank (large to_number under bounded mode); factorial intentionally falls back (PR #79)
         assert_diff_equal(
             cluster,
             "ISSUE-1_host_unconstrained_numeric_128bit",
-            "SELECT id, round(factorial(i8), 0), "
-            "round(to_number('1234567890123456789012345', '9999999999999999999999999'), 0) "
+            "SELECT id, round(to_number('1234567890123456789012345', '9999999999999999999999999'), 0) "
             "FROM reg_ext WHERE i8 IS NOT NULL ORDER BY id;",
+            extra_gucs="SET pg_yaap.numeric_mode = 'bounded';",
+        )
+        assert_diff_equal(
+            cluster,
+            "ISSUE-1_host_unconstrained_numeric_factorial_fallback",
+            "SELECT id, round(factorial(i8), 0) "
+            "FROM reg_ext WHERE i8 IS NOT NULL ORDER BY id;",
+            require_yaap=False,
         )
 
         # 3A: Default arguments & NamedArgExpr (=>) expansion
@@ -788,6 +795,203 @@ def main() -> int:
             "FROM reg_r4_win "
             "WINDOW w AS (ORDER BY id ROWS UNBOUNDED PRECEDING) "
             "ORDER BY id;",
+        )
+
+        # ------------------------------------------------------------------
+        # Fifth-pass regressions: q14b constant ORDER BY / DISTINCT,
+        # DATE <-> const TIMESTAMP folding, const NUMERIC arithmetic,
+        # and UTF-8 BPCHAR(1) direct short-string HashAggregate fast paths
+        # ------------------------------------------------------------------
+        r5_init = cluster.exec_sql("""
+            CREATE TABLE reg_r5_perf (
+                id INT PRIMARY KEY,
+                flag1 CHAR(1),
+                status1 CHAR(1),
+                bp4 CHAR(4),
+                disc NUMERIC(15, 2),
+                qty NUMERIC(15, 2),
+                dt DATE
+            );
+            INSERT INTO reg_r5_perf
+            SELECT
+                g,
+                CASE
+                    WHEN g <= 2500 THEN 'A'
+                    WHEN g <= 2600 THEN ' '
+                    WHEN g = 2601 THEN ''
+                    WHEN g = 2602 THEN NULL
+                    WHEN g <= 2800 THEN CHR(33 + ((g - 2603) % 80))
+                    WHEN g <= 2900 THEN '中'
+                    ELSE 'é'
+                END,
+                CASE
+                    WHEN g % 3 = 0 THEN 'F'
+                    WHEN g % 3 = 1 THEN 'O'
+                    ELSE NULL
+                END,
+                CASE WHEN g % 2 = 0 THEN 'X   ' ELSE 'Y' END,
+                (0.04 + (g % 5) * 0.01)::numeric(15, 2),
+                (g % 50 + 1)::numeric(15, 2),
+                CASE
+                    WHEN g = 1 THEN '-infinity'::date
+                    WHEN g = 2 THEN 'infinity'::date
+                    WHEN g = 3 THEN '300000-01-01'::date
+                    WHEN g = 4 THEN NULL
+                    ELSE (DATE '1998-08-31' + (g % 7))
+                END
+            FROM generate_series(1, 3000) AS g;
+            ANALYZE reg_r5_perf;
+        """)
+        if not r5_init.ok:
+            raise RuntimeError(f"reg_r5_perf init failed:\n{r5_init.stderr}")
+
+        # q14b shape: constant ORDER BY key stripped, query routes to YAAP
+        assert_diff_equal(
+            cluster,
+            "R5-1_q14b_const_orderby_limit",
+            "SELECT channel, status1, SUM(qty) "
+            "FROM (SELECT 'store'::text AS channel, status1, qty FROM reg_r5_perf) s "
+            "GROUP BY channel, status1 "
+            "ORDER BY channel, status1 NULLS LAST LIMIT 2;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_all_const_orderby_elided",
+            "SELECT COUNT(*), MIN(status1), MAX(status1) "
+            "FROM (SELECT 'store'::text AS channel, status1 FROM reg_r5_perf ORDER BY channel LIMIT 5000) s;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_all_const_orderby_with_ties",
+            "SELECT COUNT(*), MIN(id), MAX(id) "
+            "FROM (SELECT 'store'::text AS channel, id FROM reg_r5_perf WHERE id <= 5 ORDER BY channel FETCH FIRST 2 ROWS WITH TIES) s;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_const_projection_col",
+            "SELECT channel, status1 "
+            "FROM (SELECT DISTINCT 'store'::text AS channel, status1 FROM reg_r5_perf) d "
+            "ORDER BY channel, status1 NULLS LAST;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_all_const_only",
+            "SELECT DISTINCT 'store'::text AS channel FROM reg_r5_perf;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_all_const_empty",
+            "SELECT DISTINCT 'store'::text AS channel FROM reg_r5_perf WHERE false;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_folded_const_orderby_with_ties",
+            "SELECT COUNT(*), MIN(id), MAX(id) "
+            "FROM (SELECT DISTINCT id, status1 FROM reg_r5_perf WHERE id <= 5 "
+            "      ORDER BY CASE WHEN true THEN 'store'::text ELSE status1 END "
+            "      FETCH FIRST 2 ROWS WITH TIES) s;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_folded_const_orderby_offset_with_ties",
+            "SELECT COUNT(*), MIN(id), MAX(id) "
+            "FROM (SELECT DISTINCT id, status1 FROM reg_r5_perf WHERE id <= 5 "
+            "      ORDER BY CASE WHEN true THEN 'store'::text ELSE status1 END "
+            "      OFFSET 2 FETCH FIRST 2 ROWS WITH TIES) s;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_folded_const_orderby_zero_with_ties",
+            "SELECT COUNT(*) "
+            "FROM (SELECT DISTINCT id, status1 FROM reg_r5_perf WHERE id <= 5 "
+            "      ORDER BY CASE WHEN true THEN 'store'::text ELSE status1 END "
+            "      FETCH FIRST 0 ROWS WITH TIES) s;",
+        )
+
+        # DATE <-> const TIMESTAMP reduction (midnight, non-midnight, reversed, out-of-range, infinities, NULL)
+        assert_diff_equal(
+            cluster,
+            "R5-2_date_ts_const_midnight_and_inf",
+            "SELECT "
+            "  COUNT(*) FILTER (WHERE dt <= date '1998-12-01' - interval '90' day), "
+            "  COUNT(*) FILTER (WHERE dt <  date '1998-09-02' + interval '1' day), "
+            "  COUNT(*) FILTER (WHERE dt >= timestamp '-infinity'), "
+            "  COUNT(*) FILTER (WHERE dt <  timestamp 'infinity'), "
+            "  COUNT(*) FILTER (WHERE dt <= timestamp 'infinity'), "
+            "  COUNT(*) FILTER (WHERE dt >  timestamp '1998-09-02 00:00:00') "
+            "FROM reg_r5_perf;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-2_date_ts_const_nonmidnight_and_flipped",
+            "SELECT id, "
+            "  dt <  timestamp '1998-09-02 12:34:56' AS lt_nm, "
+            "  dt <= timestamp '1998-09-02 12:34:56' AS le_nm, "
+            "  dt >  timestamp '1998-09-02 12:34:56' AS gt_nm, "
+            "  dt >= timestamp '1998-09-02 12:34:56' AS ge_nm, "
+            "  dt =  timestamp '1998-09-02 12:34:56' AS eq_nm, "
+            "  dt <> timestamp '1998-09-02 12:34:56' AS ne_nm, "
+            "  timestamp '1998-09-02 00:00:00' >= dt AS rev_ge, "
+            "  timestamp '1998-09-02 12:34:56' >  dt AS rev_gt_nm, "
+            "  timestamp '1998-09-02 12:34:56' <= dt AS rev_le_nm, "
+            "  timestamp '1998-09-02 12:34:56' <  dt AS rev_lt_nm "
+            "FROM reg_r5_perf WHERE id <= 10 OR id BETWEEN 2990 AND 3000 ORDER BY id;",
+        )
+
+        # Const NUMERIC arithmetic folding under both strict and bounded modes + dead-branch overflow
+        for mode in ("strict", "bounded"):
+            assert_diff_equal(
+                cluster,
+                f"R5-3_const_numeric_arith_{mode}",
+                "SELECT COUNT(*), COALESCE(SUM(qty), 0) "
+                "FROM reg_r5_perf "
+                "WHERE disc BETWEEN 0.06 - 0.01 AND 0.06 + 0.01 "
+                "  AND CASE WHEN false THEN 1e100000::numeric * 1e100000::numeric ELSE 0.06 * 0.02 END < 1.0;",
+                extra_gucs=f"SET pg_yaap.numeric_mode = '{mode}';",
+            )
+
+        # UTF-8 BPCHAR(1) direct short-string fast path & bailouts (pure ASCII, ' ' vs '', NULL, >64 groups, UTF-8 multibyte)
+        assert_diff_equal(
+            cluster,
+            "R5-4_utf8_bpchar1_pure_ascii_fastpath",
+            "SELECT flag1, status1, COUNT(*), SUM(qty), SUM(disc), ROUND(AVG(disc), 6) "
+            "FROM reg_r5_perf WHERE id <= 2602 "
+            "GROUP BY flag1, status1 ORDER BY flag1 NULLS LAST, status1 NULLS LAST;",
+            extra_gucs="SET pg_yaap.numeric_mode = 'bounded';",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-4_utf8_bpchar1_gt64_groups_bailout",
+            "SELECT flag1, COUNT(*), SUM(qty), MIN(id), MAX(id) "
+            "FROM reg_r5_perf WHERE id <= 2800 "
+            "GROUP BY flag1 ORDER BY flag1 NULLS LAST;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-4_utf8_bpchar1_mixed_multibyte_bailout",
+            "SELECT flag1, status1, octet_length(flag1), COUNT(*), SUM(qty) "
+            "FROM reg_r5_perf "
+            "GROUP BY flag1, status1 ORDER BY flag1 NULLS LAST, status1 NULLS LAST;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-4_utf8_bpchar4_trailing_spaces",
+            "SELECT bp4, octet_length(bp4), COUNT(*), SUM(qty) "
+            "FROM reg_r5_perf "
+            "GROUP BY bp4 ORDER BY bp4;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-4_utf8_bpchar1_const_key_and_special_decimal_chunks",
+            "SELECT flag1, status1, COUNT(*), SUM(qty) "
+            "FROM ("
+            "  SELECT flag1, status1, qty FROM reg_r5_perf WHERE id <= 2602 "
+            "  UNION ALL "
+            "  SELECT 'Z'::char(1), 'O'::char(1), 'NaN'::numeric(15, 2) FROM reg_r5_perf WHERE id <= 10 "
+            "  UNION ALL "
+            "  SELECT 'A'::char(1), status1, qty FROM reg_r5_perf WHERE id <= 2602 "
+            ") u "
+            "GROUP BY flag1, status1 ORDER BY flag1 NULLS LAST, status1 NULLS LAST;",
         )
 
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")

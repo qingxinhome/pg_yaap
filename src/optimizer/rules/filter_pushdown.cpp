@@ -2424,6 +2424,7 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Optimize(std::unique_ptr<Logica
         return nullptr;
     }
     FoldConstantNullExpressionsInPlan(plan.get());
+    PruneConstantOrderKeysInPlan(plan);
     CheckMarkToSemi(plan.get(), {});
     plan = Rewrite(std::move(plan));
     PropagateEmptySubtreesIfSafe(plan.get());

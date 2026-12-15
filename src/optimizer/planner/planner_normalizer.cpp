@@ -1272,13 +1272,29 @@ void RewriteExprWithConstMap(std::unique_ptr<Expression>& expr_ptr, const ConstM
     }
 }
 
-ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op, bool& changed) {
+bool IsRewritableConstColRef(const Expression* e, const ConstMap& cmap) {
+    if (!e || e->type != ExpressionType::BOUND_COLUMN_REF) return false;
+    const auto* cr = static_cast<const BoundColumnRefExpression*>(e);
+    auto it = cmap.find({cr->binding.table_index.index, cr->binding.column_index.index});
+    return it != cmap.end() && it->second != nullptr &&
+           it->second->return_type.ExactEquals(cr->return_type);
+}
+
+bool IsPureConstantOrderExpr(const Expression* e) {
+    if (!e || e->type != ExpressionType::BOUND_CONSTANT) return false;
+    return !IsParamConst(static_cast<const BoundConstantExpression*>(e));
+}
+
+ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op,
+                                                 bool& changed,
+                                                 bool under_limit_with_ties = false) {
     if (!op) return {};
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_PROJECTION: {
             auto* proj = static_cast<LogicalProjection*>(op);
             ConstMap child_map = !op->children.empty()
-                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed)
+                ? PropagateNonNullableProjectionConstants(
+                      op->children[0].get(), changed, under_limit_with_ties)
                 : ConstMap{};
             for (auto& e : proj->expressions) {
                 RewriteExprWithConstMap(e, child_map, changed);
@@ -1297,7 +1313,7 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op, bool& chan
         }
         case LogicalOperatorType::LOGICAL_FILTER: {
             ConstMap m = !op->children.empty()
-                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed)
+                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
                 : ConstMap{};
             for (auto& e : static_cast<LogicalFilter*>(op)->expressions) {
                 RewriteExprWithConstMap(e, m, changed);
@@ -1306,25 +1322,50 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op, bool& chan
         }
         case LogicalOperatorType::LOGICAL_ORDER: {
             ConstMap m = !op->children.empty()
-                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed)
+                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
                 : ConstMap{};
-            for (auto& o : static_cast<LogicalOrder*>(op)->orders) {
+            auto* ord = static_cast<LogicalOrder*>(op);
+            bool preserve_one_col_ref = false;
+            if (under_limit_with_ties && !ord->orders.empty()) {
+                bool all_const_after_rewrite = true;
+                bool has_bare_col_ref = false;
+                for (const auto& o : ord->orders) {
+                    if (o.expression && o.expression->type == ExpressionType::BOUND_COLUMN_REF) {
+                        has_bare_col_ref = true;
+                    }
+                    if (!IsPureConstantOrderExpr(o.expression.get()) &&
+                        !IsRewritableConstColRef(o.expression.get(), m)) {
+                        all_const_after_rewrite = false;
+                        break;
+                    }
+                }
+                preserve_one_col_ref = all_const_after_rewrite && has_bare_col_ref;
+            }
+            bool skipped_first_col_ref = false;
+            for (auto& o : ord->orders) {
+                if (preserve_one_col_ref && !skipped_first_col_ref &&
+                    o.expression && o.expression->type == ExpressionType::BOUND_COLUMN_REF) {
+                    skipped_first_col_ref = true;
+                    continue;
+                }
                 RewriteExprWithConstMap(o.expression, m, changed);
             }
             return m;
         }
         case LogicalOperatorType::LOGICAL_DISTINCT: {
             ConstMap m = !op->children.empty()
-                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed)
+                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
                 : ConstMap{};
             for (auto& e : static_cast<LogicalDistinct*>(op)->expressions) {
-                RewriteExprWithConstMap(e, m, changed);
+                if (e && e->type != ExpressionType::BOUND_COLUMN_REF) {
+                    RewriteExprWithConstMap(e, m, changed);
+                }
             }
             return m;
         }
         case LogicalOperatorType::LOGICAL_WINDOW: {
             ConstMap m = !op->children.empty()
-                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed)
+                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
                 : ConstMap{};
             auto* win = static_cast<LogicalWindow*>(op);
             for (auto& p : win->partitions) RewriteExprWithConstMap(p, m, changed);
@@ -1336,25 +1377,26 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op, bool& chan
             return m;
         }
         case LogicalOperatorType::LOGICAL_LIMIT: {
-            ConstMap m = !op->children.empty()
-                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed)
-                : ConstMap{};
             auto* lim = static_cast<LogicalLimit*>(op);
+            ConstMap m = !op->children.empty()
+                ? PropagateNonNullableProjectionConstants(
+                      op->children[0].get(), changed, lim->limit_with_ties)
+                : ConstMap{};
             RewriteExprWithConstMap(lim->limit_count, m, changed);
             RewriteExprWithConstMap(lim->limit_offset, m, changed);
             return m;
         }
         case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
             ConstMap m = !op->children.empty()
-                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed)
+                ? PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false)
                 : ConstMap{};
             RewriteExprWithConstMap(static_cast<LogicalExpandRows*>(op)->repeat_count, m, changed);
             return m;
         }
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
             if (op->children.size() != 2) return {};
-            ConstMap lm = PropagateNonNullableProjectionConstants(op->children[0].get(), changed);
-            ConstMap rm = PropagateNonNullableProjectionConstants(op->children[1].get(), changed);
+            ConstMap lm = PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false);
+            ConstMap rm = PropagateNonNullableProjectionConstants(op->children[1].get(), changed, false);
             lm.insert(rm.begin(), rm.end());
             return lm;
         }
@@ -1363,8 +1405,8 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op, bool& chan
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
             if (op->children.size() != 2) return {};
             auto* j = static_cast<LogicalComparisonJoin*>(op);
-            ConstMap lm = PropagateNonNullableProjectionConstants(op->children[0].get(), changed);
-            ConstMap rm = PropagateNonNullableProjectionConstants(op->children[1].get(), changed);
+            ConstMap lm = PropagateNonNullableProjectionConstants(op->children[0].get(), changed, false);
+            ConstMap rm = PropagateNonNullableProjectionConstants(op->children[1].get(), changed, false);
             ConstMap cond_map = lm;
             cond_map.insert(rm.begin(), rm.end());
             for (auto& c : j->conditions) {
@@ -1385,7 +1427,7 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op, bool& chan
         }
         default: {
             for (auto& ch : op->children) {
-                (void) PropagateNonNullableProjectionConstants(ch.get(), changed);
+                (void) PropagateNonNullableProjectionConstants(ch.get(), changed, false);
             }
             return {};
         }
@@ -1436,6 +1478,7 @@ std::unique_ptr<LogicalOperator> PlannerNormalizer::Normalize(std::unique_ptr<Lo
         bool iteration_changed = false;
         (void) PropagateNonNullableProjectionConstants(plan.get(), iteration_changed);
         FoldConstantNullExpressionsInPlan(plan.get());
+        PruneConstantOrderKeysInPlan(plan);
         RunPass(PlannerPass::EXISTS_STYLE_MARK_CLEANUP, plan, iteration_changed);
         plan = remove_unused_columns.Optimize(std::move(plan));
         std::map<BindingKey, ColumnBinding> lifted_replacements;
