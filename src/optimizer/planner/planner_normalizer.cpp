@@ -714,6 +714,11 @@ void BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator>& n
             if (node->children.size() != 1 || !node->children[0]) return;
             auto* proj = static_cast<LogicalProjection*>(node.get());
             std::set<size_t> child_req;
+            for (size_t t : required_tables_above) {
+                if (t != proj->table_index.index) {
+                    child_req.insert(t);
+                }
+            }
             if (required_tables_above.count(proj->table_index.index) > 0) {
                 for (const auto& e : proj->expressions) {
                     CollectExprReferencedTablesNorm(e.get(), child_req);

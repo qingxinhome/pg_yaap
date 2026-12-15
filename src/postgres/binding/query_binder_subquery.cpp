@@ -2012,25 +2012,23 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		gproj->output_names.push_back("__yaap_onetime_gate");
 		gproj->children.push_back(std::move(gate_plan));
 
-		if (plan != nullptr &&
-			plan->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION &&
-			plan->children.size() == 1 &&
-			plan->children[0] != nullptr)
+		std::unique_ptr<yaap::LogicalOperator> *gate_slot = &plan;
+		while (*gate_slot != nullptr &&
+			   (*gate_slot)->children.size() == 1 &&
+			   (*gate_slot)->children[0] != nullptr &&
+			   ((*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_FILTER ||
+				(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT ||
+				(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_ORDER ||
+				(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION))
 		{
-			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
-			cp->estimated_cardinality = plan->children[0]->estimated_cardinality;
-			cp->children.push_back(std::move(plan->children[0]));
-			cp->children.push_back(std::move(gproj));
-			plan->children[0] = std::move(cp);
+			gate_slot = &(*gate_slot)->children[0];
 		}
-		else
-		{
-			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
-			cp->estimated_cardinality = plan ? plan->estimated_cardinality : 1;
-			cp->children.push_back(std::move(plan));
-			cp->children.push_back(std::move(gproj));
-			plan = std::move(cp);
-		}
+
+		auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+		cp->estimated_cardinality = (*gate_slot != nullptr) ? (*gate_slot)->estimated_cardinality : 1;
+		cp->children.push_back(std::move(*gate_slot));
+		cp->children.push_back(std::move(gproj));
+		*gate_slot = std::move(cp);
 	}
 	return plan;
 }

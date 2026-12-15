@@ -73,6 +73,18 @@ static int pg_yaap_utility_nesting = 0;
 static int pg_yaap_explain_nesting = -1;
 static int pg_yaap_executor_nesting = 0;
 
+static void
+pg_yaap_xact_callback(XactEvent event, void *arg)
+{
+	(void) arg;
+	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
+	{
+		pg_yaap_utility_nesting = 0;
+		pg_yaap_explain_nesting = -1;
+		pg_yaap_executor_nesting = 0;
+	}
+}
+
 static PlannedStmt *pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS);
 static void pg_yaap_ExplainOneQuery(Query *query,
 									int cursorOptions,
@@ -1711,6 +1723,7 @@ _PG_init(void)
 
 	pg_yaap_register_gucs();
 	pg_yaap_init_state_table();
+	RegisterXactCallback(pg_yaap_xact_callback, NULL);
 	before_shmem_exit(pg_yaap_proc_exit_release_jit_contexts, (Datum) 0);
 
 	prev_planner_hook = planner_hook;
@@ -1738,6 +1751,7 @@ _PG_init(void)
 void
 _PG_fini(void)
 {
+	UnregisterXactCallback(pg_yaap_xact_callback, NULL);
 	planner_hook = prev_planner_hook;
 	ProcessUtility_hook = prev_ProcessUtility;
 	ExplainOneQuery_hook = prev_ExplainOneQuery;
@@ -2537,6 +2551,9 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 static void
 pg_yaap_ExecutorFinish(QueryDesc *queryDesc)
 {
+	PgYaapQueryState *state;
+	volatile bool block_nested_yaap;
+
 	if (IsParallelWorker())
 	{
 		if (prev_ExecutorFinish)
@@ -2546,10 +2563,31 @@ pg_yaap_ExecutorFinish(QueryDesc *queryDesc)
 		return;
 	}
 
-	if (prev_ExecutorFinish)
-		prev_ExecutorFinish(queryDesc);
-	else
-		standard_ExecutorFinish(queryDesc);
+	state = pg_yaap_lookup_state(queryDesc);
+	block_nested_yaap =
+		state != NULL ||
+		IsInParallelMode() ||
+		queryDesc == NULL ||
+		!pg_yaap_is_bare_result_driver_plan(queryDesc->plannedstmt);
+
+	if (block_nested_yaap)
+		pg_yaap_executor_nesting++;
+	PG_TRY();
+	{
+		if (prev_ExecutorFinish)
+			prev_ExecutorFinish(queryDesc);
+		else
+			standard_ExecutorFinish(queryDesc);
+	}
+	PG_CATCH();
+	{
+		if (block_nested_yaap)
+			pg_yaap_executor_nesting--;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (block_nested_yaap)
+		pg_yaap_executor_nesting--;
 }
 
 static void

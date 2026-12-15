@@ -3383,6 +3383,65 @@ TestSqlsmithRun49334757102Remediation()
 		auto out_mark = normalizer.Normalize(std::move(r_proj));
 		assert(out_mark != nullptr && out_mark->children.size() == 1);
 		assert(out_mark->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+
+		/* BoundUnusedDuplicateInsensitiveBranches must preserve penetrating table references
+		 * (t != proj->table_index.index) across LOGICAL_PROJECTION so a referenced branch
+		 * below the projection is NOT wrapped in LIMIT 1 while its unreferenced sibling IS. */
+		auto semi_l = make_int_get(20, "semi_l_pen", 1);
+		auto used_r = make_int_get(21, "used_below_proj", 1);
+		auto unused_r = make_int_get(22, "unused_below_proj", 1);
+		auto rhs_cp = std::make_unique<yaap::LogicalCrossProduct>();
+		rhs_cp->estimated_cardinality = 512 * 512;
+		rhs_cp->children.push_back(std::move(used_r));
+		rhs_cp->children.push_back(std::move(unused_r));
+
+		auto pass_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{23});
+		pass_proj->expressions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+		pass_proj->output_names = {"dummy"};
+		pass_proj->children.push_back(std::move(rhs_cp));
+
+		auto pen_eq = yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{20}, yaap::ProjectionIndex{0}},
+				"semi_l_pen", "semi_l_pen_c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{21}, yaap::ProjectionIndex{0}},
+				"used_below_proj", "used_below_proj_c0", LogicalType::Integer()));
+		pen_eq->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "=",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Boolean());
+
+		auto pen_semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
+		pen_semi->conditions.push_back(std::move(pen_eq));
+		pen_semi->children.push_back(std::move(semi_l));
+		pen_semi->children.push_back(std::move(pass_proj));
+
+		auto out_pen = normalizer.Normalize(std::move(pen_semi));
+		assert(out_pen != nullptr);
+		bool used_branch_bounded = false;
+		bool unused_branch_bounded = false;
+		std::vector<const yaap::LogicalOperator *> pen_stack{out_pen.get()};
+		while (!pen_stack.empty())
+		{
+			const auto *cur = pen_stack.back();
+			pen_stack.pop_back();
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_LIMIT && !cur->children.empty())
+			{
+				std::set<size_t> lim_tables;
+				yaap::CollectOutputTables(
+					const_cast<yaap::LogicalOperator *>(cur->children[0].get()), lim_tables);
+				if (lim_tables.count(21) > 0)
+					used_branch_bounded = true;
+				if (lim_tables.count(22) > 0 && lim_tables.count(21) == 0)
+					unused_branch_bounded = true;
+			}
+			for (const auto &ch : cur->children)
+				pen_stack.push_back(ch.get());
+		}
+		assert(!used_branch_bounded);
+		assert(unused_branch_bounded);
 	}
 }
 
