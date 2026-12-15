@@ -1,0 +1,19 @@
+$:
+  vscode:
+    - runner:
+        tags: cnb:arch:amd64
+        cpus: 64
+      docker:
+        build: .ide/Dockerfile
+        image: cnbcool/default-dev-env:latest
+      services:
+        - vscode
+        - docker
+      stages:
+        - name: show-hardware
+          script: |
+            nproc
+            lscpu | sed -n '1,25p' || true
+            free -h
+            df -h
+            df -h /dev/shm || true

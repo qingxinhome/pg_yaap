@@ -380,3 +380,55 @@ jobs:
 
           docker buildx imagetools inspect "${IMAGE}@${SLIM_AMD64}" >/dev/null
           docker buildx imagetools inspect "${FIRST_SLIM_TAG}"
+
+      - name: Mirror amd64 images to CNB registry (optional)
+        continue-on-error: true
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          TAGS_RAW: ${{ steps.meta.outputs.tags }}
+          DIGEST_FILE: /tmp/digests/digest-amd64
+          SLIM_DIGEST_FILE: /tmp/digests/digest-slim-amd64
+          BUILD_SLIM: ${{ github.event_name != 'workflow_dispatch' || inputs.build_slim }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CNB_TOKEN}" ]]; then
+            echo "CNB_TOKEN secret not set; skipping CNB mirror sync."
+            exit 0
+          fi
+
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+
+          IMAGE="${{ steps.repo.outputs.image }}"
+          CNB_IMAGE="docker.cnb.cool/yuuchlab/pg_yaap"
+          DIGEST_AMD64=$(tr -d '[:space:]' < "${DIGEST_FILE}")
+
+          while IFS= read -r full_tag; do
+            [[ -z "${full_tag}" ]] && continue
+            tag_name="${full_tag##*:}"
+            echo "Mirroring ${IMAGE}@${DIGEST_AMD64} -> ${CNB_IMAGE}:${tag_name}"
+            skopeo copy --override-os linux --override-arch amd64 \
+              --src-creds "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+              --dest-creds "cnb:${CNB_TOKEN}" \
+              "docker://${IMAGE}@${DIGEST_AMD64}" \
+              "docker://${CNB_IMAGE}:${tag_name}"
+
+            if [[ "${BUILD_SLIM}" == "true" && -f "${SLIM_DIGEST_FILE}" ]]; then
+              SLIM_AMD64=$(tr -d '[:space:]' < "${SLIM_DIGEST_FILE}")
+              if [[ "${tag_name}" == "latest" ]]; then
+                slim_tag="slim"
+              else
+                slim_tag="${tag_name}-slim"
+              fi
+              echo "Mirroring ${IMAGE}@${SLIM_AMD64} -> ${CNB_IMAGE}:${slim_tag}"
+              skopeo copy --override-os linux --override-arch amd64 \
+                --src-creds "${GITHUB_ACTOR}:${GITHUB_TOKEN}" \
+                --dest-creds "cnb:${CNB_TOKEN}" \
+                "docker://${IMAGE}@${SLIM_AMD64}" \
+                "docker://${CNB_IMAGE}:${slim_tag}"
+            fi
+          done <<< "${TAGS_RAW}"

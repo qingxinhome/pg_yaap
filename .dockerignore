@@ -13,3 +13,5 @@ tmp
 a.txt
 *.deb
 *.tar.gz
+.cnb.yml
+.ide
