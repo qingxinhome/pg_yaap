@@ -395,6 +395,31 @@ class TestFalsePositiveGuards(unittest.TestCase):
         ):
             self.assertTrue(analyze_sql_determinism(v_sql).has_volatile_hint, v_sql)
 
+        # Non-repeatable TABLESAMPLE sampling different error-producing rows across two runs
+        # skips non-internal/non-resource dual-error differences, while still flagging 53*/57*.
+        sql_ts_dual = "SELECT to_ascii(payload, id) FROM rq.chunk_2048 TABLESAMPLE bernoulli(6.9)"
+        h_ts_dual = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42704", error_msg="46 is not a valid encoding code"),
+            yaap_res=SessionResult(ok=False, sqlstate="0A000", error_msg="encoding conversion not supported"),
+            explain_res=SessionResult(ok=True, rows=[("Sample Scan on chunk_2048",)]),
+        )
+        out_ts_dual = h_ts_dual.evaluate_statement(
+            sql_ts_dual, analyze_sql_determinism(sql_ts_dual), recover_on_crash=False
+        )
+        self.assertEqual(out_ts_dual.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_ts_dual.bug_status)
+
+        h_ts_oom = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+            yaap_res=SessionResult(ok=False, sqlstate="53200", error_msg="out of memory"),
+            explain_res=exp_yaap,
+        )
+        out_ts_oom = h_ts_oom.evaluate_statement(
+            sql_ts_dual, analyze_sql_determinism(sql_ts_dual), recover_on_crash=False
+        )
+        self.assertEqual(out_ts_oom.category, BUG_ERROR_MISMATCH)
+        self.assertEqual(out_ts_oom.bug_status, BUG_ERROR_MISMATCH)
+
 
 class TestResultComparator(unittest.TestCase):
     def test_strict_38_digit_decimal_precision(self) -> None:

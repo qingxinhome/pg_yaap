@@ -754,6 +754,15 @@ bool IsSubplanGuaranteedNonThrowing(const LogicalOperator* op) {
     return true;
 }
 
+void ForceSubtreeScansEmptyIfSafe(LogicalOperator* op) {
+    if (!op) {
+        return;
+    }
+    if (SubtreeIsStaticallyEmpty(op) || IsSubplanGuaranteedNonThrowing(op)) {
+        ForceSubtreeScansEmpty(op);
+    }
+}
+
 bool TryExtractBranchOutputs(const LogicalOperator* branch,
                              size_t expected_cols,
                              std::vector<ColumnBinding>& out_bindings,
@@ -1450,14 +1459,6 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoCrossProduct(std::uniqu
         }
     }
 
-    if (cross->children.size() == 2 && cross->children[0] && cross->children[1] &&
-        (SubtreeIsStaticallyEmpty(cross->children[0].get()) ||
-         SubtreeIsStaticallyEmpty(cross->children[1].get()))) {
-        ForceSubtreeScansEmpty(cross->children[0].get());
-        ForceSubtreeScansEmpty(cross->children[1].get());
-        cross_product->estimated_cardinality = 0;
-    }
-
     if (keep_filters.empty()) {
         cross_product->estimated_cardinality =
             cross_product->children[0]->estimated_cardinality * cross_product->children[1]->estimated_cardinality;
@@ -1662,38 +1663,6 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
         plan = PushJoinConditionFilters(*this, std::move(plan));
     }
 
-    if (plan->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-        plan->children.size() == 2 && plan->children[0] && plan->children[1]) {
-        if (SubtreeIsStaticallyEmpty(plan->children[0].get()) ||
-            SubtreeIsStaticallyEmpty(plan->children[1].get())) {
-            ForceSubtreeScansEmpty(plan->children[0].get());
-            ForceSubtreeScansEmpty(plan->children[1].get());
-            plan->estimated_cardinality = 0;
-        }
-    } else if ((plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-                plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
-                plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
-               plan->children.size() == 2 && plan->children[0] && plan->children[1]) {
-        auto* j = static_cast<LogicalComparisonJoin*>(plan.get());
-        if (j->join_type == JOIN_INNER && SubtreeIsStaticallyEmpty(plan.get())) {
-            ForceSubtreeScansEmpty(j->children[0].get());
-            ForceSubtreeScansEmpty(j->children[1].get());
-            plan->estimated_cardinality = 0;
-        } else if (j->join_type == JOIN_SEMI && SubtreeIsStaticallyEmpty(plan.get())) {
-            ForceSubtreeScansEmpty(j->children[0].get());
-            ForceSubtreeScansEmpty(j->children[1].get());
-            plan->estimated_cardinality = 0;
-        } else if ((j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI) &&
-                   SubtreeIsStaticallyEmpty(j->children[0].get())) {
-            ForceSubtreeScansEmpty(j->children[1].get());
-            plan->estimated_cardinality = 0;
-        } else if (j->join_type == JOIN_RIGHT &&
-                   SubtreeIsStaticallyEmpty(j->children[1].get())) {
-            ForceSubtreeScansEmpty(j->children[0].get());
-            plan->estimated_cardinality = 0;
-        }
-    }
-
     if (plan->type != LogicalOperatorType::LOGICAL_FILTER ||
         plan->children.size() != 1 ||
         !plan->children[0]) {
@@ -1854,15 +1823,56 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 			!join->has_mark_index &&
 			join->conditions.empty() &&
 			join->children.size() == 2 && join->children[0] && join->children[1]) {
-			LogicalOperator* inner_op = join->children[0].get();
-			const bool inner_is_cross = (inner_op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+			auto has_any_delim_get = [](auto&& self, const LogicalOperator* op) -> bool {
+				if (!op) return false;
+				if (op->type == LogicalOperatorType::LOGICAL_DELIM_GET) return true;
+				for (const auto& ch : op->children) {
+					if (self(self, ch.get())) return true;
+				}
+				return false;
+			};
+			auto is_uncorr_single_link = [&](const LogicalOperator* op) -> bool {
+				if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+					op->children.size() != 2 || !op->children[0] || !op->children[1]) {
+					return false;
+				}
+				const auto* sj = static_cast<const LogicalComparisonJoin*>(op);
+				return sj->join_type == JOIN_SINGLE &&
+					   !sj->dependent &&
+					   !sj->has_mark_index &&
+					   sj->conditions.empty() &&
+					   !has_any_delim_get(has_any_delim_get, sj->children[1].get());
+			};
+			std::vector<LogicalOperator*> single_chain;
+			std::set<size_t> chain_single_tables;
+			bool chain_all_safe = true;
+			LogicalOperator* cursor = join_plan.get();
+			while (is_uncorr_single_link(cursor)) {
+				single_chain.push_back(cursor);
+				CollectOutputTables(cursor->children[1].get(), chain_single_tables);
+				if (!IsSubplanProvablyAtMostOneRow(cursor->children[1].get()) ||
+					!IsSubplanGuaranteedNonThrowing(cursor->children[1].get())) {
+					chain_all_safe = false;
+				}
+				cursor = cursor->children[0].get();
+			}
+			LogicalOperator* bottom_single = single_chain.empty() ? nullptr : single_chain.back();
+			LogicalOperator* inner_op = bottom_single ? bottom_single->children[0].get() : nullptr;
+			const bool inner_is_cross =
+				inner_op && (inner_op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
 			const bool inner_is_join =
+				inner_op &&
 				(inner_op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 				 inner_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
+			const bool inner_is_delim_join =
+				inner_op && (inner_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
+			const bool inner_is_unguarded_delim_join =
+				inner_is_delim_join &&
+				!static_cast<const LogicalDependentJoin*>(inner_op)->has_branch_guard;
 			bool can_push_inner_left = false;
 			bool can_push_inner_right = false;
 			bool other_side_can_filter_rows = false;
-			if (inner_op->children.size() == 2 && inner_op->children[0] && inner_op->children[1]) {
+			if (inner_op && inner_op->children.size() == 2 && inner_op->children[0] && inner_op->children[1]) {
 				if (inner_is_cross) {
 					can_push_inner_left = true;
 					can_push_inner_right = true;
@@ -1877,17 +1887,14 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 						} else if (ij->join_type == JOIN_LEFT) {
 							can_push_inner_left = true;
 						} else if ((ij->join_type == JOIN_SEMI || ij->join_type == JOIN_ANTI) &&
-								   (!ij->null_keys_match ||
-									inner_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+								   (!ij->null_keys_match || inner_is_delim_join)) {
 							can_push_inner_left = true;
 							other_side_can_filter_rows = true;
 						}
 					}
 				}
 			}
-			if (other_side_can_filter_rows &&
-				(!IsSubplanProvablyAtMostOneRow(join->children[1].get()) ||
-				 !IsSubplanGuaranteedNonThrowing(join->children[1].get()))) {
+			if (other_side_can_filter_rows && !chain_all_safe) {
 				can_push_inner_left = false;
 				can_push_inner_right = false;
 			}
@@ -1896,18 +1903,19 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 				std::set<size_t> inner_right_tables;
 				CollectOutputTables(inner_op->children[0].get(), inner_left_tables);
 				CollectOutputTables(inner_op->children[1].get(), inner_right_tables);
+				const bool allow_throwing_on_left =
+					!other_side_can_filter_rows || (inner_is_unguarded_delim_join && chain_all_safe);
+				const bool allow_throwing_on_right = !other_side_can_filter_rows;
 				size_t left_matches = 0;
 				size_t right_matches = 0;
 				for (const auto& f : keep_filters) {
-					if (other_side_can_filter_rows && !IsGuaranteedNonThrowingPushExpr(f.get())) {
-						continue;
-					}
+					const bool f_safe = IsGuaranteedNonThrowingPushExpr(f.get());
 					std::set<size_t> refs;
 					CollectReferencedTables(f.get(), refs);
 					bool touches_single = false;
 					std::set<size_t> non_single;
 					for (size_t t : refs) {
-						if (right_tables.count(t)) {
+						if (chain_single_tables.count(t)) {
 							touches_single = true;
 						} else {
 							non_single.insert(t);
@@ -1916,32 +1924,39 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 					if (!touches_single || non_single.empty()) {
 						continue;
 					}
-					if (can_push_inner_left && IsSubset(non_single, inner_left_tables)) {
+					if (can_push_inner_left && (allow_throwing_on_left || f_safe) &&
+						IsSubset(non_single, inner_left_tables)) {
 						++left_matches;
-					} else if (can_push_inner_right && IsSubset(non_single, inner_right_tables)) {
+					} else if (can_push_inner_right && (allow_throwing_on_right || f_safe) &&
+							   IsSubset(non_single, inner_right_tables)) {
 						++right_matches;
 					}
 				}
 				if (left_matches > 0 || right_matches > 0) {
 					const size_t target_side = (left_matches >= right_matches && left_matches > 0) ? 0 : 1;
+					const bool allow_throwing =
+						(target_side == 0) ? allow_throwing_on_left : allow_throwing_on_right;
 					std::set<size_t> target_tables =
 						(target_side == 0) ? inner_left_tables : inner_right_tables;
-					target_tables.insert(right_tables.begin(), right_tables.end());
+					target_tables.insert(chain_single_tables.begin(), chain_single_tables.end());
 					std::vector<std::unique_ptr<Expression>> pushed_filters;
 					std::vector<std::unique_ptr<Expression>> remaining_filters;
 					for (auto& f : keep_filters) {
 						std::set<size_t> refs;
 						CollectReferencedTables(f.get(), refs);
 						if (!refs.empty() && IsSubset(refs, target_tables) &&
-							(!other_side_can_filter_rows || IsGuaranteedNonThrowingPushExpr(f.get()))) {
+							(allow_throwing || IsGuaranteedNonThrowingPushExpr(f.get()))) {
 							pushed_filters.push_back(std::move(f));
 						} else {
 							remaining_filters.push_back(std::move(f));
 						}
 					}
-					auto inner_plan = std::move(join->children[0]);
-					join->children[0] = std::move(inner_plan->children[target_side]);
-					join->estimated_cardinality = join->children[0]->estimated_cardinality;
+					auto inner_plan = std::move(bottom_single->children[0]);
+					bottom_single->children[0] = std::move(inner_plan->children[target_side]);
+					const size_t base_card = bottom_single->children[0]->estimated_cardinality;
+					for (LogicalOperator* s_op : single_chain) {
+						s_op->estimated_cardinality = base_card;
+					}
 					inner_plan->children[target_side] =
 						Rewrite(MakeFilterNode(std::move(join_plan), std::move(pushed_filters)));
 					if (remaining_filters.empty()) {
@@ -2367,6 +2382,43 @@ void OrderFilterConjunctsInPlan(LogicalOperator* op) {
     }
 }
 
+void PropagateEmptySubtreesIfSafe(LogicalOperator* op) {
+    if (!op) {
+        return;
+    }
+    for (auto& ch : op->children) {
+        PropagateEmptySubtreesIfSafe(ch.get());
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+        op->children.size() == 2 && op->children[0] && op->children[1]) {
+        if (SubtreeIsStaticallyEmpty(op->children[0].get()) ||
+            SubtreeIsStaticallyEmpty(op->children[1].get())) {
+            ForceSubtreeScansEmptyIfSafe(op->children[0].get());
+            ForceSubtreeScansEmptyIfSafe(op->children[1].get());
+            op->estimated_cardinality = 0;
+        }
+    } else if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+                op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+               op->children.size() == 2 && op->children[0] && op->children[1]) {
+        auto* j = static_cast<LogicalComparisonJoin*>(op);
+        if ((j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI) &&
+            SubtreeIsStaticallyEmpty(op)) {
+            ForceSubtreeScansEmptyIfSafe(j->children[0].get());
+            ForceSubtreeScansEmptyIfSafe(j->children[1].get());
+            op->estimated_cardinality = 0;
+        } else if ((j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI) &&
+                   SubtreeIsStaticallyEmpty(j->children[0].get())) {
+            ForceSubtreeScansEmptyIfSafe(j->children[1].get());
+            op->estimated_cardinality = 0;
+        } else if (j->join_type == JOIN_RIGHT &&
+                   SubtreeIsStaticallyEmpty(j->children[1].get())) {
+            ForceSubtreeScansEmptyIfSafe(j->children[0].get());
+            op->estimated_cardinality = 0;
+        }
+    }
+}
+
 std::unique_ptr<LogicalOperator> FilterPushdown::Optimize(std::unique_ptr<LogicalOperator> plan) {
     if (!plan) {
         return nullptr;
@@ -2374,6 +2426,7 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Optimize(std::unique_ptr<Logica
     FoldConstantNullExpressionsInPlan(plan.get());
     CheckMarkToSemi(plan.get(), {});
     plan = Rewrite(std::move(plan));
+    PropagateEmptySubtreesIfSafe(plan.get());
     OrderFilterConjunctsInPlan(plan.get());
     return plan;
 }

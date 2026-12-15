@@ -1090,25 +1090,32 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(expr);
 			bool agg_safe = agg->bound_agg.IsCountStar() ||
 							agg->bound_agg.IsCount() ||
+							agg->bound_agg.IsRegrCount() ||
 							agg->bound_agg.IsMin() ||
-							agg->bound_agg.IsMax();
+							agg->bound_agg.IsMax() ||
+							agg->bound_agg.IsBoolAnd() ||
+							agg->bound_agg.IsBoolOr() ||
+							agg->bound_agg.IsBitwise();
 			if (!agg_safe && agg->children.size() == 1 && agg->children[0] != nullptr)
 			{
 				const auto &arg_lt = agg->children[0]->return_type;
 				const auto &ret_lt = agg->return_type;
 				const int max_ret_digits =
 					(ret_lt.physical_type == PhysicalType::INT128) ? 38 : 18;
-				if (agg->bound_agg.IsAvg() &&
+				if ((agg->bound_agg.IsAvg() ||
+					 agg->bound_agg.IsStddevSamp() ||
+					 agg->bound_agg.IsStddevPop()) &&
 					ret_lt.id == LogicalTypeId::DECIMAL &&
 					ret_lt.scale >= 0)
 				{
 					/* DecimalAccum192 accumulates exact 192-bit sums (never overflowing
-					 * for <= 2^61-1 rows of <= 128-bit inputs), and TryAverage192 divides
-					 * by count before scaling by 10^max(0, s_out - s_in). */
+					 * for <= 2^61-1 rows of <= 128-bit inputs); stddev of values in
+					 * [-M, M] is bounded by sqrt(2)*M (at most +1 integer digit). */
+					const int extra_digit = agg->bound_agg.IsAvg() ? 0 : 1;
 					if ((arg_lt.id == LogicalTypeId::SMALLINT ||
 						 arg_lt.id == LogicalTypeId::INTEGER ||
 						 arg_lt.id == LogicalTypeId::BIGINT) &&
-						19 + static_cast<int>(ret_lt.scale) <= max_ret_digits)
+						19 + extra_digit + static_cast<int>(ret_lt.scale) <= max_ret_digits)
 					{
 						agg_safe = true;
 					}
@@ -1116,7 +1123,7 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 							 !arg_lt.IsUnconstrainedDecimal() &&
 							 arg_lt.precision >= 1 && arg_lt.precision <= 38 &&
 							 arg_lt.scale >= 0 &&
-							 static_cast<int>(arg_lt.precision) +
+							 static_cast<int>(arg_lt.precision) + extra_digit +
 								 std::max(0, static_cast<int>(ret_lt.scale) - static_cast<int>(arg_lt.scale)) <=
 								 max_ret_digits)
 					{
@@ -1179,7 +1186,8 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 bool
 IsFusionSafeAggregateExpr(const yaap::BoundAggregateExpression *agg) noexcept
 {
-	if (!agg || agg->is_distinct || agg->is_ordered_set ||
+	if (!agg || agg->bound_agg.is_generic_callback ||
+		agg->is_distinct || agg->is_ordered_set ||
 		!agg->order_by.empty() || !agg->direct_args.empty())
 		return false;
 	return IsGuaranteedNonThrowingExpr(

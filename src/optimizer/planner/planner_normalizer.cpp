@@ -529,6 +529,474 @@ void HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator>& nod
     }
 }
 
+void CollectSubtreeBindingsNorm(const LogicalOperator* op, std::set<BindingKey>& out) {
+    if (!op) return;
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            for (const auto& e : static_cast<const LogicalGet*>(op)->filters) CollectExprBindings(e.get(), out);
+            break;
+        case LogicalOperatorType::LOGICAL_VALUES:
+            for (const auto& r : static_cast<const LogicalValues*>(op)->rows) {
+                for (const auto& e : r) CollectExprBindings(e.get(), out);
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_FILTER:
+            for (const auto& e : static_cast<const LogicalFilter*>(op)->expressions) CollectExprBindings(e.get(), out);
+            break;
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            for (const auto& e : static_cast<const LogicalProjection*>(op)->expressions) CollectExprBindings(e.get(), out);
+            break;
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            const auto* agg = static_cast<const LogicalAggregate*>(op);
+            for (const auto& e : agg->groups) CollectExprBindings(e.get(), out);
+            for (const auto& e : agg->expressions) CollectExprBindings(e.get(), out);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            for (const auto& e : j->conditions) CollectExprBindings(e.get(), out);
+            if (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+                for (const auto& cb : static_cast<const LogicalDependentJoin*>(op)->correlated_columns) {
+                    out.insert({cb.table_index.index, cb.column_index.index});
+                }
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_ORDER:
+            for (const auto& o : static_cast<const LogicalOrder*>(op)->orders) CollectExprBindings(o.expression.get(), out);
+            break;
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            for (const auto& e : static_cast<const LogicalDistinct*>(op)->expressions) CollectExprBindings(e.get(), out);
+            break;
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            const auto* win = static_cast<const LogicalWindow*>(op);
+            for (const auto& e : win->partitions) CollectExprBindings(e.get(), out);
+            for (const auto& o : win->orders) CollectExprBindings(o.expression.get(), out);
+            for (const auto& w : win->window_exprs) {
+                for (const auto& a : w.args) CollectExprBindings(a.get(), out);
+                CollectExprBindings(w.filter_expr.get(), out);
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto* lim = static_cast<const LogicalLimit*>(op);
+            CollectExprBindings(lim->limit_count.get(), out);
+            CollectExprBindings(lim->limit_offset.get(), out);
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            CollectExprBindings(static_cast<const LogicalExpandRows*>(op)->repeat_count.get(), out);
+            break;
+        case LogicalOperatorType::LOGICAL_DELIM_GET: {
+            const auto* dg = static_cast<const LogicalDelimGet*>(op);
+            for (const auto& cb : dg->outer_bindings) {
+                out.insert({cb.table_index.index, cb.column_index.index});
+            }
+            for (const auto& cb : dg->correlated_columns) {
+                out.insert({cb.table_index.index, cb.column_index.index});
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    for (const auto& ch : op->children) {
+        CollectSubtreeBindingsNorm(ch.get(), out);
+    }
+}
+
+void CollectExprReferencedTablesNorm(const Expression* e, std::set<size_t>& tables) {
+    if (!e) return;
+    CollectReferencedTables(const_cast<Expression*>(e), tables);
+}
+
+void CollectSubtreeReferencedTablesNorm(const LogicalOperator* op, std::set<size_t>& tables) {
+    if (!op) return;
+    std::set<BindingKey> bindings;
+    CollectSubtreeBindingsNorm(op, bindings);
+    for (const auto& bk : bindings) {
+        tables.insert(bk.first);
+    }
+}
+
+void StripSemiAntiMarkRedundantDistinct(std::unique_ptr<LogicalOperator>& right_child,
+                                        const std::vector<std::unique_ptr<Expression>>& join_conditions,
+                                        bool& changed) {
+    std::set<BindingKey> required_bindings;
+    for (const auto& cond : join_conditions) {
+        CollectExprBindings(cond.get(), required_bindings);
+    }
+    std::unique_ptr<LogicalOperator>* slot = &right_child;
+    while (*slot && (*slot)->children.size() == 1 && (*slot)->children[0]) {
+        if ((*slot)->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+            const auto* proj = static_cast<const LogicalProjection*>(slot->get());
+            for (const auto& e : proj->expressions) {
+                if (!IsNonThrowingExpr(e.get())) return;
+            }
+            std::set<BindingKey> next_required;
+            for (const auto& bk : required_bindings) {
+                if (bk.first == proj->table_index.index) {
+                    if (bk.second < proj->expressions.size()) {
+                        CollectExprBindings(proj->expressions[bk.second].get(), next_required);
+                    }
+                } else {
+                    next_required.insert(bk);
+                }
+            }
+            required_bindings = std::move(next_required);
+            slot = &(*slot)->children[0];
+            continue;
+        }
+        if ((*slot)->type == LogicalOperatorType::LOGICAL_FILTER) {
+            const auto* flt = static_cast<const LogicalFilter*>(slot->get());
+            for (const auto& e : flt->expressions) {
+                if (!IsNonThrowingExpr(e.get())) return;
+                CollectExprBindings(e.get(), required_bindings);
+            }
+            slot = &(*slot)->children[0];
+            continue;
+        }
+        if ((*slot)->type == LogicalOperatorType::LOGICAL_ORDER) {
+            const auto* ord = static_cast<const LogicalOrder*>(slot->get());
+            for (const auto& o : ord->orders) {
+                if (!IsNonThrowingExpr(o.expression.get())) return;
+            }
+            slot = &(*slot)->children[0];
+            continue;
+        }
+        if ((*slot)->type == LogicalOperatorType::LOGICAL_DISTINCT) {
+            auto* dist = static_cast<LogicalDistinct*>(slot->get());
+            std::set<BindingKey> distinct_col_keys;
+            for (const auto& e : dist->expressions) {
+                if (!IsNonThrowingExpr(e.get())) return;
+                if (e && e->type == ExpressionType::BOUND_COLUMN_REF) {
+                    const auto* cr = static_cast<const BoundColumnRefExpression*>(e.get());
+                    distinct_col_keys.insert({cr->binding.table_index.index, cr->binding.column_index.index});
+                }
+            }
+            if (!dist->expressions.empty() && !required_bindings.empty()) {
+                std::set<size_t> child_tables;
+                decorrelate_detail::CollectExposedOutputTables(dist->children[0].get(), child_tables);
+                for (const auto& req : required_bindings) {
+                    if (child_tables.count(req.first) > 0 && distinct_col_keys.count(req) == 0) {
+                        /* DISTINCT ON (k) where a non-key column is referenced above: preserve DISTINCT. */
+                        return;
+                    }
+                }
+            }
+            *slot = std::move(dist->children[0]);
+            changed = true;
+            continue;
+        }
+        break;
+    }
+}
+
+bool SubtreeHasDelimGetNorm(const LogicalOperator* op) {
+    if (!op) return false;
+    if (op->type == LogicalOperatorType::LOGICAL_DELIM_GET) return true;
+    for (const auto& ch : op->children) {
+        if (SubtreeHasDelimGetNorm(ch.get())) return true;
+    }
+    return false;
+}
+
+void BoundUnusedDuplicateInsensitiveBranches(std::unique_ptr<LogicalOperator>& node,
+                                             const std::set<size_t>& required_tables_above,
+                                             const std::set<size_t>& correlated_outer_tables,
+                                             bool& changed) {
+    if (!node) return;
+    switch (node->type) {
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            if (node->children.size() != 1 || !node->children[0]) return;
+            auto* proj = static_cast<LogicalProjection*>(node.get());
+            std::set<size_t> child_req;
+            if (required_tables_above.count(proj->table_index.index) > 0) {
+                for (const auto& e : proj->expressions) {
+                    CollectExprReferencedTablesNorm(e.get(), child_req);
+                }
+            }
+            BoundUnusedDuplicateInsensitiveBranches(
+                node->children[0], child_req, correlated_outer_tables, changed);
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            if (node->children.size() != 1 || !node->children[0]) return;
+            std::set<size_t> child_req = required_tables_above;
+            for (const auto& e : static_cast<LogicalFilter*>(node.get())->expressions) {
+                CollectExprReferencedTablesNorm(e.get(), child_req);
+            }
+            BoundUnusedDuplicateInsensitiveBranches(
+                node->children[0], child_req, correlated_outer_tables, changed);
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_DISTINCT: {
+            if (node->children.size() != 1 || !node->children[0]) return;
+            std::set<size_t> child_req = required_tables_above;
+            const auto* dist = static_cast<const LogicalDistinct*>(node.get());
+            if (dist->expressions.empty()) {
+                decorrelate_detail::CollectExposedOutputTables(node->children[0].get(), child_req);
+            } else {
+                for (const auto& e : dist->expressions) {
+                    CollectExprReferencedTablesNorm(e.get(), child_req);
+                }
+            }
+            BoundUnusedDuplicateInsensitiveBranches(
+                node->children[0], child_req, correlated_outer_tables, changed);
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_ORDER: {
+            if (node->children.size() != 1 || !node->children[0]) return;
+            std::set<size_t> child_req = required_tables_above;
+            for (const auto& o : static_cast<LogicalOrder*>(node.get())->orders) {
+                CollectExprReferencedTablesNorm(o.expression.get(), child_req);
+            }
+            BoundUnusedDuplicateInsensitiveBranches(
+                node->children[0], child_req, correlated_outer_tables, changed);
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            if (node->children.size() != 2 || !node->children[0] || !node->children[1]) return;
+            auto bound_or_recurse_side = [&](std::unique_ptr<LogicalOperator>& side,
+                                             const std::set<size_t>& side_needed,
+                                             const std::set<size_t>& side_corr_outer) {
+                if (side_needed.empty() &&
+                    !IsProvablyAtMostOneRow(side.get()) &&
+                    !SubtreeHasDelimGetNorm(side.get()) &&
+                    !SubtreeReferencesAnyTableSet(side.get(), side_corr_outer) &&
+                    SubtreeIsNonThrowingForEmptyPrune(side.get())) {
+                    auto lim = std::make_unique<LogicalLimit>();
+                    lim->limit_count = std::make_unique<BoundConstantExpression>(
+                        core::Value::Bigint(1));
+                    lim->estimated_cardinality =
+                        std::min<size_t>(1, side->estimated_cardinality);
+                    lim->children.push_back(std::move(side));
+                    side = std::move(lim);
+                    changed = true;
+                } else {
+                    BoundUnusedDuplicateInsensitiveBranches(
+                        side, side_needed, side_corr_outer, changed);
+                }
+            };
+            std::set<size_t> needed = required_tables_above;
+            std::set<size_t> left_tables;
+            decorrelate_detail::CollectExposedOutputTables(node->children[0].get(), left_tables);
+            std::set<size_t> right_corr_outer = correlated_outer_tables;
+            if (node->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+                auto* j = static_cast<LogicalComparisonJoin*>(node.get());
+                if (j->null_aware_mark) return;
+                for (const auto& c : j->conditions) {
+                    CollectExprReferencedTablesNorm(c.get(), needed);
+                }
+                if (j->dependent ||
+                    node->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                    node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+                    right_corr_outer.insert(left_tables.begin(), left_tables.end());
+                    std::set<size_t> rhs_refs;
+                    CollectSubtreeReferencedTablesNorm(node->children[1].get(), rhs_refs);
+                    for (size_t t : rhs_refs) {
+                        if (left_tables.count(t) > 0) needed.insert(t);
+                    }
+                    if (node->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                        node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+                        for (const auto& cb : static_cast<const LogicalDependentJoin*>(node.get())->correlated_columns) {
+                            if (left_tables.count(cb.table_index.index) > 0) {
+                                needed.insert(cb.table_index.index);
+                            }
+                        }
+                    }
+                }
+                if (j->join_type == JOIN_SINGLE && !j->has_mark_index) {
+                    std::set<size_t> left_needed;
+                    for (size_t t : left_tables) {
+                        if (needed.count(t) > 0) left_needed.insert(t);
+                    }
+                    bound_or_recurse_side(node->children[0], left_needed, correlated_outer_tables);
+                    return;
+                }
+                if (j->join_type == JOIN_SEMI || j->join_type == JOIN_ANTI) {
+                    std::set<size_t> left_needed;
+                    for (size_t t : left_tables) {
+                        if (needed.count(t) > 0) left_needed.insert(t);
+                    }
+                    std::set<size_t> right_tables;
+                    decorrelate_detail::CollectExposedOutputTables(node->children[1].get(), right_tables);
+                    std::set<size_t> right_needed;
+                    for (size_t t : right_tables) {
+                        if (needed.count(t) > 0) right_needed.insert(t);
+                    }
+                    bound_or_recurse_side(node->children[0], left_needed, correlated_outer_tables);
+                    bound_or_recurse_side(node->children[1], right_needed, right_corr_outer);
+                    return;
+                }
+                if (j->join_type != JOIN_INNER) return;
+            }
+            for (size_t s = 0; s < 2; ++s) {
+                std::set<size_t> side_tables;
+                if (s == 0) {
+                    side_tables = left_tables;
+                } else {
+                    decorrelate_detail::CollectExposedOutputTables(node->children[1].get(), side_tables);
+                }
+                std::set<size_t> side_needed;
+                for (size_t t : side_tables) {
+                    if (needed.count(t) > 0) side_needed.insert(t);
+                }
+                bound_or_recurse_side(
+                    node->children[s],
+                    side_needed,
+                    s == 1 ? right_corr_outer : correlated_outer_tables);
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+void BoundAllSemiAntiMarkUnusedBranches(std::unique_ptr<LogicalOperator>& plan, bool& changed) {
+    if (!plan) return;
+    for (auto& ch : plan->children) {
+        BoundAllSemiAntiMarkUnusedBranches(ch, changed);
+    }
+    if ((plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+         plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+         plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+        plan->children.size() == 2 && plan->children[0] && plan->children[1]) {
+        auto* j = static_cast<LogicalComparisonJoin*>(plan.get());
+        if ((j->join_type == JOIN_SEMI || j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK) &&
+            !j->null_aware_mark) {
+            std::set<size_t> cond_req;
+            for (const auto& c : j->conditions) {
+                CollectExprReferencedTablesNorm(c.get(), cond_req);
+            }
+            std::set<size_t> outer_tables;
+            if (j->dependent || plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+                decorrelate_detail::CollectExposedOutputTables(plan->children[0].get(), outer_tables);
+            }
+            BoundUnusedDuplicateInsensitiveBranches(
+                plan->children[1], cond_req, outer_tables, changed);
+        }
+    }
+}
+
+void LiftOuterPassThroughProjectionsFromSpine(LogicalOperator* op,
+                                              const std::set<size_t>& exposed_left_tables,
+                                              const std::set<BindingKey>& pinned_above,
+                                              std::map<BindingKey, ColumnBinding>& global_replacements,
+                                              std::map<BindingKey, ColumnBinding>& local_replacements,
+                                              bool& changed) {
+    if (!op || exposed_left_tables.empty()) return;
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            auto* proj = static_cast<LogicalProjection*>(op);
+            for (size_t p = 0; p < proj->expressions.size(); ++p) {
+                const BindingKey pkey{proj->table_index.index, p};
+                if (pinned_above.count(pkey) > 0 || !proj->expressions[p] ||
+                    proj->expressions[p]->type != ExpressionType::BOUND_COLUMN_REF) {
+                    continue;
+                }
+                const auto* cr = static_cast<const BoundColumnRefExpression*>(proj->expressions[p].get());
+                ColumnBinding target = cr->binding;
+                auto rit = global_replacements.find({target.table_index.index, target.column_index.index});
+                while (rit != global_replacements.end()) {
+                    target = rit->second;
+                    rit = global_replacements.find({target.table_index.index, target.column_index.index});
+                }
+                if (exposed_left_tables.count(target.table_index.index) == 0) {
+                    continue;
+                }
+                global_replacements[pkey] = target;
+                local_replacements[pkey] = target;
+                proj->expressions[p] = std::make_unique<BoundConstantExpression>(
+                    core::Value::Null(cr->return_type));
+                if (p < proj->output_semantic_keys.size()) {
+                    proj->output_semantic_keys[p].clear();
+                }
+                changed = true;
+            }
+            if (op->children.size() == 1) {
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[0].get(), exposed_left_tables, pinned_above,
+                    global_replacements, local_replacements, changed);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_FILTER:
+            if (op->children.size() == 1) {
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[0].get(), exposed_left_tables, pinned_above,
+                    global_replacements, local_replacements, changed);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_ORDER:
+            if (op->children.size() == 1) {
+                std::set<BindingKey> child_pinned = pinned_above;
+                for (const auto& o : static_cast<const LogicalOrder*>(op)->orders) {
+                    CollectExprBindings(o.expression.get(), child_pinned);
+                }
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[0].get(), exposed_left_tables, child_pinned,
+                    global_replacements, local_replacements, changed);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto* lim = static_cast<const LogicalLimit*>(op);
+            if (!lim->limit_with_ties && op->children.size() == 1) {
+                std::set<BindingKey> child_pinned = pinned_above;
+                CollectExprBindings(lim->limit_count.get(), child_pinned);
+                CollectExprBindings(lim->limit_offset.get(), child_pinned);
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[0].get(), exposed_left_tables, child_pinned,
+                    global_replacements, local_replacements, changed);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            if (op->children.size() == 2) {
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[0].get(), exposed_left_tables, pinned_above,
+                    global_replacements, local_replacements, changed);
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[1].get(), exposed_left_tables, pinned_above,
+                    global_replacements, local_replacements, changed);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            auto* j = static_cast<LogicalComparisonJoin*>(op);
+            if (j->dependent || op->children.size() != 2) return;
+            if (j->join_type == JOIN_INNER && !j->null_aware_mark) {
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[0].get(), exposed_left_tables, pinned_above,
+                    global_replacements, local_replacements, changed);
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[1].get(), exposed_left_tables, pinned_above,
+                    global_replacements, local_replacements, changed);
+            } else if (j->join_type == JOIN_LEFT || j->join_type == JOIN_SEMI ||
+                       j->join_type == JOIN_ANTI || j->join_type == JOIN_SINGLE ||
+                       j->join_type == JOIN_MARK) {
+                std::set<BindingKey> child_pinned = pinned_above;
+                for (const auto& cond : j->conditions) {
+                    CollectExprBindings(cond.get(), child_pinned);
+                }
+                CollectSubtreeBindingsNorm(op->children[1].get(), child_pinned);
+                LiftOuterPassThroughProjectionsFromSpine(
+                    op->children[0].get(), exposed_left_tables, child_pinned,
+                    global_replacements, local_replacements, changed);
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
+
 void StripSemiAntiMarkRedundantLimit(std::unique_ptr<LogicalOperator>& right_child,
                                      bool can_strip_positive_limit,
                                      bool& changed) {
@@ -617,6 +1085,7 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
     if ((join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI || join->join_type == JOIN_MARK) &&
         !join->null_aware_mark) {
         StripSemiAntiMarkRedundantLimit(plan->children[1], join->conditions.empty(), changed);
+        StripSemiAntiMarkRedundantDistinct(plan->children[1], join->conditions, changed);
         if ((join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI) &&
             SubtreeIsStaticallyEmptyPreDecorrelate(plan->children[1].get()) &&
             SubtreeIsNonThrowingForEmptyPrune(plan->children[1].get())) {
@@ -667,9 +1136,9 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
     }
 
     /* Hoist uncorrelated scalar JOIN_SINGLE subqueries out of JOIN_INNER
-     * dependent subtrees onto children[0] so scalar subqueries evaluate once per
-     * outer tuple instead of across the inner Cartesian/range fanout, and allow
-     * top_proj lifting below to remove them from the dependent inner projection. */
+     * dependent subtrees onto children[0] BEFORE lifting pass-through projections,
+     * so hoisted scalar tables join exposed_left_tables and can also be lifted out
+     * of dependent inner projections in the same pass. */
     if (!has_top_ungrouped_agg && join->join_type == JOIN_INNER) {
         std::vector<std::unique_ptr<LogicalOperator>> hoisted_singles;
         HoistUncorrelatedSingleJoinsFromSpine(plan->children[1], hoistable_outer_tables, hoisted_singles);
@@ -685,60 +1154,22 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
         }
     }
 
-    /* Lift outer-only BoundColumnRef pass-through expressions out of JOIN_INNER
-     * dependent join's top LogicalProjection so wide/TOAST outer columns never
-     * enter DELIM_GET or force fake correlation across inner LIMITs. */
-    if (!has_top_ungrouped_agg && join->join_type == JOIN_INNER) {
-        std::set<BindingKey> pinned_above_proj;
-        LogicalOperator* cur = plan->children[1].get();
-        while (cur && cur->type != LogicalOperatorType::LOGICAL_PROJECTION) {
-            if (cur->type == LogicalOperatorType::LOGICAL_LIMIT &&
-                !static_cast<const LogicalLimit*>(cur)->limit_with_ties &&
-                cur->children.size() == 1) {
-                const auto* lim = static_cast<const LogicalLimit*>(cur);
-                CollectExprBindings(lim->limit_count.get(), pinned_above_proj);
-                CollectExprBindings(lim->limit_offset.get(), pinned_above_proj);
-                cur = cur->children[0].get();
-            } else if (cur->type == LogicalOperatorType::LOGICAL_FILTER && cur->children.size() == 1) {
-                for (const auto& e : static_cast<const LogicalFilter*>(cur)->expressions) {
-                    CollectExprBindings(e.get(), pinned_above_proj);
-                }
-                cur = cur->children[0].get();
-            } else if (cur->type == LogicalOperatorType::LOGICAL_ORDER && cur->children.size() == 1) {
-                for (const auto& o : static_cast<const LogicalOrder*>(cur)->orders) {
-                    CollectExprBindings(o.expression.get(), pinned_above_proj);
-                }
-                cur = cur->children[0].get();
-            } else {
-                cur = nullptr;
-            }
-        }
-        if (cur && cur->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-            auto* top_proj = static_cast<LogicalProjection*>(cur);
-            for (size_t p = 0; p < top_proj->expressions.size(); ++p) {
-                const BindingKey pkey{top_proj->table_index.index, p};
-                if (pinned_above_proj.count(pkey) > 0 || !top_proj->expressions[p] ||
-                    top_proj->expressions[p]->type != ExpressionType::BOUND_COLUMN_REF) {
-                    continue;
-                }
-                const auto* cr = static_cast<const BoundColumnRefExpression*>(top_proj->expressions[p].get());
-                ColumnBinding target = cr->binding;
-                auto rit = replacements.find({target.table_index.index, target.column_index.index});
-                while (rit != replacements.end()) {
-                    target = rit->second;
-                    rit = replacements.find({target.table_index.index, target.column_index.index});
-                }
-                if (exposed_left_tables.count(target.table_index.index) == 0) {
-                    continue;
-                }
-                replacements[pkey] = target;
-                top_proj->expressions[p] = std::make_unique<BoundConstantExpression>(
-                    core::Value::Null(cr->return_type));
-                if (p < top_proj->output_semantic_keys.size()) {
-                    top_proj->output_semantic_keys[p].clear();
-                }
-                changed = true;
-            }
+    /* Lift outer-only BoundColumnRef pass-through expressions out of projections
+     * along the non-nullable spine of JOIN_INNER / JOIN_SEMI / JOIN_ANTI / JOIN_MARK
+     * dependent subtrees so wide/TOAST outer columns, hoisted scalar subqueries,
+     * and pass-through LATERAL aliases never force fake correlation. */
+    if (!has_top_ungrouped_agg && !join->null_aware_mark &&
+        (join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI ||
+         join->join_type == JOIN_ANTI || join->join_type == JOIN_MARK)) {
+        std::set<BindingKey> pinned_above;
+        std::map<BindingKey, ColumnBinding> local_replacements;
+        const std::set<size_t>& lift_tables =
+            (join->join_type == JOIN_INNER) ? exposed_left_tables : hoistable_outer_tables;
+        LiftOuterPassThroughProjectionsFromSpine(
+            plan->children[1].get(), lift_tables, pinned_above,
+            replacements, local_replacements, changed);
+        if (!local_replacements.empty()) {
+            RemapPlanColumnBindings(plan->children[1].get(), local_replacements);
         }
     }
 
@@ -746,6 +1177,16 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
         for (auto& cond : join->conditions) {
             RemapExpressionBindings(cond.get(), replacements);
         }
+    }
+
+    if ((join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI || join->join_type == JOIN_MARK) &&
+        !join->null_aware_mark) {
+        std::set<size_t> cond_req;
+        for (const auto& c : join->conditions) {
+            CollectExprReferencedTablesNorm(c.get(), cond_req);
+        }
+        BoundUnusedDuplicateInsensitiveBranches(
+            plan->children[1], cond_req, hoistable_outer_tables, changed);
     }
 
     /* If no outer references remain inside children[1], convert directly into a
@@ -994,13 +1435,20 @@ std::unique_ptr<LogicalOperator> PlannerNormalizer::Normalize(std::unique_ptr<Lo
         plan = remove_unused_columns.Optimize(std::move(plan));
         std::map<BindingKey, ColumnBinding> lifted_replacements;
         const std::set<size_t> empty_outer_tables;
-        PrepareDependentJoinsForDecorrelation(plan, empty_outer_tables, lifted_replacements, iteration_changed);
+        bool prep_changed = false;
+        PrepareDependentJoinsForDecorrelation(plan, empty_outer_tables, lifted_replacements, prep_changed);
+        if (prep_changed) {
+            iteration_changed = true;
+        }
         if (!lifted_replacements.empty()) {
             RemapPlanColumnBindings(plan.get(), lifted_replacements);
+        }
+        if (prep_changed || !lifted_replacements.empty()) {
             plan = remove_unused_columns.Optimize(std::move(plan));
         }
         RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);
         RunSubqueryCleanupLoop(plan, iteration_changed);
+        BoundAllSemiAntiMarkUnusedBranches(plan, iteration_changed);
         if (!iteration_changed) {
             break;
         }

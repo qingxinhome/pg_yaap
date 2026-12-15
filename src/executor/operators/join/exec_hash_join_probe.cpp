@@ -2423,6 +2423,11 @@ OperatorResultType ExecHashJoinProbe::Execute(ExecCtx &ctx, PipelineChunk &in,
 				for (uint16_t lrow = 0; lrow < in_logical; ++lrow)
 					local.selection[local.selection_count++] = in.physical_row(lrow);
 			} else {
+				if (state.chunk_charged_bytes > sizeof(PipelineChunk)) {
+					buffer::YaapBufferReleaseExternalBytes(
+						state.buffer_budget, state.chunk_charged_bytes - sizeof(PipelineChunk));
+					state.chunk_charged_bytes = sizeof(PipelineChunk);
+				}
 				state.stream_chunk->reset();
 				uint64_t batch_hashes[PIPELINE_DEFAULT_CHUNK_SIZE];
 				HashGroupBatchLogical(global.keys, in, batch_hashes);

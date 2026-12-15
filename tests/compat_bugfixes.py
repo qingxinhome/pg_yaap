@@ -2937,6 +2937,176 @@ REVOKE ALL ON FUNCTION {SCHEMA}.pr79_secret_stable(int) FROM PUBLIC;
         assert_error(qname, q_cast_tm, 'invalid interval typmod', expect_yaap=None, workers_list=(1, 2))
 
 
+def test_sqlsmith_run_49334757102_fixes():
+    """Regression coverage for Nightly SQLsmith run 49334757102 architectural fixes."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE arch2_empty (id int, val text);
+CREATE TABLE arch2_extreme_i8 (id int, i4 int, v_big bigint);
+INSERT INTO arch2_extreme_i8 VALUES
+  (1, 2147483647, -9223372036854775808),
+  (2, 10, 0),
+  (3, 20, 9223372036854775807);
+ANALYZE arch2_extreme_i8;
+
+CREATE TABLE arch2_wide_toast (id int, big_txt text);
+INSERT INTO arch2_wide_toast
+SELECT g, 'hdr_' || lpad((g % 19)::text, 4, '0') || '_' || repeat(chr(97 + (g % 23)), 4200)
+FROM generate_series(1, 180) g;
+ANALYZE arch2_wide_toast;
+
+CREATE OR REPLACE FUNCTION arch2_nested_sql_fn(lim int)
+RETURNS bigint
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT count(*) FROM arch_win_left r1 JOIN arch_win_right r2 ON r1.id = r2.id WHERE r1.id <= lim;
+$$;
+""")
+
+    # 1. Nested ExecutorRun hook bypass: fallback query calling SQL function / pg_get_ruledef
+    #    must not trigger recursive pg_yaap parallel planner/worker startup.
+    assert_parity(
+        'run49334757102_executor_nesting_bypasses_inner_sql_fn_hooks',
+        'SELECT id, arch2_nested_sql_fn(id), pg_catalog.pg_get_ruledef(0::oid) '
+        'FROM arch_num_boundary ORDER BY id;',
+        expect_yaap=False,
+        workers_list=(1, 4),
+    )
+
+    # 2. Unreferenced non-inverted JOIN_MARK must not become row-filtering JOIN_SEMI (cba4ce020cb4).
+    assert_parity(
+        'run49334757102_unreferenced_exists_mark_preserves_outer_rows',
+        'SELECT id, CASE WHEN EXISTS (SELECT 1 FROM arch2_empty e WHERE e.id = arch_num_boundary.id) '
+        '                THEN CAST(NULL AS int) ELSE CAST(NULL AS int) END '
+        'FROM arch_num_boundary ORDER BY id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 3. BoolExpr pre-SubLink deterministic short-circuit + onetime_gate below throwing projection.
+    assert_parity(
+        'run49334757102_boolexpr_short_circuit_and_onetime_gate_below_projection',
+        'SELECT id FROM arch_num_boundary '
+        'WHERE (18 IS NOT NULL) OR EXISTS (SELECT 1 FROM arch_num_boundary WHERE 1 / 0 = 1) '
+        'ORDER BY id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'run49334757102_false_onetime_gate_suppresses_throwing_projection',
+        'SELECT 1 / (id - id) FROM arch_num_boundary WHERE (SELECT max(id) FROM arch_num_boundary) < -999999;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 4. Cardinality-checking JOIN_SINGLE retention (883e572549dd) & throwing outer scan next to empty LATERAL (49120f7dd418).
+    assert_error(
+        'run49334757102_unused_scalar_sublink_retains_cardinality_violation',
+        'SELECT NULL AS c2 FROM LATERAL (SELECT WHERE NULL LIMIT ALL) AS subq_0 '
+        'WHERE (SELECT NULL) ~<~ (SELECT NULL FROM arch_win_left);',
+        'more than one row returned by a subquery used as an expression',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'run49334757102_throwing_outer_filter_preserved_beside_empty_lateral',
+        'SELECT sub.k, r0.id FROM arch_num_boundary r0, '
+        'LATERAL (SELECT r1.id AS k FROM arch_win_left r1 WHERE CAST(NULL AS text) > r1.payload LIMIT 5) sub '
+        'WHERE pg_catalog.numrange(r0.id::numeric, r0.id::numeric, \'bad_flags\') < pg_catalog.numrange(0, 1);',
+        'invalid range bound flags',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'run49334757102_multi_single_chain_pushes_throwing_outer_filter_before_empty_lateral',
+        'SELECT r0.id, sub.c0 FROM arch2_extreme_i8 r0, '
+        'LATERAL (SELECT r1.id AS c0 FROM arch_win_left r1 '
+        '         WHERE (CAST(NULL AS text) >= r1.payload) AND (r1.payload ~* r0.id::text) LIMIT 5) sub '
+        'WHERE COALESCE(pg_catalog.bpchar((SELECT \'X\'::bpchar FROM arch_win_left LIMIT 1 OFFSET 1), '
+        '               r0.i4, true), '
+        '               (SELECT max(payload)::bpchar FROM arch_win_left)) ~<~ '
+        '      COALESCE((SELECT min(payload)::bpchar FROM arch_win_right), \'Z\'::bpchar);',
+        'invalid memory alloc request size',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 5. Unsortable Window PARTITION BY xid & extreme BIGINT VAR_POP/VAR_SAMP fallback.
+    assert_error(
+        'run49334757102_window_unsortable_partition_by_xid_rejected',
+        'SELECT count(*) OVER (PARTITION BY xmin) FROM arch_num_boundary;',
+        'could not implement window PARTITION BY',
+        expect_yaap=None,
+        workers_list=(1,),
+    )
+    assert_parity(
+        'run49334757102_extreme_bigint_variance_delegates_to_pg',
+        'SELECT round(var_pop(v_big), 2), round(var_samp(v_big), 2) FROM arch2_extreme_i8;',
+        expect_yaap=False,
+        extra_setup="SET pg_yaap.numeric_mode = 'strict';\n",
+        workers_list=(1, 2),
+    )
+
+    # 6. Correlated EXISTS with DISTINCT + unused scalar stddev & unused Cartesian branches behind JOIN_SINGLE.
+    assert_parity(
+        'run49334757102_exists_distinct_dead_stddev_decorrelates_cleanly',
+        'SELECT count(*) FROM arch_win_left r0 WHERE EXISTS ('
+        '  SELECT FROM ('
+        '    SELECT DISTINCT (SELECT pg_catalog.stddev(id::numeric(12,2)) FROM arch_win_right) AS c0 '
+        '    FROM arch_win_right r1 WHERE r1.grp <> r0.grp'
+        '  ) sub WHERE TRUE AND r0.id IS NOT NULL'
+        ');',
+        expect_yaap=True,
+        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'run49334757102_exists_unused_cartesian_behind_scalar_single_bounded',
+        'SELECT count(*) FROM arch_win_left r0 WHERE FALSE OR EXISTS ('
+        '  SELECT sub.c1, r0.id, r1.grp FROM arch_win_right r1, '
+        '  LATERAL (SELECT r0.id AS c0, r2.payload AS c1 FROM arch_win_left r2 WHERE TRUE) sub '
+        '  WHERE (CAST(NULL AS text) > sub.c1) '
+        '     OR ((SELECT max(id) FROM arch_num_boundary) > r0.id) '
+        '  LIMIT 50'
+        ');',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+
+    # 7. Hybrid hash join streaming probe releases non-inline string memory reservations per chunk (b8f51a8decd9).
+    assert_parity(
+        'run49334757102_hybrid_probe_releases_wide_string_chunk_charges',
+        'SELECT count(*), max(length(s.big_txt)) FROM ('
+        '  SELECT s0.big_txt FROM arch_win_left r0 '
+        '  INNER JOIN arch2_wide_toast r1 ON (18 IS NOT NULL) '
+        '  RIGHT JOIN arch2_wide_toast s0 ON (r1.big_txt = s0.big_txt) '
+        '  WHERE s0.id <= 15'
+        ') s;',
+        expect_yaap=True,
+        extra_setup=(
+            'SET pg_yaap.hash_join_partition_probe = off;\n'
+            'SET pg_yaap.leader_participation = off;\n'
+            'SET pg_yaap.memory_limit = 64;\n'
+            'SET pg_yaap.memory_soft_limit = 1;\n'
+        ),
+        workers_list=(1, 4),
+    )
+
+    # 8. Review fix: nested correlated LATERAL inside EXISTS must NOT bound correlated left driver with LIMIT 1.
+    assert_parity(
+        'run49334757102_exists_nested_correlated_lateral_driver_not_bounded_to_1',
+        'SELECT id FROM pr79_nn o '
+        'WHERE EXISTS ('
+        '  SELECT 1 FROM pr79_nn t1, '
+        '  LATERAL (SELECT 1 FROM pr79_rhs t2 WHERE t2.id = t1.id AND t2.v = 50) s '
+        '  WHERE o.id > 0'
+        ') ORDER BY id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+
 def main():
     setup_schema()
     try:
@@ -2975,6 +3145,7 @@ def main():
         test_nightly_sqlsmith_20261214_fixes()
         test_sqlsmith_architectural_remediation_20261214()
         test_pr79_review_fixes()
+        test_sqlsmith_run_49334757102_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

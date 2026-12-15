@@ -67,6 +67,14 @@ struct BoundAggregateFunction {
 	bool IsPercentileCont() const noexcept { return canonical_name == "agg.percentile_cont"; }
 	bool IsPercentileDisc() const noexcept { return canonical_name == "agg.percentile_disc"; }
 	bool IsMode() const noexcept { return canonical_name == "agg.mode"; }
+	bool IsBoolAnd() const noexcept { return canonical_name == "agg.bool_and"; }
+	bool IsBoolOr() const noexcept { return canonical_name == "agg.bool_or"; }
+	bool IsBitwise() const noexcept
+	{
+		return canonical_name.compare(0, 12, "agg.bit_and.") == 0 ||
+			   canonical_name.compare(0, 11, "agg.bit_or.") == 0 ||
+			   canonical_name.compare(0, 12, "agg.bit_xor.") == 0;
+	}
 
 	bool Equals(const BoundAggregateFunction &other) const noexcept
 	{

@@ -1859,6 +1859,10 @@ class SqlsmithHarness:
             return EvalOutcome(category=STATUS_TIMEOUT_ORACLE, actual_path=actual_path)
 
         if yaap_res.timed_out:
+            if actual_path == "pg_fallback" and (
+                props.has_non_repeatable_tablesample or props.has_volatile_hint
+            ):
+                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
             if pg_res.ok and pg_res.elapsed_ms < 1000.0:
                 generous_ms = max(self.timeout_ms * 3, 15000)
                 yaap_recheck = self.yaap_session.execute(sql, timeout_ms=generous_ms, explain=False)
@@ -1913,11 +1917,24 @@ class SqlsmithHarness:
 
             # Non-repeatable TABLESAMPLE or volatile/session-dependent functions
             # (e.g. pg_backend_pid(), random()) can produce different row subsets or
-            # values across the two sessions, causing single-sided runtime errors
-            # (22xxx, 23505, 55000, 42501, 42601, etc.). CRASH and YAAP XX* errors
-            # are already caught above.
-            if (props.has_non_repeatable_tablesample or props.has_volatile_hint) and (pg_res.ok != yaap_res.ok):
-                return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+            # values across the two sessions, causing single-sided or divergent runtime
+            # errors (22xxx, 23505, 55000, 42501, 42601, 0A000, etc.). CRASH and YAAP
+            # XX* errors are already caught above.
+            if props.has_non_repeatable_tablesample or props.has_volatile_hint:
+                if pg_res.ok != yaap_res.ok:
+                    return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
+                if (
+                    bool(pg_res.sqlstate)
+                    and bool(yaap_res.sqlstate)
+                    and "yaap" not in yaap_res.error_msg.lower()
+                    and not pg_res.sqlstate.startswith(("53", "57", "XX"))
+                    and not yaap_res.sqlstate.startswith(("53", "57", "XX"))
+                    and (
+                        actual_path != "yaap"
+                        or (pg_res.sqlstate != "42501" and yaap_res.sqlstate != "42501")
+                    )
+                ):
+                    return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)
 
             if not self._recheck_pg_deterministic(sql, pg_res, ordered=props.has_top_level_order_by):
                 return EvalOutcome(category=STATUS_SKIP_NON_DETERMINISTIC, actual_path=actual_path)

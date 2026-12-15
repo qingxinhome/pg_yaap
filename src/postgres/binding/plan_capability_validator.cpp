@@ -3,6 +3,7 @@ extern "C" {
 #include "access/relation.h"
 #include "postgres/compat/pg_compat.h"
 #include "catalog/pg_index.h"
+#include "catalog/pg_statistic.h"
 #include "catalog/pg_type_d.h"
 #include "fmgr.h"
 #include "nodes/makefuncs.h"
@@ -28,7 +29,9 @@ extern "C" {
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <set>
+#include <vector>
 #include <string>
 #include <utility>
 
@@ -198,6 +201,223 @@ TryParseLimitOffsetSpec(const yaap::Expression *expr, uint64_t &out)
 		return true;
 	}
 	return yaap::core::TryParseLimitConstantUInt64(expr, out);
+}
+
+using BigintOriginList = std::vector<std::pair<Oid, AttrNumber>>;
+using BigintOriginMap = std::map<std::pair<size_t, size_t>, BigintOriginList>;
+
+void
+CollectBigintColumnOrigins(const yaap::PhysicalOperator &op, BigintOriginMap &origins)
+{
+	if (op.type == yaap::PhysicalOperatorType::MATERIALIZED_CTE &&
+		op.children.size() == 2 && op.children[0] && op.children[1])
+	{
+		CollectBigintColumnOrigins(*op.children[0], origins);
+		const auto &cte = static_cast<const yaap::PhysicalMaterializedCTE &>(op);
+		for (size_t idx = 0; idx < cte.output_bindings.size(); ++idx)
+		{
+			auto it = origins.find({cte.output_bindings[idx].table_index.index,
+									cte.output_bindings[idx].column_index.index});
+			if (it != origins.end() && !it->second.empty())
+				origins[{cte.table_index.index, idx}] = it->second;
+		}
+		CollectBigintColumnOrigins(*op.children[1], origins);
+		return;
+	}
+	for (const auto &ch : op.children)
+	{
+		if (ch)
+			CollectBigintColumnOrigins(*ch, origins);
+	}
+	switch (op.type)
+	{
+		case yaap::PhysicalOperatorType::TABLE_SCAN:
+		{
+			const auto &scan = static_cast<const yaap::PhysicalTableScan &>(op);
+			for (size_t idx = 0; idx < scan.column_types.size(); ++idx)
+			{
+				if (scan.column_types[idx].logical_type.id != LogicalTypeId::BIGINT)
+					continue;
+				BigintOriginList list;
+				if (OidIsValid(static_cast<Oid>(scan.relid)))
+					list.emplace_back(static_cast<Oid>(scan.relid), static_cast<AttrNumber>(idx + 1));
+				for (const auto &leaf : scan.partitions)
+				{
+					if (OidIsValid(static_cast<Oid>(leaf.relid)) &&
+						idx < leaf.parent_to_leaf_attno.size() &&
+						leaf.parent_to_leaf_attno[idx] > 0)
+					{
+						list.emplace_back(static_cast<Oid>(leaf.relid),
+										  static_cast<AttrNumber>(leaf.parent_to_leaf_attno[idx]));
+					}
+				}
+				if (!list.empty())
+					origins[{scan.table_index.index, idx}] = std::move(list);
+			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::CTE_SCAN:
+		{
+			const auto &scan = static_cast<const yaap::PhysicalCTEScan &>(op);
+			for (size_t idx = 0; idx < scan.outputs.size(); ++idx)
+			{
+				auto it = origins.find({scan.cte_index.index, idx});
+				if (it != origins.end() && !it->second.empty())
+					origins[{scan.table_index.index, idx}] = it->second;
+			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::PROJECTION:
+		{
+			const auto &proj = static_cast<const yaap::PhysicalProjection &>(op);
+			for (size_t idx = 0; idx < proj.select_list.size(); ++idx)
+			{
+				const yaap::Expression *e = proj.select_list[idx];
+				while (e && e->type == yaap::ExpressionType::BOUND_CAST &&
+					   e->return_type.id == LogicalTypeId::BIGINT)
+				{
+					e = static_cast<const yaap::BoundCastExpression &>(*e).child.get();
+				}
+				if (e && e->type == yaap::ExpressionType::BOUND_COLUMN_REF)
+				{
+					const auto &cr = static_cast<const yaap::BoundColumnRefExpression &>(*e);
+					auto it = origins.find({cr.binding.table_index.index, cr.binding.column_index.index});
+					if (it != origins.end() && !it->second.empty())
+						origins[{proj.table_index.index, idx}] = it->second;
+				}
+			}
+			break;
+		}
+		default:
+			break;
+	}
+}
+
+bool
+RelAttrBigintStatsExceedVarianceCap(Oid relid, AttrNumber attnum)
+{
+	if (!OidIsValid(relid) || attnum <= 0)
+		return false;
+	constexpr int64_t kVarianceSafeBigintCap = INT64CONST(90000000000);
+	return InvokePgKernelCall([&]() -> bool {
+		if (get_atttype(relid, attnum) != INT8OID)
+			return false;
+		HeapTuple stat_tup = SearchSysCache3(
+			STATRELATTINH,
+			ObjectIdGetDatum(relid),
+			Int16GetDatum(attnum),
+			BoolGetDatum(false));
+		if (!HeapTupleIsValid(stat_tup))
+			return false;
+		bool exceeds = false;
+		const int kinds[2] = {STATISTIC_KIND_MCV, STATISTIC_KIND_HISTOGRAM};
+		for (int kind : kinds)
+		{
+			AttStatsSlot sslot{};
+			if (!get_attstatsslot(&sslot, stat_tup, kind, InvalidOid, ATTSTATSSLOT_VALUES))
+				continue;
+			for (int i = 0; i < sslot.nvalues; ++i)
+			{
+				const int64_t v = DatumGetInt64(sslot.values[i]);
+				if (v <= -kVarianceSafeBigintCap || v >= kVarianceSafeBigintCap)
+				{
+					exceeds = true;
+					break;
+				}
+			}
+			free_attstatsslot(&sslot);
+			if (exceeds)
+				break;
+		}
+		ReleaseSysCache(stat_tup);
+		return exceeds;
+	});
+}
+
+bool
+ExprBigintExceedsVarianceCap(const yaap::Expression *expr, const BigintOriginMap &origins)
+{
+	if (!expr)
+		return false;
+	constexpr int64_t kVarianceSafeBigintCap = INT64CONST(90000000000);
+	switch (expr->type)
+	{
+		case yaap::ExpressionType::BOUND_COLUMN_REF:
+		{
+			if (expr->return_type.id != LogicalTypeId::BIGINT)
+				return false;
+			const auto &cr = static_cast<const yaap::BoundColumnRefExpression &>(*expr);
+			auto it = origins.find({cr.binding.table_index.index, cr.binding.column_index.index});
+			if (it == origins.end())
+				return false;
+			for (const auto &orig : it->second)
+			{
+				if (RelAttrBigintStatsExceedVarianceCap(orig.first, orig.second))
+					return true;
+			}
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_CONSTANT:
+		{
+			if (expr->return_type.id != LogicalTypeId::BIGINT)
+				return false;
+			const auto &c = static_cast<const yaap::BoundConstantExpression &>(*expr);
+			if (!c.IsNull() && c.val.HasInt64())
+			{
+				const int64_t v = c.val.GetInt64();
+				return v <= -kVarianceSafeBigintCap || v >= kVarianceSafeBigintCap;
+			}
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_PARAM:
+			return expr->return_type.id == LogicalTypeId::BIGINT;
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			const auto *ch = static_cast<const yaap::BoundCastExpression &>(*expr).child.get();
+			if (!ch)
+				return false;
+			switch (ch->return_type.id)
+			{
+				case LogicalTypeId::BOOLEAN:
+				case LogicalTypeId::TINYINT:
+				case LogicalTypeId::SMALLINT:
+				case LogicalTypeId::INTEGER:
+				case LogicalTypeId::UINTEGER:
+					return false;
+				case LogicalTypeId::BIGINT:
+					return ExprBigintExceedsVarianceCap(ch, origins);
+				default:
+					return expr->return_type.id == LogicalTypeId::BIGINT;
+			}
+		}
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			const auto &fn = static_cast<const yaap::BoundFunctionExpression &>(*expr);
+			const bool range_preserving =
+				fn.function_name == "coalesce" ||
+				fn.function_name == "least" ||
+				fn.function_name == "greatest";
+			if (!range_preserving && expr->return_type.id == LogicalTypeId::BIGINT)
+				return true;
+			for (const auto &ch : fn.children)
+				if (ExprBigintExceedsVarianceCap(ch.get(), origins))
+					return true;
+			return false;
+		}
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto &ce = static_cast<const yaap::BoundCaseExpression &>(*expr);
+			for (const auto &chk : ce.case_checks)
+			{
+				if (ExprBigintExceedsVarianceCap(chk.when_expr.get(), origins) ||
+					ExprBigintExceedsVarianceCap(chk.then_expr.get(), origins))
+					return true;
+			}
+			return ExprBigintExceedsVarianceCap(ce.else_expr.get(), origins);
+		}
+		default:
+			return false;
+	}
 }
 
 bool
@@ -1168,7 +1388,7 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 }
 
 CapabilityValidationResult
-ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry &reg)
+ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry &reg, const BigintOriginMap &bigint_origins)
 {
 	auto resolve_pg_oid = [&](const LogicalType &lt) -> Oid {
 		if (lt.ext_handle != yaap::core::kInvalidTypeHandle && !lt.IsNested())
@@ -1298,6 +1518,14 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry
 			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT && !ba.bound_agg.IsSum())
 				return Reject("NUMERIC/integer statistical aggregate '" + ba.function_name +
 							  "' requires arbitrary-precision PostgreSQL scale under pg_yaap.numeric_mode = 'strict'");
+			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp()) &&
+				ba.return_type.id == LogicalTypeId::DECIMAL &&
+				ba.children[0]->return_type.id == LogicalTypeId::BIGINT &&
+				ExprBigintExceedsVarianceCap(ba.children[0].get(), bigint_origins))
+			{
+				return Reject("BIGINT variance aggregate '" + ba.function_name +
+							  "' magnitude can exceed 128-bit fixed-point capacity");
+			}
 			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp() ||
 				 ba.bound_agg.IsStddevPop() || ba.bound_agg.IsStddevSamp()) &&
 				ba.return_type.id == LogicalTypeId::DECIMAL &&
@@ -1405,7 +1633,7 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry
 }
 
 CapabilityValidationResult
-ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
+ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const BigintOriginMap &bigint_origins)
 {
 	switch (op.type)
 	{
@@ -1524,7 +1752,8 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 		{
 			if (op.children.size() != 1 || !op.children[0])
 				return Reject("HASH_GROUP_BY requires one non-null child");
-			auto r = ValidateHashAggregate(static_cast<const yaap::PhysicalHashAggregate &>(op), reg);
+			auto r = ValidateHashAggregate(
+				static_cast<const yaap::PhysicalHashAggregate &>(op), reg, bigint_origins);
 			if (!r.supported) return r;
 			break;
 		}
@@ -1957,7 +2186,7 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg)
 	{
 		if (!ch)
 			return Reject("physical operator has null child");
-		auto r = ValidateNode(*ch, reg);
+		auto r = ValidateNode(*ch, reg, bigint_origins);
 		if (!r.supported)
 			return r;
 	}
@@ -2000,7 +2229,9 @@ PlanCapabilityValidator::Validate(const yaap::PhysicalOperator &root, const Type
 	auto ties = ValidateWithTiesLimits(root);
 	if (!ties.supported)
 		return ties;
-	return ValidateNode(root, reg);
+	BigintOriginMap bigint_origins;
+	CollectBigintColumnOrigins(root, bigint_origins);
+	return ValidateNode(root, reg, bigint_origins);
 }
 
 }  // namespace yaap::postgres
