@@ -2453,8 +2453,18 @@ OperatorResultType ExecHashJoinProbe::Execute(ExecCtx &ctx, PipelineChunk &in,
 	}
 	if (state.have_stream_input) {
 		result = join_->Execute(ctx, *state.stream_input, out, *state.stream_join);
-		if (result == OperatorResultType::NEED_MORE_INPUT)
+		if (result == OperatorResultType::NEED_MORE_INPUT) {
 			state.have_stream_input = false;
+			if (state.stream_input == state.stream_chunk.get()) {
+				if (state.chunk_charged_bytes > sizeof(PipelineChunk)) {
+					buffer::YaapBufferReleaseExternalBytes(
+						state.buffer_budget, state.chunk_charged_bytes - sizeof(PipelineChunk));
+					state.chunk_charged_bytes = sizeof(PipelineChunk);
+				}
+				state.stream_chunk->reset();
+			}
+			state.stream_input = nullptr;
+		}
 	}
 	return result;
 }

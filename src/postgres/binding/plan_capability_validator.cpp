@@ -1,7 +1,11 @@
 extern "C" {
+#include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/table.h"
+#include "access/tableam.h"
 #include "postgres/compat/pg_compat.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_type_d.h"
@@ -9,10 +13,12 @@ extern "C" {
 #include "nodes/makefuncs.h"
 #include "nodes/primnodes.h"
 #include "nodes/supportnodes.h"
+#include "storage/bufmgr.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/resowner.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 }
 
@@ -203,31 +209,64 @@ TryParseLimitOffsetSpec(const yaap::Expression *expr, uint64_t &out)
 	return yaap::core::TryParseLimitConstantUInt64(expr, out);
 }
 
-using BigintOriginList = std::vector<std::pair<Oid, AttrNumber>>;
-using BigintOriginMap = std::map<std::pair<size_t, size_t>, BigintOriginList>;
+constexpr int64_t kVarianceSafeBigintCap = INT64CONST(70000000000);
+constexpr int64_t kStddevSafeBigintCap = (INT64CONST(1) << 53);
+
+using ColBindingKey = std::pair<size_t, size_t>;
+
+struct BigintLineageNode {
+	enum class Kind {
+		TABLE_SCAN_COL,
+		EXPR,
+		MULTI_EXPR,
+		FORWARD_BINDINGS
+	};
+	Kind kind = Kind::EXPR;
+	const yaap::PhysicalTableScan *scan = nullptr;
+	size_t col_idx = 0;
+	const yaap::Expression *expr = nullptr;
+	std::vector<const yaap::Expression *> exprs;
+	std::vector<ColBindingKey> sources;
+};
+
+using BigintLineageMap = std::map<ColBindingKey, BigintLineageNode>;
 
 void
-CollectBigintColumnOrigins(const yaap::PhysicalOperator &op, BigintOriginMap &origins)
+CollectBigintColumnLineage(const yaap::PhysicalOperator &op, BigintLineageMap &lineage)
 {
+	auto register_pre_projs = [&](const std::vector<yaap::PhysicalPreProjection> &pps) {
+		for (const auto &pp : pps)
+		{
+			if (pp.expr != nullptr && pp.logical_type.id == LogicalTypeId::BIGINT)
+			{
+				BigintLineageNode node;
+				node.kind = BigintLineageNode::Kind::EXPR;
+				node.expr = pp.expr;
+				lineage[{pp.binding.table_index.index, pp.binding.column_index.index}] = std::move(node);
+			}
+		}
+	};
+
 	if (op.type == yaap::PhysicalOperatorType::MATERIALIZED_CTE &&
 		op.children.size() == 2 && op.children[0] && op.children[1])
 	{
-		CollectBigintColumnOrigins(*op.children[0], origins);
+		CollectBigintColumnLineage(*op.children[0], lineage);
 		const auto &cte = static_cast<const yaap::PhysicalMaterializedCTE &>(op);
 		for (size_t idx = 0; idx < cte.output_bindings.size(); ++idx)
 		{
-			auto it = origins.find({cte.output_bindings[idx].table_index.index,
+			BigintLineageNode node;
+			node.kind = BigintLineageNode::Kind::FORWARD_BINDINGS;
+			node.sources.push_back({cte.output_bindings[idx].table_index.index,
 									cte.output_bindings[idx].column_index.index});
-			if (it != origins.end() && !it->second.empty())
-				origins[{cte.table_index.index, idx}] = it->second;
+			lineage[{cte.table_index.index, idx}] = std::move(node);
 		}
-		CollectBigintColumnOrigins(*op.children[1], origins);
+		CollectBigintColumnLineage(*op.children[1], lineage);
 		return;
 	}
 	for (const auto &ch : op.children)
 	{
 		if (ch)
-			CollectBigintColumnOrigins(*ch, origins);
+			CollectBigintColumnLineage(*ch, lineage);
 	}
 	switch (op.type)
 	{
@@ -238,21 +277,30 @@ CollectBigintColumnOrigins(const yaap::PhysicalOperator &op, BigintOriginMap &or
 			{
 				if (scan.column_types[idx].logical_type.id != LogicalTypeId::BIGINT)
 					continue;
-				BigintOriginList list;
-				if (OidIsValid(static_cast<Oid>(scan.relid)))
-					list.emplace_back(static_cast<Oid>(scan.relid), static_cast<AttrNumber>(idx + 1));
-				for (const auto &leaf : scan.partitions)
+				BigintLineageNode node;
+				node.kind = BigintLineageNode::Kind::TABLE_SCAN_COL;
+				node.scan = &scan;
+				node.col_idx = idx;
+				lineage[{scan.table_index.index, idx}] = std::move(node);
+			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::VALUES_SCAN:
+		{
+			const auto &v = static_cast<const yaap::PhysicalValuesScan &>(op);
+			for (size_t idx = 0; idx < v.column_types.size(); ++idx)
+			{
+				if (v.column_types[idx].logical_type.id != LogicalTypeId::BIGINT)
+					continue;
+				BigintLineageNode node;
+				node.kind = BigintLineageNode::Kind::MULTI_EXPR;
+				node.exprs.reserve(v.rows.size());
+				for (const auto &row : v.rows)
 				{
-					if (OidIsValid(static_cast<Oid>(leaf.relid)) &&
-						idx < leaf.parent_to_leaf_attno.size() &&
-						leaf.parent_to_leaf_attno[idx] > 0)
-					{
-						list.emplace_back(static_cast<Oid>(leaf.relid),
-										  static_cast<AttrNumber>(leaf.parent_to_leaf_attno[idx]));
-					}
+					if (idx < row.size() && row[idx] != nullptr)
+						node.exprs.push_back(row[idx]);
 				}
-				if (!list.empty())
-					origins[{scan.table_index.index, idx}] = std::move(list);
+				lineage[{v.table_index.index, idx}] = std::move(node);
 			}
 			break;
 		}
@@ -261,9 +309,53 @@ CollectBigintColumnOrigins(const yaap::PhysicalOperator &op, BigintOriginMap &or
 			const auto &scan = static_cast<const yaap::PhysicalCTEScan &>(op);
 			for (size_t idx = 0; idx < scan.outputs.size(); ++idx)
 			{
-				auto it = origins.find({scan.cte_index.index, idx});
-				if (it != origins.end() && !it->second.empty())
-					origins[{scan.table_index.index, idx}] = it->second;
+				if (scan.outputs[idx].logical_type.id != LogicalTypeId::BIGINT)
+					continue;
+				BigintLineageNode node;
+				node.kind = BigintLineageNode::Kind::FORWARD_BINDINGS;
+				node.sources.push_back({scan.cte_index.index, idx});
+				lineage[{scan.table_index.index, idx}] = std::move(node);
+			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::DELIM_SCAN:
+		{
+			const auto &scan = static_cast<const yaap::PhysicalDelimScan &>(op);
+			const auto &src_bindings =
+				(scan.delim_outer_bindings.size() == scan.correlated_columns.size())
+					? scan.delim_outer_bindings
+					: scan.correlated_columns;
+			for (size_t idx = 0; idx < src_bindings.size(); ++idx)
+			{
+				BigintLineageNode node;
+				node.kind = BigintLineageNode::Kind::FORWARD_BINDINGS;
+				node.sources.push_back({src_bindings[idx].table_index.index,
+										src_bindings[idx].column_index.index});
+				lineage[{scan.table_index.index, idx}] = std::move(node);
+			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::SET_OPERATION:
+		{
+			const auto &setop = static_cast<const yaap::PhysicalSetOperation &>(op);
+			if (setop.children.size() == 2 && setop.children[0] && setop.children[1])
+			{
+				const auto &l_outs = setop.children[0]->outputs;
+				const auto &r_outs = setop.children[1]->outputs;
+				for (size_t idx = 0; idx < setop.outputs.size(); ++idx)
+				{
+					if (setop.outputs[idx].logical_type.id != LogicalTypeId::BIGINT)
+						continue;
+					if (idx >= l_outs.size() || idx >= r_outs.size())
+						continue;
+					BigintLineageNode node;
+					node.kind = BigintLineageNode::Kind::FORWARD_BINDINGS;
+					node.sources.push_back({l_outs[idx].binding.table_index.index,
+											l_outs[idx].binding.column_index.index});
+					node.sources.push_back({r_outs[idx].binding.table_index.index,
+											r_outs[idx].binding.column_index.index});
+					lineage[{setop.table_index.index, idx}] = std::move(node);
+				}
 			}
 			break;
 		}
@@ -273,19 +365,89 @@ CollectBigintColumnOrigins(const yaap::PhysicalOperator &op, BigintOriginMap &or
 			for (size_t idx = 0; idx < proj.select_list.size(); ++idx)
 			{
 				const yaap::Expression *e = proj.select_list[idx];
-				while (e && e->type == yaap::ExpressionType::BOUND_CAST &&
-					   e->return_type.id == LogicalTypeId::BIGINT)
+				if (e != nullptr && e->return_type.id == LogicalTypeId::BIGINT)
 				{
-					e = static_cast<const yaap::BoundCastExpression &>(*e).child.get();
-				}
-				if (e && e->type == yaap::ExpressionType::BOUND_COLUMN_REF)
-				{
-					const auto &cr = static_cast<const yaap::BoundColumnRefExpression &>(*e);
-					auto it = origins.find({cr.binding.table_index.index, cr.binding.column_index.index});
-					if (it != origins.end() && !it->second.empty())
-						origins[{proj.table_index.index, idx}] = it->second;
+					BigintLineageNode node;
+					node.kind = BigintLineageNode::Kind::EXPR;
+					node.expr = e;
+					lineage[{proj.table_index.index, idx}] = std::move(node);
 				}
 			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
+		{
+			const auto &agg = static_cast<const yaap::PhysicalHashAggregate &>(op);
+			register_pre_projs(agg.pre_projections);
+			for (size_t idx = 0; idx < agg.groups.size(); ++idx)
+			{
+				const yaap::Expression *g = agg.groups[idx];
+				if (g != nullptr && g->return_type.id == LogicalTypeId::BIGINT)
+				{
+					BigintLineageNode node;
+					node.kind = BigintLineageNode::Kind::EXPR;
+					node.expr = g;
+					lineage[{agg.group_index.index, idx}] = std::move(node);
+				}
+			}
+			for (size_t idx = 0; idx < agg.expressions.size(); ++idx)
+			{
+				const yaap::Expression *e = agg.expressions[idx];
+				if (e == nullptr || e->type != yaap::ExpressionType::BOUND_AGGREGATE ||
+					e->return_type.id != LogicalTypeId::BIGINT)
+					continue;
+				const auto &ba = static_cast<const yaap::BoundAggregateExpression &>(*e);
+				if ((ba.bound_agg.IsMin() || ba.bound_agg.IsMax()) &&
+					ba.children.size() == 1 && ba.children[0] != nullptr)
+				{
+					BigintLineageNode node;
+					node.kind = BigintLineageNode::Kind::EXPR;
+					node.expr = ba.children[0].get();
+					lineage[{agg.aggregate_index.index, idx}] = std::move(node);
+				}
+			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::WINDOW:
+		{
+			const auto &w = static_cast<const yaap::PhysicalWindow &>(op);
+			register_pre_projs(w.pre_projections);
+			for (size_t idx = 0; idx < w.window_exprs.size(); ++idx)
+			{
+				const auto &we = w.window_exprs[idx];
+				if (we.return_type.id != LogicalTypeId::BIGINT)
+					continue;
+				if ((we.kind == yaap::WindowFunctionKind::MIN ||
+					 we.kind == yaap::WindowFunctionKind::MAX ||
+					 we.kind == yaap::WindowFunctionKind::FIRST_VALUE ||
+					 we.kind == yaap::WindowFunctionKind::LAST_VALUE ||
+					 we.kind == yaap::WindowFunctionKind::NTH_VALUE) &&
+					!we.args.empty() && we.args[0] != nullptr)
+				{
+					BigintLineageNode node;
+					node.kind = BigintLineageNode::Kind::EXPR;
+					node.expr = we.args[0];
+					lineage[{w.table_index.index, idx}] = std::move(node);
+				}
+				else if ((we.kind == yaap::WindowFunctionKind::LAG ||
+						  we.kind == yaap::WindowFunctionKind::LEAD) &&
+						 !we.args.empty() && we.args[0] != nullptr)
+				{
+					BigintLineageNode node;
+					node.kind = BigintLineageNode::Kind::MULTI_EXPR;
+					node.exprs.push_back(we.args[0]);
+					if (we.args.size() >= 3 && we.args[2] != nullptr)
+						node.exprs.push_back(we.args[2]);
+					lineage[{w.table_index.index, idx}] = std::move(node);
+				}
+			}
+			break;
+		}
+		case yaap::PhysicalOperatorType::HASH_JOIN:
+		{
+			const auto &j = static_cast<const yaap::PhysicalHashJoin &>(op);
+			register_pre_projs(j.left_key_projections);
+			register_pre_projs(j.right_key_projections);
 			break;
 		}
 		default:
@@ -294,11 +456,15 @@ CollectBigintColumnOrigins(const yaap::PhysicalOperator &op, BigintOriginMap &or
 }
 
 bool
-RelAttrBigintStatsExceedVarianceCap(Oid relid, AttrNumber attnum)
+InspectRelAttrBigintStats(Oid relid,
+						  AttrNumber attnum,
+						  bool inh,
+						  int64_t cap,
+						  bool &out_found_stats)
 {
+	out_found_stats = false;
 	if (!OidIsValid(relid) || attnum <= 0)
-		return false;
-	constexpr int64_t kVarianceSafeBigintCap = INT64CONST(90000000000);
+		return true;
 	return InvokePgKernelCall([&]() -> bool {
 		if (get_atttype(relid, attnum) != INT8OID)
 			return false;
@@ -306,9 +472,10 @@ RelAttrBigintStatsExceedVarianceCap(Oid relid, AttrNumber attnum)
 			STATRELATTINH,
 			ObjectIdGetDatum(relid),
 			Int16GetDatum(attnum),
-			BoolGetDatum(false));
+			BoolGetDatum(inh));
 		if (!HeapTupleIsValid(stat_tup))
 			return false;
+		out_found_stats = true;
 		bool exceeds = false;
 		const int kinds[2] = {STATISTIC_KIND_MCV, STATISTIC_KIND_HISTOGRAM};
 		for (int kind : kinds)
@@ -319,7 +486,7 @@ RelAttrBigintStatsExceedVarianceCap(Oid relid, AttrNumber attnum)
 			for (int i = 0; i < sslot.nvalues; ++i)
 			{
 				const int64_t v = DatumGetInt64(sslot.values[i]);
-				if (v <= -kVarianceSafeBigintCap || v >= kVarianceSafeBigintCap)
+				if (v <= -cap || v >= cap)
 				{
 					exceeds = true;
 					break;
@@ -335,11 +502,208 @@ RelAttrBigintStatsExceedVarianceCap(Oid relid, AttrNumber attnum)
 }
 
 bool
-ExprBigintExceedsVarianceCap(const yaap::Expression *expr, const BigintOriginMap &origins)
+UnanalyzedHeapRelAttrExceedsCap(Oid relid, AttrNumber attnum, int64_t cap)
+{
+	if (!OidIsValid(relid) || attnum <= 0)
+		return true;
+	constexpr BlockNumber kMaxExactSampleBlocks = 4;
+	constexpr uint32_t kMaxExactSampleTuples = 2048;
+	return InvokePgKernelCall([&]() -> bool {
+		if (get_atttype(relid, attnum) != INT8OID)
+			return false;
+		Relation rel = table_open(relid, NoLock);
+		if (rel == nullptr || rel->rd_rel == nullptr)
+		{
+			if (rel != nullptr)
+				table_close(rel, NoLock);
+			return true;
+		}
+		const char relkind = rel->rd_rel->relkind;
+		if ((relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW) ||
+			rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+		{
+			table_close(rel, NoLock);
+			return true;
+		}
+		const BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
+		if (nblocks == 0)
+		{
+			table_close(rel, NoLock);
+			return false;
+		}
+		if (nblocks > kMaxExactSampleBlocks)
+		{
+			table_close(rel, NoLock);
+			return true;
+		}
+
+		TupleDesc tupdesc = RelationGetDescr(rel);
+		TableScanDesc sdesc = table_beginscan(rel, SnapshotAny, 0, nullptr);
+		bool exceeds = false;
+		uint32_t seen = 0;
+		HeapTuple htup = nullptr;
+		while ((htup = heap_getnext(sdesc, ForwardScanDirection)) != nullptr)
+		{
+			if (++seen > kMaxExactSampleTuples)
+			{
+				exceeds = true;
+				break;
+			}
+			bool isnull = false;
+			const Datum d = heap_getattr(htup, attnum, tupdesc, &isnull);
+			if (!isnull)
+			{
+				const int64_t v = DatumGetInt64(d);
+				if (v <= -cap || v >= cap)
+				{
+					exceeds = true;
+					break;
+				}
+			}
+		}
+		table_endscan(sdesc);
+		table_close(rel, NoLock);
+		return exceeds;
+	});
+}
+
+bool
+TableScanColExceedsCap(const yaap::PhysicalTableScan &scan, size_t col_idx, int64_t cap)
+{
+	if (!scan.is_partitioned)
+	{
+		const Oid relid = static_cast<Oid>(scan.relid);
+		const AttrNumber attno = static_cast<AttrNumber>(col_idx + 1);
+		if (!OidIsValid(relid))
+			return true;
+		bool found_stats = false;
+		if (InspectRelAttrBigintStats(relid, attno, false, cap, found_stats))
+			return true;
+		if (!found_stats)
+			return UnanalyzedHeapRelAttrExceedsCap(relid, attno, cap);
+		return false;
+	}
+
+	if (scan.partitions.empty())
+		return false;
+
+	bool found_parent_stats = false;
+	const Oid parent_oid = static_cast<Oid>(scan.relid);
+	if (OidIsValid(parent_oid))
+	{
+		if (InspectRelAttrBigintStats(
+				parent_oid, static_cast<AttrNumber>(col_idx + 1), true, cap, found_parent_stats))
+			return true;
+	}
+	for (const auto &leaf : scan.partitions)
+	{
+		const Oid leaf_oid = static_cast<Oid>(leaf.relid);
+		if (!OidIsValid(leaf_oid) ||
+			col_idx >= leaf.parent_to_leaf_attno.size() ||
+			leaf.parent_to_leaf_attno[col_idx] <= 0)
+		{
+			return true;
+		}
+		const AttrNumber leaf_att = static_cast<AttrNumber>(leaf.parent_to_leaf_attno[col_idx]);
+		bool found_leaf_stats = false;
+		if (InspectRelAttrBigintStats(leaf_oid, leaf_att, false, cap, found_leaf_stats))
+			return true;
+		if (!found_leaf_stats && !found_parent_stats &&
+			UnanalyzedHeapRelAttrExceedsCap(leaf_oid, leaf_att, cap))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+ExprBigintExceedsCapImpl(const yaap::Expression *expr,
+						 int64_t cap,
+						 const BigintLineageMap &lineage,
+						 std::map<ColBindingKey, bool> &memo,
+						 std::set<ColBindingKey> &visiting);
+
+bool
+ColBindingBigintExceedsCap(const ColBindingKey &key,
+						   int64_t cap,
+						   const BigintLineageMap &lineage,
+						   std::map<ColBindingKey, bool> &memo,
+						   std::set<ColBindingKey> &visiting)
+{
+	auto mit = memo.find(key);
+	if (mit != memo.end())
+		return mit->second;
+	auto it = lineage.find(key);
+	if (it == lineage.end())
+		return true;
+	if (!visiting.insert(key).second)
+		return true;
+
+	bool exceeds = false;
+	const auto &node = it->second;
+	switch (node.kind)
+	{
+		case BigintLineageNode::Kind::TABLE_SCAN_COL:
+			exceeds = (node.scan == nullptr) ||
+					  TableScanColExceedsCap(*node.scan, node.col_idx, cap);
+			break;
+		case BigintLineageNode::Kind::EXPR:
+			exceeds = ExprBigintExceedsCapImpl(node.expr, cap, lineage, memo, visiting);
+			break;
+		case BigintLineageNode::Kind::MULTI_EXPR:
+			for (const yaap::Expression *e : node.exprs)
+			{
+				if (ExprBigintExceedsCapImpl(e, cap, lineage, memo, visiting))
+				{
+					exceeds = true;
+					break;
+				}
+			}
+			break;
+		case BigintLineageNode::Kind::FORWARD_BINDINGS:
+			if (node.sources.empty())
+			{
+				exceeds = true;
+			}
+			else
+			{
+				for (const auto &src : node.sources)
+				{
+					if (ColBindingBigintExceedsCap(src, cap, lineage, memo, visiting))
+					{
+						exceeds = true;
+						break;
+					}
+				}
+			}
+			break;
+	}
+	visiting.erase(key);
+	memo[key] = exceeds;
+	return exceeds;
+}
+
+bool
+ExprBigintExceedsCapImpl(const yaap::Expression *expr,
+						 int64_t cap,
+						 const BigintLineageMap &lineage,
+						 std::map<ColBindingKey, bool> &memo,
+						 std::set<ColBindingKey> &visiting)
 {
 	if (!expr)
 		return false;
-	constexpr int64_t kVarianceSafeBigintCap = INT64CONST(90000000000);
+	switch (expr->return_type.id)
+	{
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::UINTEGER:
+			return false;
+		default:
+			break;
+	}
 	switch (expr->type)
 	{
 		case yaap::ExpressionType::BOUND_COLUMN_REF:
@@ -347,25 +711,21 @@ ExprBigintExceedsVarianceCap(const yaap::Expression *expr, const BigintOriginMap
 			if (expr->return_type.id != LogicalTypeId::BIGINT)
 				return false;
 			const auto &cr = static_cast<const yaap::BoundColumnRefExpression &>(*expr);
-			auto it = origins.find({cr.binding.table_index.index, cr.binding.column_index.index});
-			if (it == origins.end())
-				return false;
-			for (const auto &orig : it->second)
-			{
-				if (RelAttrBigintStatsExceedVarianceCap(orig.first, orig.second))
-					return true;
-			}
-			return false;
+			return ColBindingBigintExceedsCap(
+				{cr.binding.table_index.index, cr.binding.column_index.index},
+				cap, lineage, memo, visiting);
 		}
 		case yaap::ExpressionType::BOUND_CONSTANT:
 		{
 			if (expr->return_type.id != LogicalTypeId::BIGINT)
 				return false;
 			const auto &c = static_cast<const yaap::BoundConstantExpression &>(*expr);
+			if (!c.IsNull() && c.Text().size() >= 6 && c.Text().compare(0, 6, "param$") == 0)
+				return true;
 			if (!c.IsNull() && c.val.HasInt64())
 			{
 				const int64_t v = c.val.GetInt64();
-				return v <= -kVarianceSafeBigintCap || v >= kVarianceSafeBigintCap;
+				return v <= -cap || v >= cap;
 			}
 			return false;
 		}
@@ -385,7 +745,7 @@ ExprBigintExceedsVarianceCap(const yaap::Expression *expr, const BigintOriginMap
 				case LogicalTypeId::UINTEGER:
 					return false;
 				case LogicalTypeId::BIGINT:
-					return ExprBigintExceedsVarianceCap(ch, origins);
+					return ExprBigintExceedsCapImpl(ch, cap, lineage, memo, visiting);
 				default:
 					return expr->return_type.id == LogicalTypeId::BIGINT;
 			}
@@ -397,11 +757,13 @@ ExprBigintExceedsVarianceCap(const yaap::Expression *expr, const BigintOriginMap
 				fn.function_name == "coalesce" ||
 				fn.function_name == "least" ||
 				fn.function_name == "greatest";
-			if (!range_preserving && expr->return_type.id == LogicalTypeId::BIGINT)
-				return true;
+			if (!range_preserving)
+				return expr->return_type.id == LogicalTypeId::BIGINT;
 			for (const auto &ch : fn.children)
-				if (ExprBigintExceedsVarianceCap(ch.get(), origins))
+			{
+				if (ExprBigintExceedsCapImpl(ch.get(), cap, lineage, memo, visiting))
 					return true;
+			}
 			return false;
 		}
 		case yaap::ExpressionType::BOUND_CASE:
@@ -409,15 +771,24 @@ ExprBigintExceedsVarianceCap(const yaap::Expression *expr, const BigintOriginMap
 			const auto &ce = static_cast<const yaap::BoundCaseExpression &>(*expr);
 			for (const auto &chk : ce.case_checks)
 			{
-				if (ExprBigintExceedsVarianceCap(chk.when_expr.get(), origins) ||
-					ExprBigintExceedsVarianceCap(chk.then_expr.get(), origins))
+				if (ExprBigintExceedsCapImpl(chk.then_expr.get(), cap, lineage, memo, visiting))
 					return true;
 			}
-			return ExprBigintExceedsVarianceCap(ce.else_expr.get(), origins);
+			return ExprBigintExceedsCapImpl(ce.else_expr.get(), cap, lineage, memo, visiting);
 		}
 		default:
-			return false;
+			return expr->return_type.id == LogicalTypeId::BIGINT;
 	}
+}
+
+bool
+ExprBigintExceedsCap(const yaap::Expression *expr,
+					 int64_t cap,
+					 const BigintLineageMap &lineage)
+{
+	std::map<ColBindingKey, bool> memo;
+	std::set<ColBindingKey> visiting;
+	return ExprBigintExceedsCapImpl(expr, cap, lineage, memo, visiting);
 }
 
 bool
@@ -1388,7 +1759,9 @@ ValidateTableScan(const yaap::PhysicalTableScan &scan)
 }
 
 CapabilityValidationResult
-ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry &reg, const BigintOriginMap &bigint_origins)
+ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg,
+					  const TypeRegistry &reg,
+					  const BigintLineageMap &bigint_lineage)
 {
 	auto resolve_pg_oid = [&](const LogicalType &lt) -> Oid {
 		if (lt.ext_handle != yaap::core::kInvalidTypeHandle && !lt.IsNested())
@@ -1518,13 +1891,21 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry
 			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT && !ba.bound_agg.IsSum())
 				return Reject("NUMERIC/integer statistical aggregate '" + ba.function_name +
 							  "' requires arbitrary-precision PostgreSQL scale under pg_yaap.numeric_mode = 'strict'");
-			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp()) &&
+			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp() ||
+				 ba.bound_agg.IsStddevPop() || ba.bound_agg.IsStddevSamp()) &&
 				ba.return_type.id == LogicalTypeId::DECIMAL &&
-				ba.children[0]->return_type.id == LogicalTypeId::BIGINT &&
-				ExprBigintExceedsVarianceCap(ba.children[0].get(), bigint_origins))
+				ba.children[0]->return_type.id == LogicalTypeId::BIGINT)
 			{
-				return Reject("BIGINT variance aggregate '" + ba.function_name +
-							  "' magnitude can exceed 128-bit fixed-point capacity");
+				const bool is_variance = (ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp());
+				const int64_t safe_cap = is_variance ? kVarianceSafeBigintCap : kStddevSafeBigintCap;
+				if (ExprBigintExceedsCap(ba.children[0].get(), safe_cap, bigint_lineage))
+				{
+					return Reject(is_variance
+									  ? ("BIGINT variance aggregate '" + ba.function_name +
+										 "' magnitude can exceed 128-bit fixed-point capacity")
+									  : ("BIGINT stddev aggregate '" + ba.function_name +
+										 "' magnitude can exceed 53-bit float64 precision bound"));
+				}
 			}
 			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp() ||
 				 ba.bound_agg.IsStddevPop() || ba.bound_agg.IsStddevSamp()) &&
@@ -1633,7 +2014,7 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry
 }
 
 CapabilityValidationResult
-ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const BigintOriginMap &bigint_origins)
+ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const BigintLineageMap &bigint_lineage)
 {
 	switch (op.type)
 	{
@@ -1753,7 +2134,7 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const Bi
 			if (op.children.size() != 1 || !op.children[0])
 				return Reject("HASH_GROUP_BY requires one non-null child");
 			auto r = ValidateHashAggregate(
-				static_cast<const yaap::PhysicalHashAggregate &>(op), reg, bigint_origins);
+				static_cast<const yaap::PhysicalHashAggregate &>(op), reg, bigint_lineage);
 			if (!r.supported) return r;
 			break;
 		}
@@ -2186,7 +2567,7 @@ ValidateNode(const yaap::PhysicalOperator &op, const TypeRegistry &reg, const Bi
 	{
 		if (!ch)
 			return Reject("physical operator has null child");
-		auto r = ValidateNode(*ch, reg, bigint_origins);
+		auto r = ValidateNode(*ch, reg, bigint_lineage);
 		if (!r.supported)
 			return r;
 	}
@@ -2229,9 +2610,9 @@ PlanCapabilityValidator::Validate(const yaap::PhysicalOperator &root, const Type
 	auto ties = ValidateWithTiesLimits(root);
 	if (!ties.supported)
 		return ties;
-	BigintOriginMap bigint_origins;
-	CollectBigintColumnOrigins(root, bigint_origins);
-	return ValidateNode(root, reg, bigint_origins);
+	BigintLineageMap bigint_lineage;
+	CollectBigintColumnLineage(root, bigint_lineage);
+	return ValidateNode(root, reg, bigint_lineage);
 }
 
 }  // namespace yaap::postgres

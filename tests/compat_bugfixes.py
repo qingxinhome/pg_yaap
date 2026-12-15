@@ -3042,9 +3042,9 @@ $$;
     )
     assert_parity(
         'run49334757102_extreme_bigint_variance_delegates_to_pg',
-        'SELECT round(var_pop(v_big), 2), round(var_samp(v_big), 2) FROM arch2_extreme_i8;',
+        'SELECT round(var_pop(v_big), 2), round(var_samp(v_big), 2), '
+        'round(stddev_pop(v_big), 2), round(stddev_samp(v_big), 2) FROM arch2_extreme_i8;',
         expect_yaap=False,
-        extra_setup="SET pg_yaap.numeric_mode = 'strict';\n",
         workers_list=(1, 2),
     )
 
@@ -3107,6 +3107,229 @@ $$;
     )
 
 
+def test_pr81_review_fixes():
+    """Regression coverage for PR #81 post-review kernel hardening."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE pr81_small_i8_unanalyzed (id int, v_small bigint);
+INSERT INTO pr81_small_i8_unanalyzed VALUES
+  (1, -100000),
+  (2, 0),
+  (3, 250000),
+  (4, 500000);
+
+CREATE TABLE pr81_extreme_i8_unanalyzed (id int, v_big bigint);
+INSERT INTO pr81_extreme_i8_unanalyzed VALUES
+  (1, -9223372036854775808),
+  (2, 0),
+  (3, 9223372036854775807);
+
+CREATE TABLE pr81_part_extreme (k int, v_big bigint) PARTITION BY RANGE (k);
+CREATE TABLE pr81_part_extreme_p1 PARTITION OF pr81_part_extreme FOR VALUES FROM (0) TO (10);
+CREATE TABLE pr81_part_extreme_p2 PARTITION OF pr81_part_extreme FOR VALUES FROM (10) TO (20);
+INSERT INTO pr81_part_extreme VALUES
+  (1, -9223372036854775808),
+  (2, 0),
+  (15, 9223372036854775807);
+ANALYZE pr81_part_extreme;
+
+CREATE TABLE pr81_part_small (k int, v_small bigint) PARTITION BY RANGE (k);
+CREATE TABLE pr81_part_small_p1 PARTITION OF pr81_part_small FOR VALUES FROM (0) TO (10);
+CREATE TABLE pr81_part_small_p2 PARTITION OF pr81_part_small FOR VALUES FROM (10) TO (20);
+INSERT INTO pr81_part_small VALUES (1, 100), (2, 200), (15, 450);
+ANALYZE pr81_part_small;
+""")
+
+    # 1A & 1B: Bounded-mode small BIGINT variance/stddev (analyzed, un-analyzed, partitioned stainherit=true,
+    #          and FILTER/CASE referencing extreme BIGINT in boolean WHEN condition) stays on YAAP,
+    #          while un-analyzed & parent-only ANALYZE extreme BIGINT delegates cleanly to PostgreSQL.
+    assert_parity(
+        'pr81_small_bigint_unanalyzed_variance_stays_yaap',
+        'SELECT round(var_pop(v_small), 2), round(var_samp(v_small), 2), '
+        'round(stddev_pop(v_small), 6), round(stddev_samp(v_small), 6) '
+        'FROM pr81_small_i8_unanalyzed;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_small_bigint_filter_on_extreme_when_stays_yaap',
+        'SELECT round(var_pop(id::bigint) FILTER (WHERE v_big >= 0), 6), '
+        'round(var_samp(CASE WHEN v_big < 0 THEN 10::bigint ELSE 30::bigint END), 6) '
+        'FROM arch2_extreme_i8;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_extreme_bigint_unanalyzed_delegates_to_pg',
+        'SELECT round(var_pop(v_big), 2), round(var_samp(v_big), 2) '
+        'FROM pr81_extreme_i8_unanalyzed;',
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_part_parent_only_analyze_extreme_bigint_delegates_to_pg',
+        'SELECT round(var_pop(v_big), 2), round(var_samp(v_big), 2) '
+        'FROM pr81_part_extreme;',
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_part_parent_only_analyze_small_bigint_stays_yaap',
+        'SELECT round(var_pop(v_small), 6), round(var_samp(v_small), 6) '
+        'FROM pr81_part_small;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # Temp table without ANALYZE holding extreme BIGINT in the same session.
+    temp_sql = (
+        'CREATE TEMP TABLE pr81_tmp_extreme (v bigint);\n'
+        'INSERT INTO pr81_tmp_extreme VALUES (-9223372036854775808), (9223372036854775807);\n'
+        'SELECT round(var_pop(v), 2), round(var_samp(v), 2) FROM pr81_tmp_extreme;\n'
+    )
+    pg_tmp = checked_sql(setup_prefix(workers=1, enabled=False) + temp_sql)
+    yaap_tmp = checked_sql(setup_prefix(workers=2, enabled=True) + temp_sql)
+    if yaap_tmp != pg_tmp:
+        raise AssertionError(f'pr81_temp_unanalyzed_extreme_bigint mismatch:\nPG={pg_tmp}\nYAAP={yaap_tmp}')
+    print('[PASS] pr81_temp_unanalyzed_extreme_bigint_parity', flush=True)
+
+    # 1C: Non-TABLE_SCAN BIGINT lineage across VALUES, UNION ALL, and inner GROUP BY / MAX / SUM.
+    assert_parity(
+        'pr81_values_extreme_bigint_variance_delegates_to_pg',
+        'SELECT round(var_pop(v), 2), round(var_samp(v), 2) '
+        "FROM (VALUES ('-9223372036854775808'::bigint), (9223372036854775807::bigint)) t(v);",
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_values_small_bigint_variance_stays_yaap',
+        'SELECT round(var_pop(v), 6), round(var_samp(v), 6) '
+        'FROM (VALUES (10::bigint), (20::bigint), (40::bigint)) t(v);',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_union_all_extreme_bigint_variance_delegates_to_pg',
+        'SELECT round(var_pop(v), 2) FROM ('
+        '  SELECT v_small AS v FROM pr81_part_small '
+        '  UNION ALL '
+        '  SELECT v_big AS v FROM arch2_extreme_i8'
+        ') u;',
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_union_all_small_bigint_variance_stays_yaap',
+        'SELECT round(var_pop(v), 2) FROM ('
+        '  SELECT v_small AS v FROM pr81_part_small '
+        '  UNION ALL '
+        '  SELECT v_small AS v FROM pr81_small_i8_unanalyzed'
+        ') u;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_inner_agg_max_extreme_bigint_variance_delegates_to_pg',
+        'SELECT round(var_pop(m), 2) FROM ('
+        '  SELECT id, max(v_big) AS m FROM arch2_extreme_i8 GROUP BY id'
+        ') g;',
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_inner_agg_max_small_bigint_variance_stays_yaap',
+        'SELECT round(var_pop(m), 6) FROM ('
+        '  SELECT k, max(v_small) AS m FROM pr81_part_small GROUP BY k'
+        ') g;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 2. False onetime_gate pushes below same-level pure_filters, DISTINCT, and ORDER BY over throwing projections.
+    assert_parity(
+        'pr81_false_onetime_gate_below_filter_and_throwing_projection',
+        'SELECT sub.bad '
+        'FROM (SELECT id, 1 / (id - id) AS bad FROM arch_num_boundary) sub '
+        'WHERE sub.id > 0 AND (SELECT max(id) FROM arch_num_boundary) < -999999;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'pr81_false_onetime_gate_below_distinct_order_and_throwing_projection',
+        'SELECT sub.bad '
+        'FROM (SELECT DISTINCT id, 1 / (id - id) AS bad FROM arch_num_boundary ORDER BY id) sub '
+        'WHERE sub.id > 0 AND (SELECT max(id) FROM arch_num_boundary) < -999999;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 4. TryFoldImmutableHostConstToExpr must NOT fold built-in STABLE subtrees across PREPARE + SET TimeZone + EXECUTE.
+    prep_tz_sql = (
+        "SET plan_cache_mode = force_generic_plan;\n"
+        "SET TimeZone = 'UTC';\n"
+        "PREPARE p_pr81_tz AS "
+        "SELECT id, "
+        "pg_catalog.hashtext(('2026-06-01 00:00:00+00'::timestamptz)::text), "
+        "pg_catalog.md5(pg_catalog.to_char('2026-06-01 00:00:00+00'::timestamptz, 'YYYY-MM-DD HH24:MI')) "
+        "FROM arch_num_boundary WHERE id <= 2 ORDER BY id;\n"
+    )
+    exec_tz_sql = (
+        "EXECUTE p_pr81_tz;\n"
+        "SET TimeZone = 'Asia/Shanghai';\n"
+        "EXECUTE p_pr81_tz;\n"
+        "DEALLOCATE p_pr81_tz;\n"
+    )
+    pg_tz_out = checked_sql(setup_prefix(workers=1, enabled=False) + prep_tz_sql + exec_tz_sql)
+    for w in (1, 2):
+        exp_tz = checked_sql(
+            setup_prefix(workers=w, enabled=True)
+            + prep_tz_sql
+            + "EXPLAIN (COSTS OFF) EXECUTE p_pr81_tz;\n"
+            + "DEALLOCATE p_pr81_tz;\n"
+        )
+        if 'Planner: YAAP optimizer' not in exp_tz:
+            raise AssertionError(f'pr81_prepare_timezone_host_fold (workers={w}) fell back to PG:\n{exp_tz}')
+        yaap_tz_out = checked_sql(setup_prefix(workers=w, enabled=True) + prep_tz_sql + exec_tz_sql)
+        if yaap_tz_out != pg_tz_out:
+            raise AssertionError(
+                f'pr81_prepare_timezone_host_fold (workers={w}) mismatch:\nPG:\n{pg_tz_out}\nYAAP:\n{yaap_tz_out}'
+            )
+    print('[PASS] pr81_prepare_timezone_stable_subtree_not_frozen', flush=True)
+
+    # 5B. ExecutorFinish AFTER-trigger SPI guard & XACT_EVENT_ABORT nesting reset recovery.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE pr81_dml_src (id int);
+CREATE TABLE pr81_dml_audit (cnt bigint);
+CREATE OR REPLACE FUNCTION pr81_after_ins_trig_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO pr81_dml_audit
+    SELECT count(*) FROM arch_win_left r1 JOIN arch_win_right r2 ON r1.id = r2.id;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER pr81_after_ins_trig
+AFTER INSERT ON pr81_dml_src
+FOR EACH STATEMENT EXECUTE FUNCTION pr81_after_ins_trig_fn();
+""")
+    abort_and_trigger_sql = (
+        "BEGIN;\n"
+        "SELECT 1 / (id - id) FROM arch_num_boundary;\n"
+    )
+    aborted = run_sql(setup_prefix(workers=2, enabled=True) + abort_and_trigger_sql)
+    if aborted.returncode == 0 or 'division by zero' not in aborted.stderr.lower():
+        raise AssertionError(f'pr81_xact_abort expected division by zero:\n{aborted.stderr}')
+    follow_up = checked_sql(
+        setup_prefix(workers=2, enabled=True)
+        + "INSERT INTO pr81_dml_src VALUES (1);\n"
+        + "EXPLAIN (COSTS OFF) SELECT count(*) FROM arch_win_left r1 JOIN arch_win_right r2 ON r1.id = r2.id;\n"
+        + "SELECT cnt FROM pr81_dml_audit;\n"
+    )
+    if 'Planner: YAAP optimizer' not in follow_up or '320' not in follow_up:
+        raise AssertionError(f'pr81_executor_finish_and_abort_recovery unexpected output:\n{follow_up}')
+    print('[PASS] pr81_executor_finish_and_xact_abort_nesting_recovery', flush=True)
+
+
 def main():
     setup_schema()
     try:
@@ -3146,6 +3369,7 @@ def main():
         test_sqlsmith_architectural_remediation_20261214()
         test_pr79_review_fixes()
         test_sqlsmith_run_49334757102_fixes()
+        test_pr81_review_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

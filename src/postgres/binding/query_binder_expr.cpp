@@ -146,7 +146,7 @@ PgNumericDatumFits128Bit(Datum raw_datum, bool allow_bounded_scale_round = false
 }
 
 inline bool
-PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
+PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, int depth = 0)
 {
 	if (n == nullptr || depth > 16)
 		return false;
@@ -154,18 +154,26 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 		return true;
 	if (IsA(n, RelabelType))
 		return PgNodeIsImmutableConstTree(
-			reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(n)->arg), depth + 1);
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(n)->arg),
+			allow_builtin_stable,
+			depth + 1);
 	if (IsA(n, CoerceToDomain))
 	{
 		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
 		return !InvokePgKernelCall([dt = ctd->resulttype]() { return DomainHasConstraints(dt); }) &&
-			   PgNodeIsImmutableConstTree(reinterpret_cast<const ::Node *>(ctd->arg), depth + 1);
+			   PgNodeIsImmutableConstTree(
+				   reinterpret_cast<const ::Node *>(ctd->arg), allow_builtin_stable, depth + 1);
 	}
 	if (IsA(n, CoerceViaIO))
 	{
 		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
-		return PgNodeIsImmutableConstTree(reinterpret_cast<const ::Node *>(cio->arg), depth + 1) &&
-			   !InvokePgKernelCall([n]() { return contain_volatile_functions(const_cast<::Node *>(n)); });
+		return PgNodeIsImmutableConstTree(
+				   reinterpret_cast<const ::Node *>(cio->arg), allow_builtin_stable, depth + 1) &&
+			   !InvokePgKernelCall([n, allow_builtin_stable]() {
+				   return allow_builtin_stable
+					   ? contain_volatile_functions(const_cast<::Node *>(n))
+					   : contain_mutable_functions(const_cast<::Node *>(n));
+			   });
 	}
 	if (IsA(n, FuncExpr))
 	{
@@ -174,12 +182,13 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 			return false;
 		const char provol = InvokePgKernelCall([fid = fe->funcid]() { return func_volatile(fid); });
 		if (!(provol == PROVOLATILE_IMMUTABLE ||
-			  (provol == PROVOLATILE_STABLE && fe->funcid < FirstNormalObjectId)))
+			  (allow_builtin_stable && provol == PROVOLATILE_STABLE && fe->funcid < FirstNormalObjectId)))
 			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, fe->args)
 		{
-			if (!PgNodeIsImmutableConstTree(static_cast<const ::Node *>(lfirst(lc)), depth + 1))
+			if (!PgNodeIsImmutableConstTree(
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
 				return false;
 		}
 		return true;
@@ -196,12 +205,13 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 			return false;
 		const char provol = InvokePgKernelCall([opfid]() { return func_volatile(opfid); });
 		if (!(provol == PROVOLATILE_IMMUTABLE ||
-			  (provol == PROVOLATILE_STABLE && opfid < FirstNormalObjectId)))
+			  (allow_builtin_stable && provol == PROVOLATILE_STABLE && opfid < FirstNormalObjectId)))
 			return false;
 		const ListCell *lc = nullptr;
 		foreach(lc, oe->args)
 		{
-			if (!PgNodeIsImmutableConstTree(static_cast<const ::Node *>(lfirst(lc)), depth + 1))
+			if (!PgNodeIsImmutableConstTree(
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
 				return false;
 		}
 		return true;
@@ -210,14 +220,15 @@ PgNodeIsImmutableConstTree(const ::Node *n, int depth = 0)
 }
 
 inline bool
-PgArgListIsAllConsts(const ::List *args)
+PgArgListIsAllConsts(const ::List *args, bool allow_builtin_stable = true)
 {
 	if (args == nullptr)
 		return true;
 	const ListCell *lc = nullptr;
 	foreach(lc, args)
 	{
-		if (!PgNodeIsImmutableConstTree(static_cast<const ::Node *>(lfirst(lc)), 0))
+		if (!PgNodeIsImmutableConstTree(
+				static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, 0))
 			return false;
 	}
 	return true;
@@ -333,10 +344,10 @@ PgNumericDatumFits128BitInPgTry(Datum raw_datum, bool allow_bounded_scale_round 
 }
 
 ::Node *
-EvalShallowConstOrStableNode(::Node *shallow)
+EvalShallowConstOrStableNode(::Node *shallow, bool allow_builtin_stable = true)
 {
 	::Node *folded = eval_const_expressions(nullptr, shallow);
-	if (folded == nullptr || IsA(folded, Const))
+	if (!allow_builtin_stable || folded == nullptr || IsA(folded, Const))
 		return folded;
 
 	Oid fn_oid = InvalidOid;
@@ -443,7 +454,10 @@ EvalShallowConstOrStableNode(::Node *shallow)
 }
 
 ::Node *
-FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fits_128)
+FoldAndVerifyConstNodeBottomUp(const ::Node *n,
+							   bool allow_scale_round,
+							   bool allow_builtin_stable,
+							   bool &fits_128)
 {
 	if (n == nullptr || !fits_128)
 		return nullptr;
@@ -474,13 +488,13 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 	{
 		const auto *rt = reinterpret_cast<const RelabelType *>(n);
 		::Node *child = FoldAndVerifyConstNodeBottomUp(
-			reinterpret_cast<const ::Node *>(rt->arg), allow_scale_round, fits_128);
+			reinterpret_cast<const ::Node *>(rt->arg), allow_scale_round, allow_builtin_stable, fits_128);
 		if (!fits_128 || child == nullptr)
 			return nullptr;
 		RelabelType *shallow = makeNode(RelabelType);
 		*shallow = *rt;
 		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
 		check_folded_numeric(folded);
 		return folded;
 	}
@@ -488,13 +502,13 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 	{
 		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
 		::Node *child = FoldAndVerifyConstNodeBottomUp(
-			reinterpret_cast<const ::Node *>(ctd->arg), allow_scale_round, fits_128);
+			reinterpret_cast<const ::Node *>(ctd->arg), allow_scale_round, allow_builtin_stable, fits_128);
 		if (!fits_128 || child == nullptr)
 			return nullptr;
 		CoerceToDomain *shallow = makeNode(CoerceToDomain);
 		*shallow = *ctd;
 		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
 		check_folded_numeric(folded);
 		return folded;
 	}
@@ -502,13 +516,13 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 	{
 		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
 		::Node *child = FoldAndVerifyConstNodeBottomUp(
-			reinterpret_cast<const ::Node *>(cio->arg), allow_scale_round, fits_128);
+			reinterpret_cast<const ::Node *>(cio->arg), allow_scale_round, allow_builtin_stable, fits_128);
 		if (!fits_128 || child == nullptr)
 			return nullptr;
 		CoerceViaIO *shallow = makeNode(CoerceViaIO);
 		*shallow = *cio;
 		shallow->arg = reinterpret_cast<Expr *>(child);
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
 		check_folded_numeric(folded);
 		return folded;
 	}
@@ -520,7 +534,7 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		foreach(lc, fe->args)
 		{
 			::Node *fa = FoldAndVerifyConstNodeBottomUp(
-				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, fits_128);
+				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
 			if (!fits_128 || fa == nullptr)
 				return nullptr;
 			folded_args = lappend(folded_args, fa);
@@ -528,7 +542,7 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		FuncExpr *shallow = makeNode(FuncExpr);
 		*shallow = *fe;
 		shallow->args = folded_args;
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
 		check_folded_numeric(folded);
 		return folded;
 	}
@@ -540,7 +554,7 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		foreach(lc, oe->args)
 		{
 			::Node *fa = FoldAndVerifyConstNodeBottomUp(
-				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, fits_128);
+				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
 			if (!fits_128 || fa == nullptr)
 				return nullptr;
 			folded_args = lappend(folded_args, fa);
@@ -548,12 +562,12 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n, bool allow_scale_round, bool &fi
 		OpExpr *shallow = makeNode(OpExpr);
 		*shallow = *oe;
 		shallow->args = folded_args;
-		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow));
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
 		check_folded_numeric(folded);
 		return folded;
 	}
 	::Node *copied = static_cast<::Node *>(copyObjectImpl(n));
-	::Node *folded = EvalShallowConstOrStableNode(copied);
+	::Node *folded = EvalShallowConstOrStableNode(copied, allow_builtin_stable);
 	check_folded_numeric(folded);
 	return folded;
 }
@@ -1492,7 +1506,7 @@ TryFoldImmutableHostConstToExpr(::Node *pg_expr,
 		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
 			return nullptr;
 	}
-	if (!PgArgListIsAllConsts(pg_args))
+	if (!PgArgListIsAllConsts(pg_args, /*allow_builtin_stable=*/false))
 		return nullptr;
 	const char provol = InvokePgKernelCall([&]() {
 		return func_volatile(static_cast<Oid>(func_oid));
@@ -1524,7 +1538,8 @@ TryFoldImmutableHostConstToExpr(::Node *pg_expr,
 		CurrentResourceOwner = tmp_resowner;
 		MemoryContextSwitchTo(tmp_mcxt);
 		bool local_fits = true;
-		::Node *folded = FoldAndVerifyConstNodeBottomUp(raw_expr, allow_scale_round, local_fits);
+		::Node *folded = FoldAndVerifyConstNodeBottomUp(
+			raw_expr, allow_scale_round, /*allow_builtin_stable=*/false, local_fits);
 		fits_128 = local_fits;
 		if (local_fits && folded != nullptr && IsA(folded, Const))
 		{
@@ -1732,7 +1747,8 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_num_verify");
 		CurrentResourceOwner = tmp_resowner;
 		MemoryContextSwitchTo(tmp_mcxt);
-		(void)FoldAndVerifyConstNodeBottomUp(raw_expr, allow_scale_round, fits_128);
+		(void)FoldAndVerifyConstNodeBottomUp(
+			raw_expr, allow_scale_round, /*allow_builtin_stable=*/true, fits_128);
 		MemoryContextSwitchTo(saved_mcxt);
 		CurrentResourceOwner = saved_resowner;
 		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
