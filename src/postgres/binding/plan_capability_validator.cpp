@@ -3,13 +3,22 @@ extern "C" {
 #include "access/relation.h"
 #include "postgres/compat/pg_compat.h"
 #include "catalog/pg_index.h"
+#include "catalog/pg_type_d.h"
+#include "fmgr.h"
+#include "nodes/makefuncs.h"
+#include "nodes/primnodes.h"
+#include "nodes/supportnodes.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/syscache.h"
 }
 
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
+#include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
 #include "core/vector/data_chunk.hpp"
@@ -448,6 +457,195 @@ InferTightDecimalBounds(const yaap::Expression *expr, int &out_int_digits, int &
 	}
 }
 
+bool
+VerifyPgProsupportSimplify(const yaap::BoundFunctionExpression &fn)
+{
+	if (fn.bound_fn.provider != yaap::core::FunctionProviderKind::HOST_ADAPTER ||
+		!fn.bound_fn.properties.has_support_fn ||
+		fn.bound_fn.host_payload.size() != sizeof(PgFuncBindingPayload))
+	{
+		return true;
+	}
+	auto unwrap_const = [](const yaap::Expression *e) -> const yaap::BoundConstantExpression * {
+		while (e && e->type == yaap::ExpressionType::BOUND_CAST)
+		{
+			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*e);
+			if (cast.bound_fn.IsNative() &&
+				(cast.bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastReinterpret ||
+				 (cast.bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastIntToInt &&
+				  cast.child &&
+				  cast.child->return_type.StoragePhysicalType() <= cast.return_type.StoragePhysicalType())))
+			{
+				e = cast.child.get();
+			}
+			else
+			{
+				break;
+			}
+		}
+		if (e && e->type == yaap::ExpressionType::BOUND_CONSTANT)
+			return static_cast<const yaap::BoundConstantExpression *>(e);
+		return nullptr;
+	};
+
+	bool has_nonnull_const = false;
+	for (const auto &ch : fn.children)
+	{
+		if (const auto *c = unwrap_const(ch.get()))
+		{
+			if (!c->IsNull() && !(c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0))
+			{
+				has_nonnull_const = true;
+				break;
+			}
+		}
+	}
+	if (!has_nonnull_const)
+		return true;
+
+	PgFuncBindingPayload payload{};
+	std::memcpy(&payload, fn.bound_fn.host_payload.data(), sizeof(payload));
+	if (payload.func_oid == 0 || fn.children.size() != payload.n_args || fn.children.size() > 16)
+		return true;
+
+	struct ConstArgSpec {
+		bool is_const = false;
+		bool is_null = false;
+		Oid oid = InvalidOid;
+		int32 typmod = -1;
+		int64_t i64 = 0;
+	};
+	ConstArgSpec specs[16]{};
+	for (size_t i = 0; i < fn.children.size(); ++i)
+	{
+		specs[i].oid = static_cast<Oid>(payload.arg_codecs[i].pg_type_oid);
+		specs[i].typmod = payload.arg_codecs[i].pg_typmod;
+		if (!OidIsValid(specs[i].oid))
+			return true;
+		if (const auto *c = unwrap_const(fn.children[i].get()))
+		{
+			if (c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+				continue;
+			if (c->IsNull())
+			{
+				specs[i].is_const = true;
+				specs[i].is_null = true;
+			}
+			else if ((specs[i].oid == INT4OID || specs[i].oid == INT2OID ||
+					  specs[i].oid == INT8OID || specs[i].oid == BOOLOID) &&
+					 c->val.HasInt64())
+			{
+				specs[i].is_const = true;
+				specs[i].i64 = c->val.GetInt64();
+			}
+		}
+	}
+
+	volatile bool ok = true;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	MemoryContext volatile tmp_mcxt = nullptr;
+	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
+	ResourceOwner volatile tmp_resowner = nullptr;
+	const size_t nargs = fn.children.size();
+	PG_TRY();
+	{
+		const Oid prosupport = get_func_support(static_cast<Oid>(payload.func_oid));
+		if (OidIsValid(prosupport))
+		{
+			tmp_mcxt = AllocSetContextCreate(
+				saved_mcxt, "yaap_prosupport_verify", ALLOCSET_SMALL_SIZES);
+			tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_prosupport_verify");
+			CurrentResourceOwner = tmp_resowner;
+			MemoryContextSwitchTo(tmp_mcxt);
+
+			List *arg_list = NIL;
+			for (size_t i = 0; i < nargs; ++i)
+			{
+				Node *arg_node = nullptr;
+				if (specs[i].is_const && specs[i].is_null)
+				{
+					arg_node = reinterpret_cast<Node *>(
+						makeNullConst(specs[i].oid, specs[i].typmod, InvalidOid));
+				}
+				else if (specs[i].is_const)
+				{
+					int16 typlen = 4;
+					bool typbyval = true;
+					get_typlenbyval(specs[i].oid, &typlen, &typbyval);
+					Datum d = Int64GetDatum(specs[i].i64);
+					if (specs[i].oid == INT4OID)
+						d = Int32GetDatum(static_cast<int32>(specs[i].i64));
+					else if (specs[i].oid == INT2OID)
+						d = Int16GetDatum(static_cast<int16>(specs[i].i64));
+					else if (specs[i].oid == BOOLOID)
+						d = BoolGetDatum(specs[i].i64 != 0);
+					arg_node = reinterpret_cast<Node *>(
+						makeConst(specs[i].oid, specs[i].typmod, InvalidOid, typlen, d, false, typbyval));
+				}
+				else
+				{
+					Param *prm = makeNode(Param);
+					prm->paramkind = PARAM_EXTERN;
+					prm->paramid = static_cast<int>(i + 1);
+					prm->paramtype = specs[i].oid;
+					prm->paramtypmod = specs[i].typmod;
+					prm->paramcollid = static_cast<Oid>(payload.input_collid);
+					prm->location = -1;
+					arg_node = reinterpret_cast<Node *>(prm);
+				}
+				arg_list = lappend(arg_list, arg_node);
+			}
+
+			FuncExpr *fexpr = makeFuncExpr(
+				static_cast<Oid>(payload.func_oid),
+				static_cast<Oid>(payload.return_codec.pg_type_oid),
+				arg_list,
+				InvalidOid,
+				static_cast<Oid>(payload.input_collid),
+				COERCE_EXPLICIT_CALL);
+			fexpr->funcvariadic = (payload.fn_variadic != 0);
+
+			SupportRequestSimplify req;
+			req.type = T_SupportRequestSimplify;
+			req.root = nullptr;
+			req.fcall = fexpr;
+			(void) OidFunctionCall1(prosupport, PointerGetDatum(&req));
+
+			MemoryContextSwitchTo(saved_mcxt);
+			CurrentResourceOwner = saved_resowner;
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+			ResourceOwnerDelete(tmp_resowner);
+			tmp_resowner = nullptr;
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
+	}
+	PG_CATCH();
+	{
+		CurrentResourceOwner = saved_resowner;
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		if (tmp_resowner != nullptr)
+		{
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+			ResourceOwnerDelete(tmp_resowner);
+			tmp_resowner = nullptr;
+		}
+		if (tmp_mcxt != nullptr)
+		{
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
+		ok = false;
+	}
+	PG_END_TRY();
+	return ok;
+}
+
 CapabilityValidationResult
 ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = false)
 {
@@ -487,6 +685,8 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 				return Reject("un-expanded deferred expression: " + fn.function_name);
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid())
 				return Reject("unbound scalar function: " + fn.function_name);
+			if (!VerifyPgProsupportSimplify(fn))
+				return Reject("PostgreSQL prosupport rejected constant arguments for: " + fn.function_name);
 			if (strict_numeric && !IsStructuralControlFunction(fn) &&
 				fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&
 				expr->return_type.IsUnconstrainedDecimal())
@@ -1098,6 +1298,32 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry
 			if (pg_yaap_numeric_mode == YAAP_NUMERIC_STRICT && !ba.bound_agg.IsSum())
 				return Reject("NUMERIC/integer statistical aggregate '" + ba.function_name +
 							  "' requires arbitrary-precision PostgreSQL scale under pg_yaap.numeric_mode = 'strict'");
+			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp() ||
+				 ba.bound_agg.IsStddevPop() || ba.bound_agg.IsStddevSamp()) &&
+				ba.return_type.id == LogicalTypeId::DECIMAL)
+			{
+				int in_int_digits = 0;
+				int in_scale = 0;
+				const bool have_bounds = InferTightDecimalBounds(ba.children[0].get(), in_int_digits, in_scale);
+				const auto &in_lt = ba.children[0]->return_type;
+				if (!have_bounds)
+				{
+					if (in_lt.id == LogicalTypeId::DECIMAL && !in_lt.IsUnconstrainedDecimal())
+						in_int_digits = std::max(0, static_cast<int>(in_lt.precision) - std::max<int>(0, in_lt.scale));
+					else
+						in_int_digits = 39;
+				}
+				const bool is_dec_in = (in_lt.id == LogicalTypeId::DECIMAL);
+				const int in_prec = is_dec_in ? static_cast<int>(in_lt.precision) : 0;
+				const int eff_in_scale = is_dec_in ? std::max<int>(0, in_lt.scale) : 0;
+				const int out_scale = std::max<int>(
+					std::max<int>(0, ba.return_type.scale),
+					static_cast<int>(yaap::core::ComputeAvgDecimalScale(in_prec, eff_in_scale, is_dec_in)));
+				const int factor = (ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp()) ? 2 : 1;
+				if (factor * in_int_digits + out_scale > 38)
+					return Reject("DECIMAL variance/stddev aggregate '" + ba.function_name +
+								  "' magnitude can exceed 128-bit fixed-point capacity");
+			}
 			continue;
 		}
 		if (ba.bound_agg.IsMin() || ba.bound_agg.IsMax())

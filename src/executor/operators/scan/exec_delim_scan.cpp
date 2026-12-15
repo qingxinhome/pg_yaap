@@ -114,6 +114,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING) ||
 			after_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
+			ctx.PollLeaderWork();
 			pg_usleep(100L);
 			continue;
 		}

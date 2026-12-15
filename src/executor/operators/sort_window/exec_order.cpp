@@ -194,6 +194,7 @@ AcquireOrderSegmentRead(ExecCtx &ctx,
 		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (PipelineCancelRequested(ctx))
 			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: order segment reload canceled");
+		ctx.PollLeaderWork();
 		pg_usleep(200L);
 	}
 	YAAP_ERROR("pg_yaap: order segment reload timed out");

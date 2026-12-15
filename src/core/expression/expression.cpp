@@ -1001,6 +1001,7 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr,
 				case NativeKernelId::kCmpF32:
 				case NativeKernelId::kCmpF64:
 				case NativeKernelId::kCmpStrEqNe:
+				case NativeKernelId::kCmpStrOrder:
 				case NativeKernelId::kCmpBytesEqNe:
 				case NativeKernelId::kCmpInterval:
 				case NativeKernelId::kCmpTimetz:

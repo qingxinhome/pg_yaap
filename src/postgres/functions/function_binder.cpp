@@ -1294,14 +1294,21 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		arg_types.push_back(ch->return_type);
 	}
 	const std::string fname = LookupProcName(static_cast<Oid>(func_oid));
+	bool mark_unconstrained_host_numeric = false;
 	if (static_cast<Oid>(result_type_oid) == NUMERICOID && host_result_typmod < VARHDRSZ)
 	{
+		if (fname == "exp" || fname == "factorial")
+		{
+			throw yaap::UnsupportedQueryException(
+				"Unsupported query shape: unbounded super-exponential NUMERIC function '" + fname + "'");
+		}
 		if (fname == "sign" ||
-			fname == "factorial" || fname == "scale" || fname == "min_scale" ||
+			fname == "scale" || fname == "min_scale" ||
 			fname == "width_bucket" || fname == "div" ||
 			(fname == "trunc" && children.size() == 1))
 		{
 			host_result_typmod = PgMakeNumericTypmod(38, 0);
+			mark_unconstrained_host_numeric = true;
 		}
 		else if (fname == "gcd" || fname == "lcm")
 		{
@@ -1312,6 +1319,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					max_scale = std::max(max_scale, static_cast<int>(t.scale));
 			}
 			host_result_typmod = PgMakeNumericTypmod(38, std::clamp(max_scale, 0, 18));
+			mark_unconstrained_host_numeric = true;
 		}
 		else if ((fname == "trunc" || fname == "round") && children.size() == 2)
 		{
@@ -1320,19 +1328,32 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 			{
 				const int clamped = static_cast<int>(std::clamp<int64_t>(digits, 0, 18));
 				host_result_typmod = PgMakeNumericTypmod(38, clamped);
+				mark_unconstrained_host_numeric = true;
 			}
 		}
-		else if (fname == "exp" || fname == "ln" || fname == "log" ||
+		else if (fname == "ln" || fname == "log" ||
 				 fname == "log10" || fname == "sqrt" || fname == "cbrt" ||
 				 fname == "power" || fname == "pow" ||
 				 fname == "radians" || fname == "degrees" || fname == "pi")
 		{
 			host_result_typmod = PgMakeNumericTypmod(38, 16);
+			mark_unconstrained_host_numeric = true;
 		}
 	}
 	BoundFunction bf = MakeHostScalarBinding(
 		fname, func_oid, input_collid, result_type_oid, host_result_typmod, result_collid,
 		arg_types, reg, /*force_cstring_return=*/false, func_variadic);
+	if (mark_unconstrained_host_numeric && bf.signature.return_type.id == LogicalTypeId::DECIMAL)
+	{
+		bf.signature.return_type.flags |= yaap::core::kFlagUnconstrainedDecimal;
+		if (bf.host_payload.size() == sizeof(PgFuncBindingPayload))
+		{
+			PgFuncBindingPayload patched{};
+			std::memcpy(&patched, bf.host_payload.data(), sizeof(PgFuncBindingPayload));
+			patched.return_codec.pg_typmod = -1;
+			std::memcpy(bf.host_payload.data(), &patched, sizeof(PgFuncBindingPayload));
+		}
+	}
 	/* The binding's own result type: MakeHostScalarBinding may have widened an
 	 * unconstrained NUMERIC result to the 128-bit bank. */
 	const LogicalType ret_lt = bf.signature.return_type.IsValid()

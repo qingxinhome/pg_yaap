@@ -25,6 +25,8 @@ from tests.release_qualification.sqlsmith_diff import (  # noqa: E402
     BUG_WRONG_RESULT,
     FLOAT8OID,
     NUMERICOID,
+    NUMRANGEOID,
+    STATUS_PASS,
     STATUS_SKIP_NON_DETERMINISTIC,
     SessionResult,
     SqlsmithHarness,
@@ -323,6 +325,58 @@ class TestFalsePositiveGuards(unittest.TestCase):
         self.assertEqual(out_det.category, BUG_ERROR_MISMATCH)
         self.assertEqual(out_det.bug_status, BUG_ERROR_MISMATCH)
 
+    def test_dual_non_internal_error_parity_and_volatile_advisory_markers(self) -> None:
+        exp_yaap = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+        sql_multi_err = "SELECT daterange(make_date(-1, 99, 1), CURRENT_DATE, 'invalid_flags') FROM rq.one_t"
+
+        # Both PG and YAAP fail with valid non-internal SQLSTATEs from different subexpressions
+        h_pass = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22008", error_msg="date field value out of range"),
+            yaap_res=SessionResult(ok=False, sqlstate="22023", error_msg="range lower bound must be less than or equal"),
+            explain_res=exp_yaap,
+        )
+        out_pass = h_pass.evaluate_statement(sql_multi_err, analyze_sql_determinism(sql_multi_err), recover_on_crash=False)
+        self.assertEqual(out_pass.category, STATUS_PASS)
+        self.assertIsNone(out_pass.bug_status)
+
+        # Cross-class valid runtime vs syntax/format error (22008 vs 42601) also passes
+        h_cross = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22008", error_msg="date field value out of range"),
+            yaap_res=SessionResult(ok=False, sqlstate="42601", error_msg='cannot use "S" twice'),
+            explain_res=exp_yaap,
+        )
+        out_cross = h_cross.evaluate_statement(sql_multi_err, analyze_sql_determinism(sql_multi_err), recover_on_crash=False)
+        self.assertEqual(out_cross.category, STATUS_PASS)
+        self.assertIsNone(out_cross.bug_status)
+
+        # Privilege mismatch (42501 vs non-42501) MUST still report BUG_ERROR_MISMATCH
+        h_acl = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="42501", error_msg="permission denied for function"),
+            yaap_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+            explain_res=exp_yaap,
+        )
+        out_acl = h_acl.evaluate_statement(sql_multi_err, analyze_sql_determinism(sql_multi_err), recover_on_crash=False)
+        self.assertEqual(out_acl.category, BUG_ERROR_MISMATCH)
+        self.assertEqual(out_acl.bug_status, BUG_ERROR_MISMATCH)
+
+        # YAAP internal error (XX000 or pg_yaap message) MUST still report BUG_INTERNAL_ERROR
+        h_xx = self._make_mock_harness(
+            pg_res=SessionResult(ok=False, sqlstate="22012", error_msg="division by zero"),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="pg_yaap: internal assertion"),
+            explain_res=exp_yaap,
+        )
+        out_xx = h_xx.evaluate_statement(sql_multi_err, analyze_sql_determinism(sql_multi_err), recover_on_crash=False)
+        self.assertEqual(out_xx.category, BUG_INTERNAL_ERROR)
+        self.assertEqual(out_xx.bug_status, BUG_INTERNAL_ERROR)
+
+        # current_query() and pg_advisory_* / pg_try_advisory_* are recognized as volatile
+        for v_sql in (
+            "SELECT pg_catalog.current_query()",
+            "SELECT pg_catalog.pg_advisory_xact_lock(1)",
+            "SELECT pg_catalog.pg_try_advisory_lock_shared(42)",
+        ):
+            self.assertTrue(analyze_sql_determinism(v_sql).has_volatile_hint, v_sql)
+
 
 class TestResultComparator(unittest.TestCase):
     def test_strict_38_digit_decimal_precision(self) -> None:
@@ -348,6 +402,22 @@ class TestResultComparator(unittest.TestCase):
             numeric_mode="bounded",
         )
         self.assertTrue(eq_bounded)
+
+        eq_nr_bounded, _ = compare_sqlsmith_results(
+            [("[69.4262198308391266,)",)],
+            [("[69.4262198308391296,)",)],
+            col_type_oids=(NUMRANGEOID,),
+            numeric_mode="bounded",
+        )
+        self.assertTrue(eq_nr_bounded)
+
+        eq_nr_strict, _ = compare_sqlsmith_results(
+            [("[69.4262198308391266,)",)],
+            [("[69.4262198308391296,)",)],
+            col_type_oids=(NUMRANGEOID,),
+            numeric_mode="strict",
+        )
+        self.assertFalse(eq_nr_strict)
 
         eq_float, _ = compare_sqlsmith_results(
             [("NaN",), ("-Infinity",), ("1.000001",), (None,)],

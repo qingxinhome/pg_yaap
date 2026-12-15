@@ -962,26 +962,147 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
         return result;
     }
 
-    std::sort(component_plans.begin(), component_plans.end(),
-              [](const std::unique_ptr<LogicalOperator>& left, const std::unique_ptr<LogicalOperator>& right) {
-                  return left->estimated_cardinality < right->estimated_cardinality;
-              });
-
-    auto result = std::move(component_plans[0]);
-    for (size_t idx = 1; idx < component_plans.size(); ++idx) {
-        auto cross_product = std::make_unique<LogicalCrossProduct>();
-        cross_product->children.push_back(std::move(result));
-        cross_product->children.push_back(std::move(component_plans[idx]));
-        cross_product->estimated_cardinality =
-            cross_product->children[0]->estimated_cardinality * cross_product->children[1]->estimated_cardinality;
-        result = std::move(cross_product);
+    RelationStatisticsHelper statistics_helper(stats_provider_);
+    const size_t n_comp = component_plans.size();
+    std::vector<std::set<size_t>> comp_tables(n_comp);
+    for (size_t i = 0; i < n_comp; ++i) {
+        CollectOutputTables(component_plans[i].get(), comp_tables[i]);
+    }
+    std::vector<std::set<size_t>> res_refs(residual_filters.size());
+    for (size_t fi = 0; fi < residual_filters.size(); ++fi) {
+        if (residual_filters[fi]) {
+            CollectReferencedTables(residual_filters[fi].get(), res_refs[fi]);
+        }
     }
 
+    /* Choose an initial component: if any pair of components satisfies a
+     * residual filter on its own, seed from the smaller member of the lowest-
+     * product pair so selective residual predicates fire before unrelated
+     * disconnected cross products. */
+    size_t start_c = 0;
+    for (size_t i = 1; i < n_comp; ++i) {
+        if (component_plans[i]->estimated_cardinality < component_plans[start_c]->estimated_cardinality) {
+            start_c = i;
+        }
+    }
     if (!residual_filters.empty()) {
+        bool found_pair = false;
+        double best_pair_prod = 0.0;
+        for (size_t i = 0; i < n_comp; ++i) {
+            for (size_t j = i + 1; j < n_comp; ++j) {
+                bool covers_any = false;
+                for (size_t fi = 0; fi < residual_filters.size(); ++fi) {
+                    if (!residual_filters[fi] || res_refs[fi].empty()) continue;
+                    bool touches_i = false, touches_j = false, all_in_ij = true;
+                    for (size_t t : res_refs[fi]) {
+                        const bool in_i = comp_tables[i].count(t) != 0;
+                        const bool in_j = comp_tables[j].count(t) != 0;
+                        if (!in_i && !in_j) { all_in_ij = false; break; }
+                        if (in_i) touches_i = true;
+                        if (in_j) touches_j = true;
+                    }
+                    if (all_in_ij && touches_i && touches_j) {
+                        covers_any = true;
+                        break;
+                    }
+                }
+                if (!covers_any) continue;
+                const double prod =
+                    static_cast<double>(std::max<size_t>(1, component_plans[i]->estimated_cardinality)) *
+                    static_cast<double>(std::max<size_t>(1, component_plans[j]->estimated_cardinality));
+                if (!found_pair || prod < best_pair_prod) {
+                    found_pair = true;
+                    best_pair_prod = prod;
+                    start_c = (component_plans[i]->estimated_cardinality <=
+                               component_plans[j]->estimated_cardinality) ? i : j;
+                }
+            }
+        }
+    }
+
+    std::vector<bool> comp_used(n_comp, false);
+    comp_used[start_c] = true;
+    auto result = std::move(component_plans[start_c]);
+    std::set<size_t> current_tables = comp_tables[start_c];
+
+    for (size_t step = 1; step < n_comp; ++step) {
+        size_t best_c = n_comp;
+        bool best_covers_residual = false;
+        size_t best_card = 0;
+        for (size_t c = 0; c < n_comp; ++c) {
+            if (comp_used[c]) continue;
+            bool covers_res = false;
+            for (size_t fi = 0; fi < residual_filters.size(); ++fi) {
+                if (!residual_filters[fi] || res_refs[fi].empty()) continue;
+                bool touches_c = false, all_covered = true;
+                for (size_t t : res_refs[fi]) {
+                    const bool in_cur = current_tables.count(t) != 0;
+                    const bool in_c = comp_tables[c].count(t) != 0;
+                    if (!in_cur && !in_c) { all_covered = false; break; }
+                    if (in_c) touches_c = true;
+                }
+                if (all_covered && touches_c) {
+                    covers_res = true;
+                    break;
+                }
+            }
+            const size_t card = component_plans[c]->estimated_cardinality;
+            if (best_c == n_comp ||
+                (covers_res && !best_covers_residual) ||
+                (covers_res == best_covers_residual && card < best_card)) {
+                best_c = c;
+                best_covers_residual = covers_res;
+                best_card = card;
+            }
+        }
+
+        comp_used[best_c] = true;
+        current_tables.insert(comp_tables[best_c].begin(), comp_tables[best_c].end());
+
+        std::vector<std::unique_ptr<Expression>> step_conds;
+        for (size_t fi = 0; fi < residual_filters.size(); ++fi) {
+            if (!residual_filters[fi]) continue;
+            bool all_cov = true;
+            for (size_t t : res_refs[fi]) {
+                if (current_tables.count(t) == 0) { all_cov = false; break; }
+            }
+            if (all_cov) {
+                step_conds.push_back(std::move(residual_filters[fi]));
+            }
+        }
+
+        if (step_conds.empty()) {
+            auto cross_product = std::make_unique<LogicalCrossProduct>();
+            cross_product->children.push_back(std::move(result));
+            cross_product->children.push_back(std::move(component_plans[best_c]));
+            cross_product->estimated_cardinality =
+                cross_product->children[0]->estimated_cardinality *
+                cross_product->children[1]->estimated_cardinality;
+            result = std::move(cross_product);
+        } else {
+            auto j = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+            auto left_stats = statistics_helper.Extract(*result);
+            auto right_stats = statistics_helper.Extract(*component_plans[best_c]);
+            std::vector<Expression*> ptrs;
+            ptrs.reserve(step_conds.size());
+            for (auto& e : step_conds) ptrs.push_back(e.get());
+            j->conditions = std::move(step_conds);
+            j->children.push_back(std::move(result));
+            j->children.push_back(std::move(component_plans[best_c]));
+            j->estimated_cardinality =
+                statistics_helper.EstimateJoinCardinality(left_stats, right_stats, ptrs);
+            result = std::move(j);
+        }
+    }
+
+    std::vector<std::unique_ptr<Expression>> leftover_residuals;
+    for (auto& rf : residual_filters) {
+        if (rf) leftover_residuals.push_back(std::move(rf));
+    }
+    if (!leftover_residuals.empty()) {
         auto filter = std::make_unique<LogicalFilter>();
-        filter->expressions = std::move(residual_filters);
+        filter->expressions = std::move(leftover_residuals);
         filter->children.push_back(std::move(result));
-        RelationStatisticsHelper statistics_helper(stats_provider_);
         filter->estimated_cardinality = statistics_helper.EstimateFilterCardinality(
             statistics_helper.Extract(*filter->children[0]), filter->expressions);
         result = std::move(filter);

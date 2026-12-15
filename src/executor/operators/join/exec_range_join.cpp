@@ -797,8 +797,8 @@ ExecRangeJoin::InitializeSharedSinkState(ExecCtx &ctx)
 		ctx.dsa,
 		static_cast<size_t>(payload->local_state_slot_count) * sizeof(RangeJoinLocalBuildRegistryEntry));
 
-	const uint32_t global_row_capacity = std::min<uint32_t>(
-		std::max<uint32_t>(1024u, max_rows_), kInitialRangeJoinRows);
+	const uint32_t global_row_capacity =
+		TupleDataCollectionInitialRowCapacity(max_rows_, 1u, kInitialRangeJoinRows);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(right_layout, global_row_capacity);
 	PG_TRY();
 	{
@@ -879,7 +879,7 @@ ExecRangeJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 
 	const uint32_t local_slot_count = std::max<uint32_t>(1, global.payload->local_state_slot_count);
 	const uint32_t local_row_capacity =
-		std::max<uint32_t>(1024u, (max_rows_ + local_slot_count - 1) / local_slot_count);
+		TupleDataCollectionInitialRowCapacity(max_rows_, local_slot_count, kInitialRangeJoinRows);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(
 		state->build_layout, local_row_capacity);
 	uint64_t charged_bytes = 0;

@@ -805,6 +805,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 			state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING))
 		{
 			CHECK_FOR_INTERRUPTS();
+			ctx.PollLeaderWork();
 			pg_usleep(kHashJoinSegmentWaitPollUs);
 			continue;
 		}
@@ -844,6 +845,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 		if (evicted)
 			continue; /* Retry now that a resident victim has been spilled. */
 		CHECK_FOR_INTERRUPTS();
+		ctx.PollLeaderWork();
 		pg_usleep(kHashJoinSegmentWaitPollUs);
 	}
 	ereport(ERROR, (errmsg("pg_yaap: hash join timed out waiting for segment %u to become readable; state=%u",
