@@ -48,12 +48,15 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 					yaap::postgres::PgFuncBindingPayload payload{};
 					std::memcpy(&payload, data, sizeof(payload));
 					AppendUniquePlanOid(bundle.inval_func_oids, payload.func_oid);
+					if (payload.skip_acl_check == 0)
+						AppendUniquePlanOid(bundle.acl_check_func_oids, payload.func_oid);
 				}
 				else if (yaap::postgres::IsPgScalarArrayOpPayload(data, len))
 				{
 					yaap::postgres::PgScalarArrayOpPayload payload{};
 					std::memcpy(&payload, data, sizeof(payload));
 					AppendUniquePlanOid(bundle.inval_func_oids, payload.op_func_oid);
+					AppendUniquePlanOid(bundle.acl_check_func_oids, payload.op_func_oid);
 				}
 			}
 			for (const auto &ch : fn.children)
@@ -107,6 +110,8 @@ CollectExprPlanDeps(const yaap::Expression *expr, OptimizerPlanBundle &bundle)
 				yaap::postgres::PgFuncBindingPayload payload{};
 				std::memcpy(&payload, cast.bound_fn.host_payload.data(), sizeof(payload));
 				AppendUniquePlanOid(bundle.inval_func_oids, payload.func_oid);
+				if (payload.skip_acl_check == 0)
+					AppendUniquePlanOid(bundle.acl_check_func_oids, payload.func_oid);
 			}
 			CollectExprPlanDeps(cast.child.get(), bundle);
 			break;
@@ -161,6 +166,7 @@ CollectOptimizerPlanDeps(const yaap::PhysicalOperator *op, OptimizerPlanBundle &
 			{
 				auto collect_key_deps = [&](const yaap::IndexScanKeyBound &kb) {
 					AppendUniquePlanOid(bundle.inval_func_oids, kb.op_func_id);
+					AppendUniquePlanOid(bundle.acl_check_func_oids, kb.op_func_id);
 					AppendUniquePlanOid(bundle.inval_type_oids, kb.rhs_type_tag);
 					AppendUniquePlanOid(bundle.inval_type_oids, kb.array_type_tag);
 					AppendUniquePlanOid(bundle.inval_type_oids, kb.subtype_tag);

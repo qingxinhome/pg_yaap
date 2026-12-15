@@ -9,7 +9,12 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
+#include <cstdint>
+#include <vector>
+
 namespace yaap::postgres {
+
+void CheckHostFunctionExecuteAcls(const std::vector<uint32_t> &func_oids);
 
 class PgScalarFunction final : public yaap::core::HostScalarFunction {
 public:

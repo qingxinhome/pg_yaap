@@ -2696,7 +2696,8 @@ ExecHashJoinSource::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) 
 	const dsa_pointer build_arena_dp = global.build != nullptr
 		? global.build->segment_arena_dp
 		: InvalidDsaPointer;
-	auto local = std::make_unique<ProbeSourceLocal>(ctx, build_arena_dp, p->arena_dp);
+	const dsa_pointer probe_arena_dp = p != nullptr ? p->arena_dp : InvalidDsaPointer;
+	auto local = std::make_unique<ProbeSourceLocal>(ctx, build_arena_dp, probe_arena_dp);
 	local->payload = p;
 	if (p == nullptr || !HybridLive(ctx, p))
 		return local;

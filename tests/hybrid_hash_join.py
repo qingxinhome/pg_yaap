@@ -212,6 +212,35 @@ def main():
         print(json.dumps(results[-1]), flush=True)
         if not ok:
             raise AssertionError(f'Cancellation/reuse failed; see {OUT}')
+
+        # Spilled Hybrid Hash Join + LIMIT early-exit mid-partition and same-session reuse.
+        spilled_limit_q = f'SELECT 1 FROM {a} a JOIN {b} b ON a.s=b.s LIMIT 5;'
+        followup_q = f'SELECT count(*), sum(id) FROM {b};'
+        for w in (1, 4):
+            check_case(
+                f'spilled-limit-early-exit-w{w}',
+                spilled_limit_q,
+                w,
+                '64MB',
+                "SET pg_yaap.memory_soft_limit='1MB'; ",
+            )
+            reuse_tag = f'spilled-limit-reuse-w{w}'
+            expected_reuse = runtime.checked(
+                'SET pg_yaap.enabled=off; ' + spilled_limit_q + ' ' + followup_q
+            )
+            res_reuse = runtime.run(
+                runtime.setup(w, '64MB')
+                + "SET pg_yaap.memory_soft_limit='1MB'; "
+                + spilled_limit_q + ' ' + followup_q
+            )
+            (OUT / f'{reuse_tag}.out').write_text(res_reuse.stdout)
+            (OUT / f'{reuse_tag}.err').write_text(res_reuse.stderr)
+            (OUT / f'{reuse_tag}.expected').write_text(expected_reuse)
+            ok_reuse = (res_reuse.returncode == 0 and res_reuse.stdout == expected_reuse)
+            results.append({'case': reuse_tag, 'pass': ok_reuse})
+            print(json.dumps(results[-1]), flush=True)
+            if not ok_reuse:
+                raise AssertionError(f'{reuse_tag}: result mismatch; see {OUT}')
     finally:
         (OUT / 'summary.json').write_text(json.dumps(results, indent=2) + '\n')
         runtime.ddl(f'DROP SCHEMA {SCHEMA} CASCADE;')

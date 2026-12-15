@@ -304,20 +304,29 @@ GrowTdcCopyRows(ExecCtx &ctx,
 {
 	if (layout == nullptr || old_tdc == nullptr)
 		elog(ERROR, "pg_yaap: cross product grow TDC missing layout/state");
+	const uint32_t row_count = pg_atomic_read_u32(&old_tdc->row_count);
 	const uint32_t old_capacity = old_tdc->row_capacity;
-	const uint32_t new_capacity = std::max<uint32_t>(
-		minimum_row_capacity,
-		old_capacity < (1u << 30) ? old_capacity * 2u : old_capacity);
+	uint32_t new_capacity = old_capacity;
+	if (row_count >= old_capacity || minimum_row_capacity > old_capacity)
+	{
+		new_capacity = std::max<uint32_t>(
+			minimum_row_capacity,
+			old_capacity < (1u << 30) ? old_capacity * 2u : old_capacity);
+	}
+	const uint32_t min_rows = std::max<uint32_t>(row_count + 1u, 1u);
+	new_capacity = TupleDataCollectionClampRowCapacity(
+		new_capacity, layout->row_width, required_heap_bytes, min_rows);
 	const uint32_t heap_capacity = TdcLayoutHasAnyString(layout)
 		? TupleDataCollectionGrowHeapCapacity(layout, old_tdc, new_capacity, required_heap_bytes)
 		: 0;
+	if (new_capacity == old_tdc->row_capacity && heap_capacity == old_tdc->heap_capacity)
+		elog(ERROR, "pg_yaap: cross product TDC cannot grow further");
 	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
 		new_capacity,
 		layout->row_width,
 		heap_capacity);
 	auto *new_tdc = ResolveTdc(ctx.dsa, new_tdc_dp);
 	TupleDataCollectionInit(new_tdc, new_capacity, layout->row_width, layout_dp, heap_capacity);
-	const uint32_t row_count = pg_atomic_read_u32(&old_tdc->row_count);
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
 		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
@@ -460,9 +469,10 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	}
 
 	const uint32_t local_slot_count = std::max<uint32_t>(1, global.payload->local_state_slot_count);
-	const uint32_t local_row_capacity = std::min<uint32_t>(
-		std::max<uint32_t>(1024u, (max_rows_ + local_slot_count - 1) / local_slot_count),
-		kInitialCrossProductRows);
+	const uint64_t per_slot =
+		(static_cast<uint64_t>(max_rows_) + local_slot_count - 1u) / local_slot_count;
+	const uint32_t local_row_capacity = static_cast<uint32_t>(
+		std::min<uint64_t>(std::max<uint64_t>(1024u, per_slot), kInitialCrossProductRows));
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_layout,
 		local_row_capacity);
 	state->build_rows_dp = TupleDataCollectionAllocate(ctx.dsa,
@@ -496,8 +506,9 @@ ExecCrossProduct::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 		{
 			const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForChunkRow(
 				local.build_layout, in, row_idx);
+			const uint32_t cur_rows = pg_atomic_read_u32(&local.build_rows->row_count);
 			local.build_rows = GrowTdcCopyRows(ctx, local.build_layout, local.build_layout_dp,
-				local.build_rows, local.build_rows->row_capacity + 1u, req_heap, &local.build_rows_dp);
+				local.build_rows, cur_rows + 1u, req_heap, &local.build_rows_dp);
 			auto &global = static_cast<CrossProductGlobalSinkState &>(input.global_state);
 			auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 			if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
@@ -617,8 +628,9 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 					{
 						const uint32_t req_heap = TupleDataCollectionRequiredHeapBytesForRow(
 							global.right_layout, local.build_rows, src_row);
+						const uint32_t cur_rows = pg_atomic_read_u32(&global.build_rows->row_count);
 						global.build_rows = GrowTdcCopyRows(ctx, global.right_layout, global.right_layout_dp,
-							global.build_rows, global.build_rows->row_capacity + 1u, req_heap,
+							global.build_rows, cur_rows + 1u, req_heap,
 							&global.payload->build_rows_dp);
 					}
 					uint8_t *dst_row = nullptr;
@@ -665,28 +677,27 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				dsa_get_address(ctx.dsa, desc_dp));
 			if (segment == nullptr)
 				elog(ERROR, "pg_yaap: cross product segment missing during finalize");
+			const dsa_pointer next_dp = segment->chain_next_dp;
 			const uint32_t seg_state = pg_atomic_read_u32(&segment->state);
-			if (seg_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
-			{
-				desc_dp = segment->chain_next_dp;
-				continue;
-			}
-			if (!DsaPointerIsValid(segment->payload_dp))
-				elog(ERROR, "pg_yaap: cross product segment missing payload during finalize");
-			auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
-				segment->payload_dp));
 			if (seg_state ==
 				static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
 			{
+				if (!DsaPointerIsValid(segment->payload_dp))
+					elog(ERROR, "pg_yaap: cross product segment missing payload during finalize");
+				auto *tdc = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
+					segment->payload_dp));
+				const uint32_t row_count = pg_atomic_read_u32(&tdc->row_count);
+				const uint32_t heap_used = pg_atomic_read_u32(&tdc->heap_used);
 				const uint64_t used = offsetof(TupleDataCollection, rows) +
-					static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) * tdc->row_width +
-					pg_atomic_read_u32(&tdc->heap_used);
+					static_cast<uint64_t>(heap_used > 0 ? tdc->row_capacity : row_count) *
+						tdc->row_width +
+					heap_used;
+				tdc->finalized = true;
 				buffer::YaapSharedSegmentSetUsed(segment, static_cast<uint32_t>(used));
 				buffer::YaapSharedSegmentSeal(segment);
 				buffer::YaapSharedSegmentPublish(segment);
 			}
-			tdc->finalized = true;
-			desc_dp = segment->chain_next_dp;
+			desc_dp = next_dp;
 		}
 	}
 	else
@@ -717,7 +728,9 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 					segment->segment_id, segment->generation};
 				buffer::YaapSpillExtent extent{};
 				if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state, handle,
-					global.payload->segment_arena_dp, &spill, &extent))
+					global.payload->segment_arena_dp, &spill, &extent) &&
+					pg_atomic_read_u32(&segment->state) ==
+						static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 					ereport(ERROR, (errmsg("pg_yaap: cross product segment spill failed")));
 			}
 			desc_dp = next_dp;

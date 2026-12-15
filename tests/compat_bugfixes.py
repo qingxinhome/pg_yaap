@@ -282,7 +282,10 @@ ANALYZE c_c;
 
 
 def teardown_schema():
-    run_sql(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;")
+    run_sql(f"""
+DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;
+DROP ROLE IF EXISTS yaap_acl_unpriv_{os.getpid()};
+""")
 
 
 def test_bug1():
@@ -2402,6 +2405,220 @@ ANALYZE fuzz_b3;
     )
 
 
+def test_nightly_sqlsmith_20261214_fixes():
+    # Bug 1: Multi-NULLIF/CASE projections across batches & partial_selection COPY_SLOT(CONST_NULL).
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE ns_b1 (id int, a int, b int, s text, n numeric(10, 2));
+INSERT INTO ns_b1
+SELECT g,
+       CASE WHEN g % 7 = 0 THEN NULL ELSE g % 5 END,
+       CASE WHEN g % 11 = 0 THEN NULL ELSE g % 3 END,
+       CASE WHEN g % 9 = 0 THEN NULL ELSE 's_' || g END,
+       CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 100)::numeric(10, 2) / 10 END
+FROM generate_series(1, 4500) g;
+ANALYZE ns_b1;
+""")
+    assert_parity(
+        'ns20261214_b1_multi_nullif_case_proj',
+        'SELECT id, '
+        'NULLIF(a, b) AS c1, '
+        'NULLIF(b, 1) AS c2, '
+        'NULLIF(s, \'s_2\') AS c3, '
+        'CASE WHEN a = 1 THEN NULL ELSE b END AS c4, '
+        'CASE WHEN b = 2 THEN n WHEN a = 3 THEN NULL ELSE 9.99::numeric(10, 2) END AS c5 '
+        'FROM ns_b1 ORDER BY id;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+    assert_parity(
+        'ns20261214_b1_partial_selection_const_null_copy',
+        'SELECT id, NULL::int AS n_i, NULL::bigint AS n_b, NULL::text AS n_t, '
+        'NULLIF(a, b) AS c1, '
+        'CASE WHEN a = 1 THEN 777::bigint WHEN a = 2 THEN NULL::bigint ELSE (a + 10)::bigint END AS c2, '
+        'CASE WHEN b = 2 THEN NULL::text ELSE s END AS c3 '
+        'FROM ns_b1 WHERE id % 3 = 1 ORDER BY id;',
+        expect_yaap=True,
+        test_jit_modes=True,
+    )
+
+    # Bug 2: GENERIC_CALLBACK (bit_and/bit_or/bit_xor) state across hash-aggregate partition growth.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE ns_b2 (g int, x int, x64 bigint);
+INSERT INTO ns_b2
+SELECT g % 22000,
+       CASE WHEN g % 17 = 0 THEN NULL ELSE ((g * 31) % 1023) - 256 END,
+       CASE WHEN g % 19 = 0 THEN NULL ELSE (((g::bigint * 131) % 65535) - 1024) END
+FROM generate_series(1, 30000) g;
+ANALYZE ns_b2;
+""")
+    assert_parity(
+        'ns20261214_b2_generic_callback_bit_aggs_grow',
+        'SELECT g, bit_and(x), bit_or(x), bit_xor(x), bit_and(x64), bit_or(x64), bit_xor(x64) '
+        'FROM ns_b2 GROUP BY g ORDER BY g;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+
+    # Bug 3: Bounded numeric gcd()/lcm() preserves input decimal scale.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE ns_b3 (id int, a numeric(10, 2), b numeric(12, 4), c numeric(8, 0));
+INSERT INTO ns_b3 VALUES
+  (1, 1.50, 0.7500, 6),
+  (2, 12.25, 3.5000, 10),
+  (3, -2.50, 1.2500, -5),
+  (4, 0.00, 2.5000, 0),
+  (5, NULL, 1.0000, 3);
+ANALYZE ns_b3;
+""")
+    assert_parity(
+        'ns20261214_b3_bounded_numeric_gcd_lcm_scale',
+        'SELECT id, gcd(a, b), lcm(a, b), gcd(b, c), lcm(a, c) FROM ns_b3 ORDER BY id;',
+        expect_yaap=True,
+    )
+
+    # Bug 4: Bounded numeric stddev/var_pop scale alignment across binder and compiler.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE ns_b4 (id int, g int, x int, x64 bigint, d numeric(10, 2));
+INSERT INTO ns_b4 VALUES
+  (1, 1, 10, 100, 12.34),
+  (2, 1, 20, 200, 23.45),
+  (3, 1, 35, 350, 45.67),
+  (4, 1, NULL, NULL, NULL),
+  (5, 2, 7, 70, 5.50),
+  (6, 3, 4, 40, 1.25),
+  (7, 3, 9, 90, 2.75);
+ANALYZE ns_b4;
+""")
+    assert_parity(
+        'ns20261214_b4_stddev_var_ungrouped',
+        'SELECT round(stddev(x), 6), round(stddev_samp(x64), 6), round(stddev_pop(x), 6), '
+        'round(var_samp(x), 6), round(var_pop(x), 6), '
+        'round(stddev(d), 6), round(stddev_samp(d), 6), round(stddev_pop(d), 6), '
+        'round(var_samp(d), 6), round(var_pop(d), 6) FROM ns_b4;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'ns20261214_b4_stddev_var_grouped',
+        'SELECT g, '
+        'round(stddev(x), 6), round(stddev_samp(x64), 6), round(stddev_pop(x), 6), '
+        'round(var_samp(x), 6), round(var_pop(x), 6), '
+        'round(stddev(d) + 1.0, 6), round(stddev_samp(d), 6), round(stddev_pop(d), 6), '
+        'round(var_samp(d), 6), round(var_pop(d) + 1.0, 6) '
+        'FROM ns_b4 GROUP BY g ORDER BY g;',
+        expect_yaap=True,
+    )
+    assert_parity(
+        'ns20261214_b4_stddev_var_exact_group',
+        'SELECT g, round(stddev_pop(x), 6), round(var_pop(x), 6), '
+        'round(stddev_pop(d), 6), round(var_pop(d), 6) '
+        'FROM (VALUES (1, 4, 4.00::numeric(10, 2)), (1, 6, 6.00::numeric(10, 2))) t(g, x, d) '
+        'GROUP BY g ORDER BY g;',
+        expect_yaap=True,
+    )
+
+    # Bugs 5, 7, 8: CrossProduct local cap, STRING_REF heap growth, and spilled segment finalize/combine.
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE ns_cp_left (id int);
+INSERT INTO ns_cp_left SELECT g FROM generate_series(1, 20) g;
+CREATE TABLE ns_cp_right (id int, big text);
+ALTER TABLE ns_cp_right ALTER COLUMN big SET STORAGE EXTERNAL;
+INSERT INTO ns_cp_right
+SELECT g,
+       CASE WHEN g % 500 = 0 THEN repeat('q', 8000) ELSE repeat('z', 200) END
+FROM generate_series(1, 17500) g;
+ANALYZE ns_cp_left;
+ANALYZE ns_cp_right;
+""")
+    assert_parity(
+        'ns20261214_b5_b7_b8_cross_product_heap_grow_and_spill',
+        'SELECT count(*), sum(l.id + r.id), max(length(r.big)), min(length(r.big)) '
+        'FROM (SELECT id FROM ns_cp_left WHERE id <= 5) l CROSS JOIN ns_cp_right r;',
+        expect_yaap=True,
+        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        workers_list=(1, 4),
+    )
+
+    # Bug 9: Host scalar/ScalarArrayOp ACL enforcement (including eager ExecutorStart check on empty inputs & LIMIT 0).
+    unpriv_role = f'yaap_acl_unpriv_{os.getpid()}'
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP ROLE IF EXISTS {unpriv_role};
+CREATE ROLE {unpriv_role} NOLOGIN;
+CREATE FUNCTION {SCHEMA}.yaap_acl_add1(int4) RETURNS int4
+  AS 'int4inc' LANGUAGE internal IMMUTABLE STRICT PARALLEL SAFE;
+CREATE FUNCTION {SCHEMA}.yaap_acl_eq(int4, int4) RETURNS boolean
+  AS 'int4eq' LANGUAGE internal IMMUTABLE STRICT PARALLEL SAFE;
+CREATE OPERATOR {SCHEMA}.=== (
+  LEFTARG = int4,
+  RIGHTARG = int4,
+  FUNCTION = {SCHEMA}.yaap_acl_eq
+);
+CREATE TABLE ns_acl_nonempty (id int, arr int[]);
+INSERT INTO ns_acl_nonempty VALUES (1, ARRAY[1, 2]), (2, ARRAY[3, 4]);
+CREATE TABLE ns_acl_empty (id int, arr int[]);
+CREATE TABLE ns_acl_j1 (id int);
+CREATE TABLE ns_acl_j2 (id int);
+INSERT INTO ns_acl_j2 VALUES (1), (2);
+ANALYZE ns_acl_nonempty;
+ANALYZE ns_acl_empty;
+ANALYZE ns_acl_j1;
+ANALYZE ns_acl_j2;
+REVOKE ALL ON FUNCTION {SCHEMA}.yaap_acl_add1(int4) FROM PUBLIC;
+REVOKE ALL ON FUNCTION {SCHEMA}.yaap_acl_eq(int4, int4) FROM PUBLIC;
+GRANT USAGE ON SCHEMA {SCHEMA} TO {unpriv_role};
+GRANT SELECT ON ns_acl_nonempty, ns_acl_empty, ns_acl_j1, ns_acl_j2 TO {unpriv_role};
+""")
+    role_setup = f'SET ROLE {unpriv_role};\n'
+    acl_queries = [
+        ('ns20261214_b9_acl_scalar_nonempty',
+         f'SELECT {SCHEMA}.yaap_acl_add1(id) FROM ns_acl_nonempty;'),
+        ('ns20261214_b9_acl_scalar_empty_table',
+         f'SELECT {SCHEMA}.yaap_acl_add1(id) FROM ns_acl_empty;'),
+        ('ns20261214_b9_acl_scalar_limit0',
+         f'SELECT {SCHEMA}.yaap_acl_add1(id) FROM ns_acl_nonempty LIMIT 0;'),
+        ('ns20261214_b9_acl_scalar_empty_join_filter',
+         f'SELECT a.id FROM ns_acl_j1 a JOIN ns_acl_j2 b ON a.id = b.id AND {SCHEMA}.yaap_acl_add1(a.id) > 0;'),
+        ('ns20261214_b9_acl_scalar_array_op_nonempty',
+         f'SELECT id FROM ns_acl_nonempty WHERE id OPERATOR({SCHEMA}.===) ANY(arr);'),
+        ('ns20261214_b9_acl_scalar_array_op_empty',
+         f'SELECT id FROM ns_acl_empty WHERE id OPERATOR({SCHEMA}.===) ANY(arr);'),
+    ]
+    for qname, qsql in acl_queries:
+        # Confirm baseline PostgreSQL also rejects with permission denied.
+        pg_res = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
+        if pg_res.returncode == 0 or 'permission denied for function' not in pg_res.stderr.lower():
+            raise AssertionError(
+                f'{qname} PG baseline did not fail with permission denied:\nstdout={pg_res.stdout}\nstderr={pg_res.stderr}'
+            )
+        assert_error(
+            qname,
+            qsql,
+            'permission denied for function',
+            expect_yaap=True,
+            extra_setup=role_setup,
+            workers_list=(1, 4),
+        )
+
+    checked_sql(f"""
+GRANT EXECUTE ON FUNCTION {SCHEMA}.yaap_acl_add1(int4) TO {unpriv_role};
+GRANT EXECUTE ON FUNCTION {SCHEMA}.yaap_acl_eq(int4, int4) TO {unpriv_role};
+""")
+    for qname, qsql in acl_queries:
+        granted_sql = (qsql[:-1] + ' ORDER BY 1;') if 'nonempty' in qname else qsql
+        assert_parity(
+            f'{qname}_granted',
+            granted_sql,
+            expect_yaap=True,
+            extra_setup=role_setup,
+            workers_list=(1, 4),
+        )
+
+
 def main():
     setup_schema()
     try:
@@ -2437,6 +2654,7 @@ def main():
         test_bug30()
         test_review_findings()
         test_fuzz_mask_spill_null_fixes()
+        test_nightly_sqlsmith_20261214_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

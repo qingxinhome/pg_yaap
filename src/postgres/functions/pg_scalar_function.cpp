@@ -13,6 +13,7 @@ extern "C" {
 }
 
 #include "postgres/compat/pg_chunk_allocator.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 
 #include "postgres/catalog/pg_stats_provider.hpp"
@@ -372,9 +373,12 @@ PgScalarFunction::PgScalarFunction(PgFuncBindingPayload payload,
 	MemoryContext volatile old_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
-		AclResult aclresult = object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE);
-		if (aclresult != ACLCHECK_OK)
-			aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
+		if (payload_.skip_acl_check == 0)
+		{
+			AclResult aclresult = object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE);
+			if (aclresult != ACLCHECK_OK)
+				aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
+		}
 		fmgr_info_cxt(fn_oid, flinfo_ptr, target_mcxt);
 		if (OidIsValid(static_cast<Oid>(payload_.return_codec.pg_type_oid)))
 		{
@@ -985,6 +989,26 @@ PgHostRuntimeBridge::CompareTextCollation(const char *a,
 {
 	return PgEdgeCodec::CompareTextCollation(
 		a, alen, b, blen, static_cast<Oid>(collation_tag));
+}
+
+void
+CheckHostFunctionExecuteAcls(const std::vector<uint32_t> &func_oids)
+{
+	if (func_oids.empty())
+		return;
+	InvokePgKernelCall([&]() {
+		const Oid uid = GetUserId();
+		for (size_t i = 0; i < func_oids.size(); ++i)
+		{
+			const Oid fn_oid = static_cast<Oid>(func_oids[i]);
+			if (!OidIsValid(fn_oid))
+				continue;
+			const AclResult aclresult =
+				object_aclcheck(ProcedureRelationId, fn_oid, uid, ACL_EXECUTE);
+			if (aclresult != ACLCHECK_OK)
+				aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
+		}
+	});
 }
 
 }  // namespace yaap::postgres
