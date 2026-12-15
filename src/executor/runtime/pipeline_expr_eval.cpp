@@ -1,5 +1,6 @@
 #include "runtime/pipeline_expr_eval.hpp"
 #include "runtime/dsm_control.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -150,9 +151,8 @@ ExprEvalScratchState::Init(MemoryContext parent_mcxt, const yaap::core::ExprProg
 	if (!ok)
 	{
 		Destroy();
-		ereport(ERROR,
-				(errcode(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code)),
-				 errmsg("pg_yaap: %s", err_buf)));
+		YAAP_ERROR_CODE(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code),
+						"pg_yaap: %s", err_buf);
 	}
 }
 

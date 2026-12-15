@@ -127,7 +127,6 @@ using pg_yaap::pipeline::compiler_layout::MapProjectedExprSchema;
 
 using yaap::core::kProjectionConstDivisionScale;
 using yaap::core::kProjectionDivisionScale;
-constexpr int16_t kAvgNumericExtraScale = 12;
 
 using yaap::core::IsTransparentCastExprNode;
 using yaap::core::IsTransparentCastFunctionName;

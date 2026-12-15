@@ -164,6 +164,15 @@ EmitNullConstant(EvalBatchArena &arena, const StepOperand &out)
 	arena.SetNullConstant(out.slot, out.BankType());
 }
 
+static inline void
+EnsureFlatSlotInitialized(EvalBatchArena &arena, const StepOperand &out)
+{
+	auto &col = arena.Col(out.slot);
+	const PhysicalType bank = out.BankType();
+	if (!col.is_active() || !col.is_flat() || col.ptype() != bank || !col.data_buf())
+		col.InitializeFlat(bank, false);
+}
+
 template <typename T>
 static void
 CopySameBankRows(const EvalCtx &ctx,
@@ -370,16 +379,19 @@ CopySlotActiveRows(const EvalCtx &ctx,
 		}
 	}
 
+	if (arena->IsConstant(src.slot) && arena->ConstantIsNull(src.slot))
+	{
+		EnsureFlatSlotInitialized(*arena, dst);
+		EvalValidityMask *dst_v = arena->EnsureValiditySlot(dst.slot);
+		batch.ForEachActiveRow(ctx, [&](uint16_t row) { dst_v->set_null(row); });
+		return;
+	}
+
 	arena->ClearConstant(dst.slot);
 	EvalValidityMask *dst_v = arena->EnsureValiditySlot(dst.slot);
 
 	if (arena->IsConstant(src.slot))
 	{
-		if (arena->ConstantIsNull(src.slot))
-		{
-			batch.ForEachActiveRow(ctx, [&](uint16_t row) { dst_v->set_null(row); });
-			return;
-		}
 		switch (dst_bank)
 		{
 			case PhysicalType::INT8:
@@ -1189,9 +1201,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				}
 				else
 				{
-					arena.ClearConstant(step.out.slot);
-					if (!arena.Col(step.out.slot).is_active())
-						arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
+					EnsureFlatSlotInitialized(arena, step.out);
 					EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 					batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
 				}
@@ -1212,9 +1222,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 					}
 					else
 					{
-						arena.ClearConstant(step.out.slot);
-						if (!arena.Col(step.out.slot).is_active())
-							arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
+						EnsureFlatSlotInitialized(arena, step.out);
 						EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 						batch.ForEachActiveRow(ctx, [&](uint16_t row) { out_v->set_null(row); });
 					}
@@ -1396,9 +1404,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				frame->out_slot = step.out.slot;
 				frame->taken_count = 0;
 
-				arena.ClearConstant(step.out.slot);
-				if (!arena.Col(step.out.slot).is_active())
-					arena.Col(step.out.slot).InitializeFlat(step.out.BankType(), false);
+				EnsureFlatSlotInitialized(arena, step.out);
 				EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 				/* Every row starts out NULL; each commit merges what its branch may hold. */
 				arena.SetDecimalMayHaveSpecial(step.out.slot, false);

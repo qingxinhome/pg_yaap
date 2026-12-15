@@ -23,6 +23,7 @@ struct OptimizerPlanBundle {
 	std::unique_ptr<yaap::PhysicalOperator> physical_plan;
 	std::vector<uint32_t> relation_oids;
 	std::vector<uint32_t> inval_func_oids;
+	std::vector<uint32_t> acl_check_func_oids;
 	std::vector<uint32_t> inval_type_oids;
 	std::vector<uint32_t> inval_collation_oids;
 	std::string cached_explain_text;

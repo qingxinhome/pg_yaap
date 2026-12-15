@@ -141,6 +141,7 @@ struct ProbeSourceGlobal final : GlobalSourceState {
 
 struct ProbeSourceLocal final : LocalSourceState {
 	dsa_area *dsa = nullptr;
+	ProbePayload *payload = nullptr;
 	dsa_pointer arena = InvalidDsaPointer;
 	dsa_pointer probe_arena = InvalidDsaPointer;
 	bool is_unmatched_scan = false;
@@ -178,7 +179,25 @@ struct ProbeSourceLocal final : LocalSourceState {
 	void ReleaseReads() {
 		buffer::YaapSharedSegmentReleaseRead(dsa, probe_arena, &probe_lease);
 	}
-	~ProbeSourceLocal() override { ReleaseReads(); }
+	~ProbeSourceLocal() override {
+		ReleaseReads();
+		if (partition != UINT32_MAX && payload != nullptr && dsa != nullptr &&
+			DsaPointerIsValid(payload->pairs_dp)) {
+			auto *pairs = static_cast<ProbePair *>(dsa_get_address(dsa, payload->pairs_dp));
+			SpinLockAcquire(&payload->mutex);
+			if (payload->active_pairs > 0)
+				--payload->active_pairs;
+			if (pairs != nullptr && partition < payload->partitions) {
+				auto &pair = pairs[partition];
+				if (pair.active_chains > 0)
+					--pair.active_chains;
+				if (pair.next_slot == payload->slots && pair.active_chains == 0)
+					pair.state = 2;
+			}
+			SpinLockRelease(&payload->mutex);
+			partition = UINT32_MAX;
+		}
+	}
 };
 
 buffer::YaapBufferSharedState *Budget(ExecCtx &ctx) {
@@ -2055,7 +2074,8 @@ void CopyHybridInputRow(ExecCtx &ctx, ExecHashJoin &join, HybridProbeState &stat
 void ConsumeProbePayloadImpl(ExecCtx &ctx, ExecHashJoin &join, ProbePayload *p) {
 	if (p == nullptr || p->consumed)
 		return;
-	if (p->hybrid && pg_atomic_read_u32(&p->abandoned) == 0 &&
+	if (p->hybrid && !PipelineCancelRequested(ctx) &&
+		pg_atomic_read_u32(&p->abandoned) == 0 &&
 		(p->stage_phase != HybridStagePhase::COMPLETE || p->active_pairs != 0))
 		elog(ERROR, "pg_yaap: hybrid hash join cleanup before complete drain");
 
@@ -2676,7 +2696,9 @@ ExecHashJoinSource::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) 
 	const dsa_pointer build_arena_dp = global.build != nullptr
 		? global.build->segment_arena_dp
 		: InvalidDsaPointer;
-	auto local = std::make_unique<ProbeSourceLocal>(ctx, build_arena_dp, p->arena_dp);
+	const dsa_pointer probe_arena_dp = p != nullptr ? p->arena_dp : InvalidDsaPointer;
+	auto local = std::make_unique<ProbeSourceLocal>(ctx, build_arena_dp, probe_arena_dp);
+	local->payload = p;
 	if (p == nullptr || !HybridLive(ctx, p))
 		return local;
 	if (p->stage_phase == HybridStagePhase::DRAIN_INITIAL_UNMATCHED ||

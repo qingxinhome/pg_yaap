@@ -493,6 +493,7 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	payload.provolatile = static_cast<uint8_t>(provol);
 	payload.n_args = static_cast<uint8_t>(arg_types.size());
 	payload.fn_variadic = func_variadic ? 1 : 0;
+	payload.skip_acl_check = force_cstring_return ? 1 : 0;
 
 	uint8_t env_deps = kFuncEnvDepNone;
 	if (OidIsValid(static_cast<Oid>(input_collid)) && !IsCCollation(input_collid))
@@ -1295,12 +1296,22 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 	const std::string fname = LookupProcName(static_cast<Oid>(func_oid));
 	if (static_cast<Oid>(result_type_oid) == NUMERICOID && host_result_typmod < VARHDRSZ)
 	{
-		if (fname == "gcd" || fname == "lcm" || fname == "sign" ||
+		if (fname == "sign" ||
 			fname == "factorial" || fname == "scale" || fname == "min_scale" ||
 			fname == "width_bucket" || fname == "div" ||
 			(fname == "trunc" && children.size() == 1))
 		{
 			host_result_typmod = PgMakeNumericTypmod(38, 0);
+		}
+		else if (fname == "gcd" || fname == "lcm")
+		{
+			int max_scale = 0;
+			for (const auto &t : arg_types)
+			{
+				if (t.id == LogicalTypeId::DECIMAL)
+					max_scale = std::max(max_scale, static_cast<int>(t.scale));
+			}
+			host_result_typmod = PgMakeNumericTypmod(38, std::clamp(max_scale, 0, 18));
 		}
 		else if ((fname == "trunc" || fname == "round") && children.size() == 2)
 		{

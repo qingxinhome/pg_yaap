@@ -2911,7 +2911,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				aggregate->return_type = LogicalType::Decimal(38, in_scale);
 			}
-			else if (aggregate->bound_agg.IsAvg())
+			else if (aggregate->bound_agg.IsAvg() ||
+					 aggregate->bound_agg.IsStddevSamp() ||
+					 aggregate->bound_agg.IsStddevPop() ||
+					 aggregate->bound_agg.IsVarSamp() ||
+					 aggregate->bound_agg.IsVarPop())
 			{
 				const bool is_dec_in =
 					(!aggregate->children.empty() && aggregate->children[0] &&
@@ -2922,14 +2926,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				const int8_t avg_scale = yaap::core::ComputeAvgDecimalScale(
 					in_prec, static_cast<int>(in_scale), is_dec_in);
 				aggregate->return_type = LogicalType::Decimal(38, avg_scale);
-			}
-			else if (aggregate->bound_agg.IsStddevSamp() ||
-					 aggregate->bound_agg.IsStddevPop() ||
-					 aggregate->bound_agg.IsVarSamp() ||
-					 aggregate->bound_agg.IsVarPop())
-			{
-				aggregate->return_type = LogicalType::Decimal(
-					38, static_cast<int8_t>(std::min<int>(18, static_cast<int>(in_scale) + 4)));
 			}
 			else if ((aggregate->bound_agg.IsMin() ||
 					  aggregate->bound_agg.IsMax() ||

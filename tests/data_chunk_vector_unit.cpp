@@ -107,6 +107,12 @@ MemoryContextDelete(MemoryContext)
 #undef vsnprintf
 
 int
+pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args)
+{
+	return ::vsnprintf(str, count, fmt, args);
+}
+
+int
 pg_snprintf(char *str, size_t count, const char *fmt, ...)
 {
 	va_list ap;
@@ -1500,6 +1506,291 @@ TestDataChunk20Invariants()
 	assert(batch_arena.TryInt64Slot(sc130)[0] == -999);
 }
 
+static void
+TestNightlySqlsmith20261214VectorExprFixes()
+{
+	using namespace pg_yaap::pipeline;
+	using yaap::core::BoundExprDesc;
+	using yaap::core::CmpKind;
+	using yaap::core::ColumnVector;
+	using yaap::core::EvalBatch;
+	using yaap::core::EvalBatchArena;
+	using yaap::core::EvalCtx;
+	using yaap::core::ExprExecutor;
+	using yaap::core::ExprProgram;
+	using yaap::core::ExprScratchBank;
+	using yaap::core::FunctionRegistry;
+	using yaap::core::KernelBindData;
+	using yaap::core::LogicalType;
+	using yaap::core::MakeStepOperand;
+	using yaap::core::NativeKernelId;
+	using yaap::core::PhysicalType;
+	using yaap::core::SerializedExprStep;
+	using yaap::core::StepKind;
+	using yaap::core::StepOperand;
+
+	/* 1. PrepareForReuse() clears ptype_ when no valid/sufficient backing data_buf_ exists. */
+	{
+		auto pool_ptr = yaap::core::VectorBufferPoolPtr::Create(
+			yaap::core::ChunkMemoryResource::Default());
+		yaap::core::VectorBufferPool &pool = *pool_ptr.get();
+
+		ColumnVector c_null(&pool);
+		c_null.SetNullConstant(PhysicalType::INT64);
+		assert(c_null.is_active() && !c_null.data_buf());
+		c_null.PrepareForReuse();
+		assert(!c_null.is_active());
+		assert(c_null.ptype() == PhysicalType::INVALID);
+
+		ColumnVector c_small(&pool);
+		c_small.InitializeFlat(PhysicalType::INT8, false);
+		c_small.SetInt64Constant(42, false);
+		assert(c_small.ptype() == PhysicalType::INT64);
+		c_small.PrepareForReuse();
+		assert(!c_small.is_active());
+		assert(c_small.ptype() == PhysicalType::INVALID);
+		assert(!c_small.data_buf());
+
+		ColumnVector c_owner(&pool);
+		c_owner.InitializeFlat(PhysicalType::INT64, false);
+		ColumnVector c_shared(&pool);
+		c_shared.Reference(c_owner);
+		c_shared.PrepareForReuse();
+		assert(!c_shared.is_active());
+		assert(c_shared.ptype() == PhysicalType::INVALID);
+		assert(!c_shared.data_buf());
+		assert(c_owner.is_active() && c_owner.data_buf());
+
+		c_owner.PrepareForReuse();
+		assert(c_owner.is_active() && c_owner.ptype() == PhysicalType::INT64 && c_owner.data_buf());
+	}
+
+	/* 2. partial_selection + CONST_NULL -> COPY_SLOT into inactive / mismatched / const slots. */
+	{
+		constexpr uint16_t kS = ExprEvalScratchState::kScratchSlotBase;
+		Chunk chunk;
+		chunk.count = 4;
+		chunk.int32_col(0)[0] = 10;
+		chunk.int32_col(0)[1] = 20;
+		chunk.int32_col(0)[2] = 30;
+		chunk.int32_col(0)[3] = 40;
+		/* slot 1: inactive (via PrepareForReuse after null constant). */
+		chunk.col(1).SetNullConstant(PhysicalType::INT64);
+		chunk.col(1).PrepareForReuse();
+		assert(!chunk.col(1).is_active());
+		/* slot 2: mismatched INT8 flat. */
+		chunk.col(2).InitializeFlat(PhysicalType::INT8, false);
+		/* slot 3: CONSTANT INT32. */
+		chunk.set_int32_constant(3, 99, false);
+
+		const uint16_t sel2[2] = {1, 3};
+		chunk.set_selection(sel2, 2);
+
+		ExprScratchBank scratch;
+		scratch.Init(&pg_yaap::PgChunkAllocatorOps(), nullptr, true, 8);
+		EvalBatchArena arena(chunk, &scratch);
+		EvalCtx ctx{};
+		ctx.mask_frame_pool = &scratch.mask_frame_pool;
+		ctx.partial_selection = true;
+		EvalBatch batch{};
+		batch.physical_count = chunk.count;
+		batch.has_selection = chunk.has_selection;
+		batch.sel_rows = chunk.sel_rows();
+		batch.sel_count = chunk.sel.count;
+		batch.arena = &arena;
+
+		ExprProgram prog;
+		const StepOperand sc_null = MakeStepOperand(kS + 0, LogicalType::Bigint());
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CONST_NULL;
+			s.out = sc_null;
+			prog.AppendStep(s);
+		}
+		for (uint16_t out_slot : {uint16_t{1}, uint16_t{2}, uint16_t{3}})
+		{
+			SerializedExprStep cp{};
+			cp.kind = StepKind::COPY_SLOT;
+			cp.out = MakeStepOperand(out_slot, LogicalType::Bigint());
+			std::vector<StepOperand> args{sc_null};
+			prog.AppendStep(cp, &args);
+		}
+		prog.exprs.push_back(BoundExprDesc{0, static_cast<uint16_t>(prog.steps.size()), 1, 0, 0});
+		prog.ResolveBindings();
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		for (uint16_t out_slot : {uint16_t{1}, uint16_t{2}, uint16_t{3}})
+		{
+			const ColumnVector &cv = chunk.col(out_slot);
+			assert(cv.is_active());
+			assert(cv.is_flat());
+			assert(cv.ptype() == PhysicalType::INT64);
+			assert(cv.data_buf());
+			assert(chunk.is_null(out_slot, 1) && chunk.is_null(out_slot, 3));
+		}
+	}
+
+	/* 3. Multi-CASE / MASK_CASE_BEGIN on reused DICTIONARY / mismatched CONSTANT slots + NULL branch. */
+	{
+		constexpr uint16_t kS = ExprEvalScratchState::kScratchSlotBase;
+		const FunctionRegistry &freg = FunctionRegistry::Instance();
+
+		Chunk chunk;
+		chunk.count = 4;
+		chunk.int32_col(0)[0] = 10;
+		chunk.int32_col(0)[1] = 20;
+		chunk.int32_col(0)[2] = 30;
+		chunk.int32_col(0)[3] = 40;
+		const uint16_t sel2[2] = {1, 3};
+		chunk.set_selection(sel2, 2);
+
+		/* Pre-pollute output slot 4 as DICTIONARY and output slot 5 as mismatched CONSTANT. */
+		const uint16_t dict_idx[4] = {3, 2, 1, 0};
+		chunk.col(4).Slice(chunk.col(0), dict_idx, 4, 4);
+		assert(chunk.col(4).is_dictionary());
+		chunk.set_int32_constant(5, 123, false);
+
+		ExprScratchBank scratch;
+		scratch.Init(&pg_yaap::PgChunkAllocatorOps(), nullptr, true, 16);
+		EvalBatchArena arena(chunk, &scratch);
+		EvalCtx ctx{};
+		ctx.mask_frame_pool = &scratch.mask_frame_pool;
+		ctx.partial_selection = true;
+		EvalBatch batch{};
+		batch.physical_count = chunk.count;
+		batch.has_selection = chunk.has_selection;
+		batch.sel_rows = chunk.sel_rows();
+		batch.sel_count = chunk.sel.count;
+		batch.arena = &arena;
+
+		ExprProgram prog;
+		const uint16_t fn_eq = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kCmpI32, "eq", {LogicalType::Integer(), LogicalType::Integer()},
+			LogicalType::Boolean(), KernelBindData::Cmp(CmpKind::EQ)));
+
+		const StepOperand op_c0 = MakeStepOperand(0, LogicalType::Integer());
+		const StepOperand op_out4 = MakeStepOperand(4, LogicalType::Bigint());
+		const StepOperand op_out5 = MakeStepOperand(5, LogicalType::Bigint());
+		const StepOperand sc_k20 = MakeStepOperand(kS + 0, LogicalType::Integer());
+		const StepOperand sc_k40 = MakeStepOperand(kS + 1, LogicalType::Integer());
+		const StepOperand sc_cond1 = MakeStepOperand(kS + 2, LogicalType::Boolean());
+		const StepOperand sc_cond2 = MakeStepOperand(kS + 3, LogicalType::Boolean());
+		const StepOperand sc_val = MakeStepOperand(kS + 4, LogicalType::Bigint());
+
+		/* CASE WHEN c0 = 20 THEN 777::bigint WHEN c0 = 40 THEN NULL::bigint END -> slot 4 */
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::MASK_CASE_BEGIN;
+			s.out = op_out4;
+			prog.AppendStep(s);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CONST_INT32;
+			s.imm_u64 = 20;
+			s.out = sc_k20;
+			prog.AppendStep(s);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = fn_eq;
+			s.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+			s.out = sc_cond1;
+			std::vector<StepOperand> args{op_c0, sc_k20};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::MASK_CASE_THEN;
+			s.imm_u64 = 2;
+			s.out = op_out4;
+			std::vector<StepOperand> args{sc_cond1};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CONST_INT64;
+			s.imm_u64 = 777;
+			s.out = sc_val;
+			prog.AppendStep(s);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::MASK_CASE_COMMIT_BRANCH;
+			s.imm_u64 = 5;
+			s.out = op_out4;
+			std::vector<StepOperand> args{sc_val};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CONST_INT32;
+			s.imm_u64 = 40;
+			s.out = sc_k40;
+			prog.AppendStep(s);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CALL_SCALAR;
+			s.func_binding_idx = fn_eq;
+			s.bind_data = KernelBindData::Cmp(CmpKind::EQ);
+			s.out = sc_cond2;
+			std::vector<StepOperand> args{op_c0, sc_k40};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::MASK_CASE_THEN;
+			s.imm_u64 = 2;
+			s.out = op_out4;
+			std::vector<StepOperand> args{sc_cond2};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CONST_NULL;
+			s.out = sc_val;
+			prog.AppendStep(s);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::MASK_CASE_COMMIT_BRANCH;
+			s.imm_u64 = 0;
+			s.out = op_out4;
+			std::vector<StepOperand> args{sc_val};
+			prog.AppendStep(s, &args);
+		}
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::MASK_CASE_END;
+			s.out = op_out4;
+			prog.AppendStep(s);
+		}
+		/* Second projection expression: CONST_NULL directly into mismatched slot 5. */
+		const uint16_t second_start = static_cast<uint16_t>(prog.steps.size());
+		{
+			SerializedExprStep s{};
+			s.kind = StepKind::CONST_NULL;
+			s.out = op_out5;
+			prog.AppendStep(s);
+		}
+		prog.exprs.push_back(BoundExprDesc{0, second_start, 4, 0, 0});
+		prog.exprs.push_back(BoundExprDesc{second_start, 1, 5, 0, 0});
+		prog.ResolveBindings();
+		ExprExecutor::Execute(ctx, batch, prog);
+
+		assert(chunk.col(4).is_active() && chunk.col(4).is_flat() &&
+			   chunk.col(4).ptype() == PhysicalType::INT64 && chunk.col(4).data_buf());
+		assert(!chunk.is_null(4, 1) && chunk.get_int64(4, 1) == 777);
+		assert(chunk.is_null(4, 3));
+
+		assert(chunk.col(5).is_active() && chunk.col(5).is_flat() &&
+			   chunk.col(5).ptype() == PhysicalType::INT64 && chunk.col(5).data_buf());
+		assert(chunk.is_null(5, 1) && chunk.is_null(5, 3));
+	}
+}
+
 int
 main()
 {
@@ -1514,5 +1805,6 @@ main()
 	TestDictionaryFilterDomain();
 	TestLargeToastStringAndCoreHostAllocator();
 	TestDataChunk20Invariants();
+	TestNightlySqlsmith20261214VectorExprFixes();
 	return 0;
 }

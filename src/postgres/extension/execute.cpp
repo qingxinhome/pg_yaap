@@ -22,6 +22,7 @@ extern "C" {
 #include "optimizer_registry.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/functions/pg_scalar_function.hpp"
 #include "runtime/pipeline_leader.hpp"
 #include "common/query_state.hpp"
 #include "runtime/runtime_dsm.hpp"
@@ -67,6 +68,10 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			ereport(ERROR,
 					(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
 		}
+
+		MemoryContextSwitchTo(old_context);
+		yaap::postgres::CheckHostFunctionExecuteAcls(optimizer_bundle->acl_check_func_oids);
+		MemoryContextSwitchTo(state->context);
 
 		state->requires_leader_only = optimizer_bundle->requires_leader_only;
 		state->plan_logical_opt_ns = optimizer_bundle->timings.logical_opt_ns;
