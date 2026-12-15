@@ -3604,6 +3604,73 @@ TestConstantOrderPruningAndDistinctProp()
 		assert(kept_dist->expressions[1] != nullptr &&
 			   kept_dist->expressions[1]->type == yaap::ExpressionType::BOUND_COLUMN_REF);
 	}
+
+	/* 5. Folded pure-constant ORDER BY directly on LogicalOrder under LIMIT ... WITH TIES:
+	 *    - positive LIMIT + OFFSET relaxes WITH TIES to post-OFFSET unbounded stream and elides ORDER;
+	 *    - LIMIT 0 WITH TIES keeps LIMIT 0 without WITH TIES and elides ORDER. */
+	{
+		auto proj = make_proj_with_const(40, 41);
+		auto ord = std::make_unique<yaap::LogicalOrder>();
+		auto folded_case = std::make_unique<yaap::BoundCaseExpression>();
+		folded_case->return_type = LogicalType::Varchar();
+		folded_case->case_checks.push_back(yaap::CaseCheck{
+			std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(true)),
+			std::make_unique<yaap::BoundConstantExpression>(
+				Value::Varchar("store", LogicalType::Varchar()))});
+		folded_case->else_expr = std::make_unique<yaap::BoundConstantExpression>(
+			Value::Varchar("other", LogicalType::Varchar()));
+		ord->orders.push_back(yaap::OrderByNode{std::move(folded_case), true, false});
+		ord->children.push_back(std::move(proj));
+
+		auto lim = std::make_unique<yaap::LogicalLimit>();
+		lim->limit_with_ties = true;
+		lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(2));
+		lim->limit_offset = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(1));
+		lim->children.push_back(std::move(ord));
+
+		auto norm = normalizer.Normalize(std::move(lim));
+		norm = fp.Optimize(std::move(norm));
+		assert(norm != nullptr && norm->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
+		const auto *out_lim = static_cast<const yaap::LogicalLimit *>(norm.get());
+		assert(!out_lim->limit_with_ties);
+		assert(out_lim->limit_count == nullptr);
+		assert(out_lim->limit_offset != nullptr);
+		bool has_order = false;
+		std::vector<const yaap::LogicalOperator *> stack{norm.get()};
+		while (!stack.empty())
+		{
+			const auto *cur = stack.back();
+			stack.pop_back();
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_ORDER)
+				has_order = true;
+			for (const auto &ch : cur->children)
+				stack.push_back(ch.get());
+		}
+		assert(!has_order);
+	}
+	{
+		auto proj = make_proj_with_const(50, 51);
+		auto ord = std::make_unique<yaap::LogicalOrder>();
+		ord->orders.push_back(yaap::OrderByNode{
+			std::make_unique<yaap::BoundConstantExpression>(
+				Value::Varchar("store", LogicalType::Varchar())),
+			true, false});
+		ord->children.push_back(std::move(proj));
+
+		auto lim = std::make_unique<yaap::LogicalLimit>();
+		lim->limit_with_ties = true;
+		lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(0));
+		lim->children.push_back(std::move(ord));
+
+		auto norm = normalizer.Normalize(std::move(lim));
+		norm = fp.Optimize(std::move(norm));
+		assert(norm != nullptr && norm->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
+		const auto *out_lim = static_cast<const yaap::LogicalLimit *>(norm.get());
+		assert(!out_lim->limit_with_ties);
+		assert(out_lim->limit_count != nullptr);
+		assert(out_lim->children.size() == 1 &&
+			   out_lim->children[0]->type != yaap::LogicalOperatorType::LOGICAL_ORDER);
+	}
 }
 
 }  // namespace

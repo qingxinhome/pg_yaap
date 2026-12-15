@@ -146,9 +146,14 @@ PgNumericDatumFits128Bit(Datum raw_datum, bool allow_bounded_scale_round = false
 }
 
 inline bool
-PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, int depth = 0)
+PgNodeIsImmutableConstTree(const ::Node *n,
+						   bool allow_builtin_stable = true,
+						   int depth = 0,
+						   int *node_budget = nullptr)
 {
 	if (n == nullptr || depth > 16)
+		return false;
+	if (node_budget != nullptr && --(*node_budget) < 0)
 		return false;
 	if (IsA(n, Const))
 		return true;
@@ -156,19 +161,26 @@ PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, in
 		return PgNodeIsImmutableConstTree(
 			reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(n)->arg),
 			allow_builtin_stable,
-			depth + 1);
+			depth + 1,
+			node_budget);
 	if (IsA(n, CoerceToDomain))
 	{
 		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
 		return !InvokePgKernelCall([dt = ctd->resulttype]() { return DomainHasConstraints(dt); }) &&
 			   PgNodeIsImmutableConstTree(
-				   reinterpret_cast<const ::Node *>(ctd->arg), allow_builtin_stable, depth + 1);
+				   reinterpret_cast<const ::Node *>(ctd->arg),
+				   allow_builtin_stable,
+				   depth + 1,
+				   node_budget);
 	}
 	if (IsA(n, CoerceViaIO))
 	{
 		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
 		return PgNodeIsImmutableConstTree(
-				   reinterpret_cast<const ::Node *>(cio->arg), allow_builtin_stable, depth + 1) &&
+				   reinterpret_cast<const ::Node *>(cio->arg),
+				   allow_builtin_stable,
+				   depth + 1,
+				   node_budget) &&
 			   !InvokePgKernelCall([n, allow_builtin_stable]() {
 				   return allow_builtin_stable
 					   ? contain_volatile_functions(const_cast<::Node *>(n))
@@ -188,7 +200,10 @@ PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, in
 		foreach(lc, fe->args)
 		{
 			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
+					static_cast<const ::Node *>(lfirst(lc)),
+					allow_builtin_stable,
+					depth + 1,
+					node_budget))
 				return false;
 		}
 		return true;
@@ -211,7 +226,10 @@ PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, in
 		foreach(lc, oe->args)
 		{
 			if (!PgNodeIsImmutableConstTree(
-					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
+					static_cast<const ::Node *>(lfirst(lc)),
+					allow_builtin_stable,
+					depth + 1,
+					node_budget))
 				return false;
 		}
 		return true;
@@ -220,15 +238,22 @@ PgNodeIsImmutableConstTree(const ::Node *n, bool allow_builtin_stable = true, in
 }
 
 inline bool
-PgArgListIsAllConsts(const ::List *args, bool allow_builtin_stable = true)
+PgArgListIsAllConsts(const ::List *args,
+					 bool allow_builtin_stable = true,
+					 int max_nodes = std::numeric_limits<int>::max())
 {
 	if (args == nullptr)
 		return true;
+	int budget = max_nodes;
+	int *budget_ptr = (max_nodes < std::numeric_limits<int>::max()) ? &budget : nullptr;
 	const ListCell *lc = nullptr;
 	foreach(lc, args)
 	{
 		if (!PgNodeIsImmutableConstTree(
-				static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, 0))
+				static_cast<const ::Node *>(lfirst(lc)),
+				allow_builtin_stable,
+				0,
+				budget_ptr))
 			return false;
 	}
 	return true;
@@ -2210,7 +2235,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					(op->opfuncid == F_NUMERIC_ADD ||
 					 op->opfuncid == F_NUMERIC_SUB ||
 					 op->opfuncid == F_NUMERIC_MUL) &&
-					PgArgListIsAllConsts(op->args, /*allow_builtin_stable=*/false))
+					PgArgListIsAllConsts(op->args, /*allow_builtin_stable=*/false, /*max_nodes=*/64))
 				{
 					const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
 					const FoldedPgConstCopy folded_copy = FoldAndCopyConstNodeInPgTry(

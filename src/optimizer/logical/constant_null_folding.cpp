@@ -706,6 +706,48 @@ void PruneConstantOrderKeysInPlan(std::unique_ptr<LogicalOperator>& plan,
         return !IsParamConstant(static_cast<const BoundConstantExpression*>(e));
     };
 
+    auto try_extract_static_limit_count = [](const Expression* e,
+                                             bool& out_unbounded,
+                                             int64_t& out_count) -> bool {
+        out_unbounded = false;
+        out_count = 0;
+        if (!e) {
+            out_unbounded = true;
+            return true;
+        }
+        while (e && e->type == ExpressionType::BOUND_CAST) {
+            const auto& cast = static_cast<const BoundCastExpression&>(*e);
+            if (cast.bound_fn.IsNative() &&
+                (cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastReinterpret ||
+                 (cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastIntToInt &&
+                  cast.child &&
+                  cast.child->return_type.IsIntegral() &&
+                  cast.return_type.IsIntegral() &&
+                  cast.child->return_type.StoragePhysicalType() <=
+                      cast.return_type.StoragePhysicalType()))) {
+                e = cast.child.get();
+            } else {
+                break;
+            }
+        }
+        if (!e || e->type != ExpressionType::BOUND_CONSTANT) {
+            return false;
+        }
+        const auto* c = static_cast<const BoundConstantExpression*>(e);
+        if (IsParamConstant(c)) {
+            return false;
+        }
+        if (c->IsNull()) {
+            out_unbounded = true;
+            return true;
+        }
+        if (!c->return_type.IsIntegral() || !c->val.HasInt64()) {
+            return false;
+        }
+        out_count = c->val.GetInt64();
+        return true;
+    };
+
     if (plan->type == LogicalOperatorType::LOGICAL_LIMIT) {
         auto* lim = static_cast<LogicalLimit*>(plan.get());
         if (!lim->children.empty()) {
@@ -714,6 +756,47 @@ void PruneConstantOrderKeysInPlan(std::unique_ptr<LogicalOperator>& plan,
         for (size_t i = 1; i < lim->children.size(); ++i) {
             PruneConstantOrderKeysInPlan(lim->children[i], false);
         }
+        if (lim->limit_with_ties && !lim->children.empty() && lim->children[0] != nullptr) {
+            std::unique_ptr<LogicalOperator>* ord_slot = &lim->children[0];
+            while (*ord_slot &&
+                   (*ord_slot)->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                   (*ord_slot)->children.size() == 1 &&
+                   (*ord_slot)->children[0] != nullptr) {
+                ord_slot = &(*ord_slot)->children[0];
+            }
+            if (*ord_slot &&
+                (*ord_slot)->type == LogicalOperatorType::LOGICAL_ORDER &&
+                (*ord_slot)->children.size() == 1 &&
+                (*ord_slot)->children[0] != nullptr) {
+                auto* ord = static_cast<LogicalOrder*>(ord_slot->get());
+                bool all_pure_const = true;
+                for (const auto& node : ord->orders) {
+                    if (!is_pure_constant_order_expr(node.expression.get())) {
+                        all_pure_const = false;
+                        break;
+                    }
+                }
+                bool unbounded = false;
+                int64_t cnt = 0;
+                if (all_pure_const &&
+                    try_extract_static_limit_count(lim->limit_count.get(), unbounded, cnt) &&
+                    (unbounded || cnt >= 0)) {
+                    /* All rows are peers on pure constant sort keys:
+                     * - LIMIT 0 WITH TIES -> 0 rows (same as LIMIT 0 without ORDER BY).
+                     * - LIMIT N (>0) / NULL WITH TIES -> every row after OFFSET ties
+                     *   with the N-th row, so all post-OFFSET rows are returned. */
+                    if (unbounded || cnt > 0) {
+                        lim->limit_count.reset();
+                    }
+                    lim->limit_with_ties = false;
+                    *ord_slot = std::move(ord->children[0]);
+                    if (!lim->limit_count && !lim->limit_offset && lim->children.size() == 1) {
+                        plan = std::move(lim->children[0]);
+                    }
+                }
+            }
+        }
+        return;
     } else if (plan->type == LogicalOperatorType::LOGICAL_PROJECTION) {
         if (!plan->children.empty()) {
             PruneConstantOrderKeysInPlan(plan->children[0], under_limit_with_ties);

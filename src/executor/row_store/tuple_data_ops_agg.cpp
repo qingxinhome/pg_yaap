@@ -388,17 +388,27 @@ UpdateAggregatesBatchGroupedGeneric(const TupleDataLayout *layout,
 		ApplyAggDelta(layout, deltas[i]);
 }
 
+template <bool UseGroupPtrs>
 static inline uint8_t *
 DenseSmallGroupRowPtr(uint8_t *tdc_base,
                       uint32_t row_width,
                       uint8_t *const *group_row_ptrs,
                       uint32_t g) noexcept
 {
-	return group_row_ptrs != nullptr
-		? group_row_ptrs[g]
-		: (tdc_base + static_cast<size_t>(g) * row_width);
+	if constexpr (UseGroupPtrs)
+	{
+		(void) tdc_base;
+		(void) row_width;
+		return group_row_ptrs[g];
+	}
+	else
+	{
+		(void) group_row_ptrs;
+		return tdc_base + static_cast<size_t>(g) * row_width;
+	}
 }
 
+template <bool UseGroupPtrs = false>
 static void
 UpdateAggregatesGatherGroupedGeneric(const TupleDataLayout *layout,
                                      uint8_t *tdc_base,
@@ -429,7 +439,7 @@ UpdateAggregatesGatherGroupedGeneric(const TupleDataLayout *layout,
 				delta_idx = delta_count;
 				delta_row_indices[delta_idx] = canonical_idx;
 				InitAggDelta(deltas[delta_idx],
-				             DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, canonical_idx),
+				             DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, canonical_idx),
 				             layout->aggregate_count);
 				delta_slots[slot] = delta_idx;
 				++delta_count;
@@ -961,7 +971,7 @@ UpdateAggregatesGather(const TupleDataLayout *layout,
 		count);
 }
 
-template <typename T>
+template <typename T, bool UseGroupPtrs>
 static inline void
 DenseSmallSumInt(uint8_t *tdc_base,
                  uint32_t row_width,
@@ -999,7 +1009,7 @@ DenseSmallSumInt(uint8_t *tdc_base,
 		{
 			if (group_counts[g] != 0)
 			{
-				uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+				uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 				AddInt64At(rp, agg_off, acc[g]);
 				AddInt64At(rp, agg_off + 8, group_counts[g]);
 			}
@@ -1034,14 +1044,14 @@ DenseSmallSumInt(uint8_t *tdc_base,
 	{
 		if (cnt[g] != 0)
 		{
-			uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+			uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 			AddInt64At(rp, agg_off, acc[g]);
 			AddInt64At(rp, agg_off + 8, cnt[g]);
 		}
 	}
 }
 
-template <typename T>
+template <typename T, bool UseGroupPtrs>
 static inline void
 DenseSmallSumWide(uint8_t *tdc_base,
                   uint32_t row_width,
@@ -1101,7 +1111,7 @@ DenseSmallSumWide(uint8_t *tdc_base,
 		{
 			if (group_counts[g] != 0)
 			{
-				uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+				uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 				flush_group(rp, g, group_counts[g]);
 			}
 		}
@@ -1135,13 +1145,13 @@ DenseSmallSumWide(uint8_t *tdc_base,
 	{
 		if (cnt[g] != 0)
 		{
-			uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+			uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 			flush_group(rp, g, cnt[g]);
 		}
 	}
 }
 
-template <typename T, bool IsMax>
+template <typename T, bool IsMax, bool UseGroupPtrs>
 static inline void
 DenseSmallMinMaxInt(uint8_t *tdc_base,
                     uint32_t row_width,
@@ -1158,7 +1168,7 @@ DenseSmallMinMaxInt(uint8_t *tdc_base,
 	constexpr int64_t kSentinel = IsMax ? INT64_MIN : INT64_MAX;
 	int64_t cur[64];
 	for (uint32_t g = 0; g < distinct_count; ++g)
-		cur[g] = ReadInt64At(DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g), agg_off);
+		cur[g] = ReadInt64At(DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g), agg_off);
 	auto update = [&](uint32_t g, T raw) {
 		const int64_t v = static_cast<int64_t>(raw);
 		if constexpr (IsMax)
@@ -1192,10 +1202,10 @@ DenseSmallMinMaxInt(uint8_t *tdc_base,
 		}
 	}
 	for (uint32_t g = 0; g < distinct_count; ++g)
-		std::memcpy(DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g) + agg_off, &cur[g], sizeof(int64_t));
+		std::memcpy(DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g) + agg_off, &cur[g], sizeof(int64_t));
 }
 
-template <typename T, bool IsMax>
+template <typename T, bool IsMax, bool UseGroupPtrs>
 static inline void
 DenseSmallMinMaxIntHasVal(uint8_t *tdc_base,
                           uint32_t row_width,
@@ -1213,7 +1223,7 @@ DenseSmallMinMaxIntHasVal(uint8_t *tdc_base,
 	uint8_t has[64];
 	for (uint32_t g = 0; g < distinct_count; ++g)
 	{
-		uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+		uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 		cur[g] = ReadInt64At(rp, agg_off);
 		has[g] = ReadInt64At(rp, agg_off + 8) != 0 ? 1 : 0;
 	}
@@ -1259,7 +1269,7 @@ DenseSmallMinMaxIntHasVal(uint8_t *tdc_base,
 	{
 		if (has[g] != 0)
 		{
-			uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+			uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 			const int64_t one = 1;
 			std::memcpy(rp + agg_off, &cur[g], sizeof(int64_t));
 			std::memcpy(rp + agg_off + 8, &one, sizeof(int64_t));
@@ -1303,7 +1313,7 @@ CanDenseSmallHandleEncodedAgg(const TdcAggregateDesc &agg, const PipelineChunk &
 	       cv->dict_indices() != nullptr;
 }
 
-template <typename T>
+template <typename T, bool UseGroupPtrs>
 static inline void
 DenseSmallSumIntDict(uint8_t *tdc_base,
                      uint32_t row_width,
@@ -1353,7 +1363,7 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 		{
 			if (group_counts[g] != 0)
 			{
-				uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+				uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 				AddInt64At(rp, agg_off, static_cast<int64_t>(acc[g]));
 				AddInt64At(rp, agg_off + 8, group_counts[g]);
 			}
@@ -1376,14 +1386,14 @@ DenseSmallSumIntDict(uint8_t *tdc_base,
 	{
 		if (cnt[g] != 0)
 		{
-			uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+			uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 			AddInt64At(rp, agg_off, static_cast<int64_t>(acc[g]));
 			AddInt64At(rp, agg_off + 8, cnt[g]);
 		}
 	}
 }
 
-template <typename T>
+template <typename T, bool UseGroupPtrs>
 static inline void
 DenseSmallSumWideDict(uint8_t *tdc_base,
                       uint32_t row_width,
@@ -1455,7 +1465,7 @@ DenseSmallSumWideDict(uint8_t *tdc_base,
 		{
 			if (group_counts[g] != 0)
 			{
-				uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+				uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 				flush_group(rp, g, group_counts[g]);
 			}
 		}
@@ -1477,12 +1487,13 @@ DenseSmallSumWideDict(uint8_t *tdc_base,
 	{
 		if (cnt[g] != 0)
 		{
-			uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+			uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 			flush_group(rp, g, cnt[g]);
 		}
 	}
 }
 
+template <bool UseGroupPtrs>
 static void
 UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
                                      uint8_t *tdc_base,
@@ -1498,7 +1509,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
                                      buffer::YaapBufferSharedState *buffer_state)
 {
 	Assert(layout != nullptr && canonical_row_indices != nullptr);
-	Assert(group_row_ptrs != nullptr || tdc_base != nullptr);
+	Assert(UseGroupPtrs ? (group_row_ptrs != nullptr) : (tdc_base != nullptr));
 	Assert(row_width == layout->row_width);
 	Assert(count <= PIPELINE_DEFAULT_CHUNK_SIZE);
 	if (count == 0 || layout->aggregate_count == 0)
@@ -1507,7 +1518,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 	{
 		for (uint16_t i = 0; i < count; ++i)
 			UpdateAggregatesSpecial(layout,
-			                        DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, canonical_row_indices[i]),
+			                        DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, canonical_row_indices[i]),
 			                        chunk,
 			                        row_indices != nullptr ? row_indices[i] : i,
 			                        tdc,
@@ -1521,7 +1532,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 		{
 			const uint16_t r = row_indices != nullptr ? row_indices[i] : i;
 			UpdateAggregates(layout,
-			                 DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, canonical_row_indices[i]),
+			                 DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, canonical_row_indices[i]),
 			                 chunk, r, tdc, dsa, buffer_state);
 		}
 		return;
@@ -1540,7 +1551,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 	{
 		if (row_indices != nullptr)
 		{
-			UpdateAggregatesGatherGroupedGeneric(layout,
+			UpdateAggregatesGatherGroupedGeneric<UseGroupPtrs>(layout,
 				tdc_base,
 				row_width,
 				canonical_row_indices,
@@ -1553,7 +1564,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 		uint16_t seq_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 		for (uint16_t i = 0; i < count; ++i)
 			seq_rows[i] = i;
-		UpdateAggregatesGatherGroupedGeneric(layout,
+		UpdateAggregatesGatherGroupedGeneric<UseGroupPtrs>(layout,
 			tdc_base,
 			row_width,
 			canonical_row_indices,
@@ -1596,7 +1607,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 					{
 						if (group_counts[g] != 0)
 						{
-							uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+							uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 							AddInt64At(rp, agg_off, cval * group_counts[g]);
 							AddInt64At(rp, agg_off + 8, group_counts[g]);
 						}
@@ -1608,23 +1619,23 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 					switch (in_bank)
 					{
 						case yaap::core::PhysicalType::INT64:
-							DenseSmallSumIntDict<int64_t>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+							DenseSmallSumIntDict<int64_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::INT32:
-							DenseSmallSumIntDict<int32_t>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+							DenseSmallSumIntDict<int32_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::INT16:
-							DenseSmallSumIntDict<int16_t>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+							DenseSmallSumIntDict<int16_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::UINT32:
-							DenseSmallSumIntDict<uint32_t>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+							DenseSmallSumIntDict<uint32_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::INT8:
-							DenseSmallSumIntDict<uint8_t>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+							DenseSmallSumIntDict<uint8_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 								row_indices, count, distinct_count, *cv, have_group_counts, group_counts);
 							break;
 						default:
@@ -1639,27 +1650,27 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 				switch (in_bank)
 				{
 					case yaap::core::PhysicalType::INT64:
-						DenseSmallSumInt(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumInt<int64_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_int64_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
 					case yaap::core::PhysicalType::INT32:
-						DenseSmallSumInt(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumInt<int32_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_int32_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
 					case yaap::core::PhysicalType::INT16:
-						DenseSmallSumInt(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumInt<int16_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_int16_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
 					case yaap::core::PhysicalType::UINT32:
-						DenseSmallSumInt(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumInt<uint32_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_uint32_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
 					case yaap::core::PhysicalType::INT8:
-						DenseSmallSumInt(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumInt<uint8_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
@@ -1688,7 +1699,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 					{
 						if (group_counts[g] == 0)
 							continue;
-						uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+						uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 						yaap::core::agg_kernels::DecimalAccum192 acc192{};
 						for (int64_t k = 0; k < group_counts[g]; ++k)
 							acc192.AddWide(cval);
@@ -1702,32 +1713,32 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 					switch (in_bank)
 					{
 						case yaap::core::PhysicalType::INT128:
-							DenseSmallSumWideDict<NumericWideInt>(tdc_base, row_width, group_row_ptrs, agg_off,
+							DenseSmallSumWideDict<NumericWideInt, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off,
 								canonical_row_indices, row_indices, count, distinct_count, *cv,
 								have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::INT64:
-							DenseSmallSumWideDict<int64_t>(tdc_base, row_width, group_row_ptrs, agg_off,
+							DenseSmallSumWideDict<int64_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off,
 								canonical_row_indices, row_indices, count, distinct_count, *cv,
 								have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::INT32:
-							DenseSmallSumWideDict<int32_t>(tdc_base, row_width, group_row_ptrs, agg_off,
+							DenseSmallSumWideDict<int32_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off,
 								canonical_row_indices, row_indices, count, distinct_count, *cv,
 								have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::INT16:
-							DenseSmallSumWideDict<int16_t>(tdc_base, row_width, group_row_ptrs, agg_off,
+							DenseSmallSumWideDict<int16_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off,
 								canonical_row_indices, row_indices, count, distinct_count, *cv,
 								have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::UINT32:
-							DenseSmallSumWideDict<uint32_t>(tdc_base, row_width, group_row_ptrs, agg_off,
+							DenseSmallSumWideDict<uint32_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off,
 								canonical_row_indices, row_indices, count, distinct_count, *cv,
 								have_group_counts, group_counts);
 							break;
 						case yaap::core::PhysicalType::INT8:
-							DenseSmallSumWideDict<uint8_t>(tdc_base, row_width, group_row_ptrs, agg_off,
+							DenseSmallSumWideDict<uint8_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off,
 								canonical_row_indices, row_indices, count, distinct_count, *cv,
 								have_group_counts, group_counts);
 							break;
@@ -1742,7 +1753,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 				switch (in_bank)
 				{
 					case yaap::core::PhysicalType::INT128:
-						DenseSmallSumWide(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumWide<NumericWideInt, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_int128_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
@@ -1773,7 +1784,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 								{
 									if (group_counts[g] != 0)
 									{
-										uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+										uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 										yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
 											rp + agg_off, WideIntFromInt64(cached[g]), group_counts[g]);
 									}
@@ -1821,7 +1832,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 								{
 									if (group_counts[g] != 0)
 									{
-										uint8_t *rp = DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g);
+										uint8_t *rp = DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g);
 										yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(
 											rp + agg_off, WideIntFromInt64(acc64[g]), group_counts[g]);
 									}
@@ -1829,28 +1840,28 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 								break;
 							}
 						}
-						DenseSmallSumWide(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumWide<int64_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_int64_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
 					}
 					case yaap::core::PhysicalType::INT32:
-						DenseSmallSumWide(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumWide<int32_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_int32_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
 					case yaap::core::PhysicalType::INT16:
-						DenseSmallSumWide(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumWide<int16_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_int16_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
 					case yaap::core::PhysicalType::UINT32:
-						DenseSmallSumWide(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumWide<uint32_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_uint32_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
 					case yaap::core::PhysicalType::INT8:
-						DenseSmallSumWide(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
+						DenseSmallSumWide<uint8_t, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices, row_indices,
 							count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), eff_vm,
 							have_group_counts, group_counts);
 						break;
@@ -1869,7 +1880,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 					have_group_counts = true;
 				}
 				for (uint32_t g = 0; g < distinct_count; ++g)
-					AddInt64At(DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g), agg_off, group_counts[g]);
+					AddInt64At(DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g), agg_off, group_counts[g]);
 				break;
 			}
 			case TdcAggKind::COUNT_NONNULL:
@@ -1887,7 +1898,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						have_group_counts = true;
 					}
 					for (uint32_t g = 0; g < distinct_count; ++g)
-						AddInt64At(DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g), agg_off, group_counts[g]);
+						AddInt64At(DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g), agg_off, group_counts[g]);
 					break;
 				}
 				if (cv != nullptr && cv->is_dictionary())
@@ -1913,7 +1924,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						}
 					}
 					for (uint32_t g = 0; g < distinct_count; ++g)
-						AddInt64At(DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g), agg_off, acc[g]);
+						AddInt64At(DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g), agg_off, acc[g]);
 					break;
 				}
 				const auto *vm = chunk.try_validity(agg.src_col_idx);
@@ -1935,7 +1946,7 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 						acc[canonical_row_indices[i]] += (vm->row_is_valid(row_indices[i]) ? 1 : 0);
 				}
 				for (uint32_t g = 0; g < distinct_count; ++g)
-					AddInt64At(DenseSmallGroupRowPtr(tdc_base, row_width, group_row_ptrs, g), agg_off, acc[g]);
+					AddInt64At(DenseSmallGroupRowPtr<UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, g), agg_off, acc[g]);
 				break;
 			}
 			case TdcAggKind::MIN_INT64:
@@ -1944,23 +1955,23 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 				switch (in_bank)
 				{
 					case yaap::core::PhysicalType::INT64:
-						DenseSmallMinMaxIntHasVal<int64_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<int64_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int64_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT32:
-						DenseSmallMinMaxIntHasVal<int32_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<int32_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int32_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT16:
-						DenseSmallMinMaxIntHasVal<int16_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<int16_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int16_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::UINT32:
-						DenseSmallMinMaxIntHasVal<uint32_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<uint32_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_uint32_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT8:
-						DenseSmallMinMaxIntHasVal<uint8_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<uint8_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), vm);
 						break;
 					default:
@@ -1975,23 +1986,23 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 				switch (in_bank)
 				{
 					case yaap::core::PhysicalType::INT64:
-						DenseSmallMinMaxInt<int64_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<int64_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int64_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT32:
-						DenseSmallMinMaxInt<int32_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<int32_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int32_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT16:
-						DenseSmallMinMaxInt<int16_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<int16_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int16_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::UINT32:
-						DenseSmallMinMaxInt<uint32_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<uint32_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_uint32_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT8:
-						DenseSmallMinMaxInt<uint8_t, false>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<uint8_t, false, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), vm);
 						break;
 					default:
@@ -2006,23 +2017,23 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 				switch (in_bank)
 				{
 					case yaap::core::PhysicalType::INT64:
-						DenseSmallMinMaxIntHasVal<int64_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<int64_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int64_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT32:
-						DenseSmallMinMaxIntHasVal<int32_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<int32_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int32_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT16:
-						DenseSmallMinMaxIntHasVal<int16_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<int16_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int16_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::UINT32:
-						DenseSmallMinMaxIntHasVal<uint32_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<uint32_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_uint32_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT8:
-						DenseSmallMinMaxIntHasVal<uint8_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxIntHasVal<uint8_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), vm);
 						break;
 					default:
@@ -2037,23 +2048,23 @@ UpdateAggregatesGatherDenseSmallImpl(const TupleDataLayout *layout,
 				switch (in_bank)
 				{
 					case yaap::core::PhysicalType::INT64:
-						DenseSmallMinMaxInt<int64_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<int64_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int64_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT32:
-						DenseSmallMinMaxInt<int32_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<int32_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int32_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT16:
-						DenseSmallMinMaxInt<int16_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<int16_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_int16_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::UINT32:
-						DenseSmallMinMaxInt<uint32_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<uint32_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_uint32_col(agg.src_col_idx), vm);
 						break;
 					case yaap::core::PhysicalType::INT8:
-						DenseSmallMinMaxInt<uint8_t, true>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
+						DenseSmallMinMaxInt<uint8_t, true, UseGroupPtrs>(tdc_base, row_width, group_row_ptrs, agg_off, canonical_row_indices,
 							row_indices, count, distinct_count, chunk.try_uint8_col(agg.src_col_idx), vm);
 						break;
 					default:
@@ -2090,7 +2101,7 @@ UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
                                  dsa_area *dsa,
                                  buffer::YaapBufferSharedState *buffer_state)
 {
-	UpdateAggregatesGatherDenseSmallImpl(layout,
+	UpdateAggregatesGatherDenseSmallImpl<false>(layout,
 		tdc_base,
 		row_width,
 		nullptr,
@@ -2114,7 +2125,7 @@ UpdateAggregatesGatherDenseSmallPtrs(const TupleDataLayout *layout,
                                      uint32_t distinct_count)
 {
 	Assert(layout != nullptr && group_row_ptrs != nullptr);
-	UpdateAggregatesGatherDenseSmallImpl(layout,
+	UpdateAggregatesGatherDenseSmallImpl<true>(layout,
 		nullptr,
 		layout->row_width,
 		group_row_ptrs,

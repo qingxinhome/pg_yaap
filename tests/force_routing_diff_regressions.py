@@ -883,6 +883,30 @@ def main() -> int:
             "R5-1_distinct_all_const_empty",
             "SELECT DISTINCT 'store'::text AS channel FROM reg_r5_perf WHERE false;",
         )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_folded_const_orderby_with_ties",
+            "SELECT COUNT(*), MIN(id), MAX(id) "
+            "FROM (SELECT DISTINCT id, status1 FROM reg_r5_perf WHERE id <= 5 "
+            "      ORDER BY CASE WHEN true THEN 'store'::text ELSE status1 END "
+            "      FETCH FIRST 2 ROWS WITH TIES) s;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_folded_const_orderby_offset_with_ties",
+            "SELECT COUNT(*), MIN(id), MAX(id) "
+            "FROM (SELECT DISTINCT id, status1 FROM reg_r5_perf WHERE id <= 5 "
+            "      ORDER BY CASE WHEN true THEN 'store'::text ELSE status1 END "
+            "      OFFSET 2 FETCH FIRST 2 ROWS WITH TIES) s;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-1_distinct_folded_const_orderby_zero_with_ties",
+            "SELECT COUNT(*) "
+            "FROM (SELECT DISTINCT id, status1 FROM reg_r5_perf WHERE id <= 5 "
+            "      ORDER BY CASE WHEN true THEN 'store'::text ELSE status1 END "
+            "      FETCH FIRST 0 ROWS WITH TIES) s;",
+        )
 
         # DATE <-> const TIMESTAMP reduction (midnight, non-midnight, reversed, out-of-range, infinities, NULL)
         assert_diff_equal(
@@ -955,6 +979,19 @@ def main() -> int:
             "SELECT bp4, octet_length(bp4), COUNT(*), SUM(qty) "
             "FROM reg_r5_perf "
             "GROUP BY bp4 ORDER BY bp4;",
+        )
+        assert_diff_equal(
+            cluster,
+            "R5-4_utf8_bpchar1_const_key_and_special_decimal_chunks",
+            "SELECT flag1, status1, COUNT(*), SUM(qty) "
+            "FROM ("
+            "  SELECT flag1, status1, qty FROM reg_r5_perf WHERE id <= 2602 "
+            "  UNION ALL "
+            "  SELECT 'Z'::char(1), 'O'::char(1), 'NaN'::numeric(15, 2) FROM reg_r5_perf WHERE id <= 10 "
+            "  UNION ALL "
+            "  SELECT 'A'::char(1), status1, qty FROM reg_r5_perf WHERE id <= 2602 "
+            ") u "
+            "GROUP BY flag1, status1 ORDER BY flag1 NULLS LAST, status1 NULLS LAST;",
         )
 
     print("force_routing_diff_regressions: ALL REGRESSIONS & EXTENSIONS PASSED")
