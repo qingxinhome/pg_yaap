@@ -571,6 +571,16 @@ ContainsPgRuntimeOrSublinkWalker(::Node *node, void *context)
 }
 
 bool
+ContainsPgSubLinkOnlyWalker(::Node *node, void *context)
+{
+	if (node == nullptr)
+		return false;
+	if (IsA(node, SubLink))
+		return true;
+	return expression_tree_walker(node, ContainsPgSubLinkOnlyWalker, context);
+}
+
+bool
 TryEvalStaticPgBool3Val(const ::Node *n,
 						bool &out_is_null,
 						bool &out_val,
@@ -1457,6 +1467,193 @@ CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 
 }  // namespace binder_detail
 
+static std::unique_ptr<yaap::Expression>
+TryFoldImmutableHostConstToExpr(::Node *pg_expr,
+								uint32_t func_oid,
+								const ::List *pg_args,
+								const yaap::Expression *bound_expr,
+								TypeRegistry &type_registry,
+								bool &out_evaluated)
+{
+	out_evaluated = false;
+	if (pg_expr == nullptr || bound_expr == nullptr ||
+		bound_expr->type != yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		return nullptr;
+	}
+	const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(bound_expr);
+	if (fn->bound_fn.provider != yaap::core::FunctionProviderKind::HOST_ADAPTER)
+		return nullptr;
+	for (const auto &ch : fn->children)
+	{
+		if (!ch || ch->type != yaap::ExpressionType::BOUND_CONSTANT)
+			return nullptr;
+		const auto *c = static_cast<const yaap::BoundConstantExpression *>(ch.get());
+		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+			return nullptr;
+	}
+	if (!PgArgListIsAllConsts(pg_args))
+		return nullptr;
+	const char provol = InvokePgKernelCall([&]() {
+		return func_volatile(static_cast<Oid>(func_oid));
+	});
+	if (provol != PROVOLATILE_IMMUTABLE)
+		return nullptr;
+
+	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
+	volatile bool eval_ok = false;
+	volatile bool fits_128 = true;
+	volatile bool got_const = false;
+	volatile Oid out_type = InvalidOid;
+	volatile int32 out_typmod = -1;
+	volatile Oid out_coll = InvalidOid;
+	volatile Datum out_datum = static_cast<Datum>(0);
+	volatile bool out_isnull = false;
+	volatile bool out_byval = true;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	MemoryContext volatile tmp_mcxt = nullptr;
+	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
+	ResourceOwner volatile tmp_resowner = nullptr;
+	ErrorData *volatile rethrow_edata = nullptr;
+	::Node *volatile raw_expr = pg_expr;
+	PG_TRY();
+	{
+		tmp_mcxt = AllocSetContextCreate(
+			saved_mcxt, "yaap_const_host_fold", ALLOCSET_SMALL_SIZES);
+		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_host_fold");
+		CurrentResourceOwner = tmp_resowner;
+		MemoryContextSwitchTo(tmp_mcxt);
+		bool local_fits = true;
+		::Node *folded = FoldAndVerifyConstNodeBottomUp(raw_expr, allow_scale_round, local_fits);
+		fits_128 = local_fits;
+		if (local_fits && folded != nullptr && IsA(folded, Const))
+		{
+			const Const *con = reinterpret_cast<const Const *>(folded);
+			MemoryContextSwitchTo(saved_mcxt);
+			out_type = con->consttype;
+			out_typmod = con->consttypmod;
+			out_coll = con->constcollid;
+			out_isnull = con->constisnull;
+			out_byval = con->constbyval;
+			out_datum = (!con->constisnull && !con->constbyval)
+				? datumCopy(con->constvalue, con->constbyval, con->constlen)
+				: con->constvalue;
+			got_const = true;
+		}
+		MemoryContextSwitchTo(saved_mcxt);
+		CurrentResourceOwner = saved_resowner;
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+		ResourceOwnerDelete(tmp_resowner);
+		tmp_resowner = nullptr;
+		MemoryContextDelete(tmp_mcxt);
+		tmp_mcxt = nullptr;
+		eval_ok = true;
+	}
+	PG_CATCH();
+	{
+		const int errcode_val = geterrcode();
+		if (errcode_val == ERRCODE_QUERY_CANCELED ||
+			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
+			errcode_val == ERRCODE_OUT_OF_MEMORY)
+		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			rethrow_edata = CopyErrorData();
+		}
+		CurrentResourceOwner = saved_resowner;
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		if (tmp_resowner != nullptr)
+		{
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+			ResourceOwnerDelete(tmp_resowner);
+			tmp_resowner = nullptr;
+		}
+		if (tmp_mcxt != nullptr)
+		{
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
+		eval_ok = false;
+	}
+	PG_END_TRY();
+	if (rethrow_edata != nullptr)
+		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
+
+	out_evaluated = true;
+	if (!eval_ok)
+	{
+		throw yaap::UnsupportedQueryException(
+			"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
+	}
+	if (!fits_128)
+	{
+		throw yaap::UnsupportedQueryException(
+			"Constant NUMERIC expression result exceeds 128-bit fixed-point capacity");
+	}
+	if (!got_const)
+		return nullptr;
+
+	struct DatumCopyGuard {
+		Datum d;
+		bool need_free;
+		~DatumCopyGuard()
+		{
+			if (need_free && DatumGetPointer(d) != nullptr)
+				InvokePgKernelCall([ptr = DatumGetPointer(d)]() { pfree(ptr); });
+		}
+	} datum_guard{out_datum, !out_isnull && !out_byval};
+
+	yaap::core::Value val;
+	if (!yaap::postgres::PgEdgeCodec::DatumToValue(
+			out_type,
+			out_typmod,
+			out_coll,
+			out_datum,
+			out_isnull,
+			type_registry,
+			&type_registry,
+			val,
+			nullptr))
+	{
+		return nullptr;
+	}
+
+	const LogicalType &target_lt = bound_expr->return_type;
+	if (target_lt.IsValid())
+	{
+		if (val.type().id == LogicalTypeId::DECIMAL && target_lt.id == LogicalTypeId::DECIMAL)
+		{
+			if (target_lt.IsUnconstrainedDecimal())
+			{
+				LogicalType lt = val.type();
+				lt.flags |= yaap::core::kFlagUnconstrainedDecimal;
+				val.SetType(lt);
+				return std::make_unique<yaap::BoundConstantExpression>(std::move(val));
+			}
+			return CastOrAdoptType(
+				std::make_unique<yaap::BoundConstantExpression>(std::move(val)),
+				target_lt,
+				type_registry);
+		}
+		if (val.type().id == target_lt.id &&
+			val.type().StoragePhysicalType() == target_lt.StoragePhysicalType() &&
+			val.type().TrimsTrailingSpaces() == target_lt.TrimsTrailingSpaces())
+		{
+			val.SetType(target_lt);
+			return std::make_unique<yaap::BoundConstantExpression>(std::move(val));
+		}
+		return CastOrAdoptType(
+			std::make_unique<yaap::BoundConstantExpression>(std::move(val)),
+			target_lt,
+			type_registry);
+	}
+	return std::make_unique<yaap::BoundConstantExpression>(std::move(val));
+}
+
 std::unique_ptr<yaap::BoundConstantExpression>
 QueryBinder::BindConstDatum(uint32_t type_oid,
 							int32_t typmod,
@@ -1841,8 +2038,26 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			bound_func_expr->type == yaap::ExpressionType::BOUND_FUNCTION &&
 			static_cast<const yaap::BoundFunctionExpression *>(bound_func_expr.get())->bound_fn.provider ==
 				yaap::core::FunctionProviderKind::HOST_ADAPTER;
-		VerifyImmutableConstNumericFits128Bit(
-			pg_expr, func->funcid, func->funcresulttype, effective_args, is_host_adapter);
+		bool host_const_evaluated = false;
+		if (is_host_adapter)
+		{
+			if (auto folded = TryFoldImmutableHostConstToExpr(
+					pg_expr, func->funcid, effective_args, bound_func_expr.get(), type_registry_, host_const_evaluated))
+			{
+				return folded;
+			}
+			if (host_const_evaluated)
+			{
+				std::vector<const ::Node *> subtree_nodes;
+				CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
+				verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
+			}
+		}
+		if (!host_const_evaluated)
+		{
+			VerifyImmutableConstNumericFits128Bit(
+				pg_expr, func->funcid, func->funcresulttype, effective_args, is_host_adapter);
+		}
 		return bound_func_expr;
 	}
 
@@ -1951,8 +2166,26 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			bound_op_expr->type == yaap::ExpressionType::BOUND_FUNCTION &&
 			static_cast<const yaap::BoundFunctionExpression *>(bound_op_expr.get())->bound_fn.provider ==
 				yaap::core::FunctionProviderKind::HOST_ADAPTER;
-		VerifyImmutableConstNumericFits128Bit(
-			pg_expr, op->opfuncid, op->opresulttype, op->args, is_host_adapter);
+		bool host_const_evaluated = false;
+		if (is_host_adapter)
+		{
+			if (auto folded = TryFoldImmutableHostConstToExpr(
+					pg_expr, op->opfuncid, op->args, bound_op_expr.get(), type_registry_, host_const_evaluated))
+			{
+				return folded;
+			}
+			if (host_const_evaluated)
+			{
+				std::vector<const ::Node *> subtree_nodes;
+				CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
+				verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
+			}
+		}
+		if (!host_const_evaluated)
+		{
+			VerifyImmutableConstNumericFits128Bit(
+				pg_expr, op->opfuncid, op->opresulttype, op->args, is_host_adapter);
+		}
 		return bound_op_expr;
 	}
 
@@ -2068,13 +2301,84 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				throw yaap::UnsupportedQueryException("Unsupported BoolExpr operator");
 		}
 		auto bool_expr = std::make_unique<yaap::BoundConjunctionExpression>(kind);
-		ListCell *lc;
-		foreach(lc, b->args)
+		if (kind == yaap::ConjunctionKind::AND || kind == yaap::ConjunctionKind::OR)
 		{
-			auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
-			if (!ch)
-				throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
-			bool_expr->children.push_back(std::move(ch));
+			const bool is_or = (kind == yaap::ConjunctionKind::OR);
+			std::vector<::Node *> raw_args;
+			std::vector<bool> arg_has_sublink;
+			bool any_sublink = false;
+			ListCell *lc;
+			foreach(lc, b->args)
+			{
+				::Node *an = static_cast<::Node *>(lfirst(lc));
+				raw_args.push_back(an);
+				const bool has_sl = InvokePgKernelCall([an]() {
+					return ContainsPgSubLinkOnlyWalker(an, nullptr);
+				});
+				arg_has_sublink.push_back(has_sl);
+				if (has_sl)
+					any_sublink = true;
+			}
+			std::vector<std::unique_ptr<yaap::Expression>> slots(raw_args.size());
+			if (any_sublink)
+			{
+				for (size_t i = 0; i < raw_args.size(); ++i)
+				{
+					if (arg_has_sublink[i])
+						continue;
+					slots[i] = BindExpression(raw_args[i]);
+					if (!slots[i])
+						throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
+					bool cn = false, cv = false;
+					if (TryEvalStaticBool3Val(slots[i].get(), cn, cv) && !cn && cv == is_or)
+					{
+						bool other_volatile = false;
+						for (size_t j = 0; j < raw_args.size(); ++j)
+						{
+							if (j != i &&
+								InvokePgKernelCall([n = raw_args[j]]() {
+									return contain_volatile_functions(n);
+								}))
+							{
+								other_volatile = true;
+								break;
+							}
+						}
+						if (!other_volatile)
+							return MakeTypedBoolConst(is_or);
+					}
+				}
+			}
+			bool_expr->children.reserve(raw_args.size());
+			for (size_t i = 0; i < raw_args.size(); ++i)
+			{
+				if (!slots[i])
+				{
+					slots[i] = BindExpression(raw_args[i]);
+					if (!slots[i])
+						throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
+				}
+				bool_expr->children.push_back(std::move(slots[i]));
+			}
+		}
+		else
+		{
+			ListCell *lc;
+			foreach(lc, b->args)
+			{
+				auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
+				if (!ch)
+					throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
+				bool_expr->children.push_back(std::move(ch));
+			}
+		}
+		bool cn = false, cv = false;
+		if (TryEvalStaticBool3Val(bool_expr.get(), cn, cv))
+		{
+			return cn
+				? std::make_unique<yaap::BoundConstantExpression>(
+					  yaap::core::Value::Null(LogicalType::Boolean()))
+				: MakeTypedBoolConst(cv);
 		}
 		return bool_expr;
 	}
@@ -2381,6 +2685,15 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto child_expr = BindExpression(reinterpret_cast<::Node *>(test->arg));
 		if (!child_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind NullTest operand");
+		if (child_expr->type == yaap::ExpressionType::BOUND_CONSTANT)
+		{
+			const auto *c = static_cast<const yaap::BoundConstantExpression *>(child_expr.get());
+			if (c->IsNull() || !(c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0))
+			{
+				const bool want_not_null = (test->nulltesttype != IS_NULL);
+				return MakeTypedBoolConst(c->IsNull() ? !want_not_null : want_not_null);
+			}
+		}
 		return MakeNullCheckExpr(test->nulltesttype != IS_NULL, std::move(child_expr));
 	}
 

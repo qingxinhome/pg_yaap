@@ -41,6 +41,12 @@ JoinShape CaptureJoinShape(LogicalOperator* plan) {
 }
 
 bool JoinShapeChanged(const JoinShape& before, LogicalOperator* after) {
+    if (!after ||
+        (after->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+         after->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN &&
+         after->type != LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+        return true;
+    }
     auto current = CaptureJoinShape(after);
     return before.type != current.type ||
            before.join_type != current.join_type ||

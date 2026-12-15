@@ -261,6 +261,121 @@ void SimplifyExistsStyleMarkJoinFilter(std::unique_ptr<LogicalOperator>& join_pl
     ConvertMarkJoinToSemiOrAnti(join_plan, marker_polarity.value());
 }
 
+bool IsUnreferencedMarkSubtreeSafeToPrune(const LogicalOperator* op,
+                                          const std::set<size_t>& owned_outer_tables) {
+    if (!op) {
+        return true;
+    }
+    auto all_safe = [](const std::vector<std::unique_ptr<Expression>>& exprs) {
+        for (const auto& e : exprs) {
+            if (!core::IsGuaranteedNonThrowingExpr(
+                    e.get(), /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto non_neg_const_or_null = [](const Expression* e) {
+        if (!e || core::IsNullLimitConstantExpr(e)) {
+            return true;
+        }
+        if (!core::IsGuaranteedNonThrowingExpr(
+                e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false)) {
+            return false;
+        }
+        uint64_t parsed = 0;
+        return core::TryParseLimitConstantUInt64(e, parsed);
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            if (!all_safe(static_cast<const LogicalGet*>(op)->filters)) return false;
+            break;
+        case LogicalOperatorType::LOGICAL_FILTER:
+            if (!all_safe(static_cast<const LogicalFilter*>(op)->expressions)) return false;
+            break;
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            if (!all_safe(static_cast<const LogicalProjection*>(op)->expressions)) return false;
+            break;
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            const auto* agg = static_cast<const LogicalAggregate*>(op);
+            if (!all_safe(agg->groups) || !all_safe(agg->expressions)) return false;
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_ORDER:
+            for (const auto& o : static_cast<const LogicalOrder*>(op)->orders) {
+                if (!core::IsGuaranteedNonThrowingExpr(
+                        o.expression.get(), /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false)) {
+                    return false;
+                }
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            if (!all_safe(static_cast<const LogicalDistinct*>(op)->expressions)) return false;
+            break;
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto* lim = static_cast<const LogicalLimit*>(op);
+            if (!non_neg_const_or_null(lim->limit_count.get()) ||
+                !non_neg_const_or_null(lim->limit_offset.get())) {
+                return false;
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_DELIM_GET: {
+            const auto* dg = static_cast<const LogicalDelimGet*>(op);
+            for (const auto& cb : dg->outer_bindings) {
+                if (owned_outer_tables.find(cb.table_index.index) == owned_outer_tables.end()) {
+                    return false;
+                }
+            }
+            for (const auto& cb : dg->correlated_columns) {
+                if (owned_outer_tables.find(cb.table_index.index) == owned_outer_tables.end()) {
+                    return false;
+                }
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (j->join_type == JOIN_SINGLE || !all_safe(j->conditions)) {
+                return false;
+            }
+            std::set<size_t> child_owned = owned_outer_tables;
+            if (op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
+                !op->children.empty() && op->children[0]) {
+                CollectOutputTables(op->children[0].get(), child_owned);
+            }
+            for (size_t i = 0; i < op->children.size(); ++i) {
+                if (!IsUnreferencedMarkSubtreeSafeToPrune(
+                        op->children[i].get(), i == 1 ? child_owned : owned_outer_tables)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES:
+            for (const auto& row : static_cast<const LogicalValues*>(op)->rows) {
+                if (!all_safe(row)) {
+                    return false;
+                }
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_DUMMY:
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+        case LogicalOperatorType::LOGICAL_CTE_REF:
+            break;
+        default:
+            return false;
+    }
+    for (const auto& ch : op->children) {
+        if (!IsUnreferencedMarkSubtreeSafeToPrune(ch.get(), owned_outer_tables)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void SimplifyExistsStyleMarkJoin(std::unique_ptr<LogicalOperator>& plan) {
     if (!IsExistsStyleMarkJoinCandidate(plan.get())) {
         return;
@@ -271,6 +386,37 @@ void SimplifyExistsStyleMarkJoin(std::unique_ptr<LogicalOperator>& plan) {
     std::set<size_t> right_tables;
     CollectOutputTables(plan->children[0].get(), left_tables);
     CollectOutputTables(plan->children[1].get(), right_tables);
+
+    /*
+     * A non-inverted JOIN_MARK produces a left-preserving boolean marker column
+     * (EXISTS / IN expression value) and never filters LHS rows unless an
+     * ancestor LogicalFilter consumes mark_index via SimplifyExistsStyleMarkJoinFilter.
+     * Reaching here with convert_mark_to_semi == true means DisableMarkJoinConversionForConsumedMarkers
+     * proved mark_index has zero remaining references anywhere above this join
+     * (e.g. `A OR (A AND EXISTS (...))` factored to `A`), so eliminate the dead
+     * marker join when non-throwing rather than converting it into JOIN_SEMI.
+     */
+    if (!join->invert_result) {
+        bool conds_safe = true;
+        for (const auto& condition : join->conditions) {
+            if (!core::IsGuaranteedNonThrowingExpr(
+                    condition.get(), /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false)) {
+                conds_safe = false;
+                break;
+            }
+        }
+        const std::set<size_t> owned_outer =
+            (plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) ? left_tables : std::set<size_t>{};
+        if (conds_safe &&
+            plan->children[0] != nullptr &&
+            IsUnreferencedMarkSubtreeSafeToPrune(plan->children[1].get(), owned_outer)) {
+            plan = std::move(plan->children[0]);
+            return;
+        }
+        join->convert_mark_to_semi = false;
+        return;
+    }
+
     for (auto& condition : join->conditions) {
         std::set<size_t> referenced_tables;
         CollectReferencedTables(condition.get(), referenced_tables);

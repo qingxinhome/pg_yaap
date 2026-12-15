@@ -4,6 +4,7 @@
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_type_d.h"
@@ -70,6 +71,7 @@ pg_yaap_forced_jit_flags(void)
 
 static int pg_yaap_utility_nesting = 0;
 static int pg_yaap_explain_nesting = -1;
+static int pg_yaap_executor_nesting = 0;
 
 static PlannedStmt *pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS);
 static void pg_yaap_ExplainOneQuery(Query *query,
@@ -1752,7 +1754,7 @@ pg_yaap_planner_hook(PG_YAAP_PLANNER_HOOK_PARAMS)
 	void *optimizer_bundle = NULL;
 	PG_YAAP_PLANNER_HOOK_UNUSED();
 
-	if (IsParallelWorker())
+	if (IsParallelWorker() || IsInParallelMode() || pg_yaap_executor_nesting > 0)
 	{
 		if (prev_planner_hook)
 			return PG_YAAP_CALL_PLANNER(prev_planner_hook, parse, query_string, cursorOptions, boundParams);
@@ -1870,7 +1872,7 @@ pg_yaap_ExplainOneQuery(Query *query,
 {
 	void *optimizer_bundle = NULL;
 
-	if (IsParallelWorker())
+	if (IsParallelWorker() || IsInParallelMode() || pg_yaap_executor_nesting > 0)
 	{
 		if (prev_ExplainOneQuery)
 			prev_ExplainOneQuery(query, cursorOptions, into, es, queryString, params, queryEnv);
@@ -2305,22 +2307,11 @@ yaap_receiver_shutdown(DestReceiver *dest)
 }
 
 static void
-pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+pg_yaap_ExecutorRun_inner(QueryDesc *queryDesc,
+						  PgYaapQueryState *state,
+						  ScanDirection direction,
+						  uint64 count)
 {
-	PgYaapQueryState *state = pg_yaap_lookup_state(queryDesc);
-
-	if (IsParallelWorker())
-	{
-		if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count);
-		else
-			standard_ExecutorRun(queryDesc, direction, count);
-		return;
-	}
-
-	if (state != NULL && direction != ForwardScanDirection && direction != NoMovementScanDirection)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("pg_yaap: only forward scan direction is supported")));
-
 	if (state != NULL)
 	{
 		DestReceiver *original = queryDesc->dest;
@@ -2467,6 +2458,80 @@ pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 		prev_ExecutorRun(queryDesc, direction, count);
 	else
 		standard_ExecutorRun(queryDesc, direction, count);
+}
+
+static bool
+pg_yaap_is_bare_result_driver_plan(const PlannedStmt *pstmt)
+{
+	ListCell   *lc;
+
+	if (pstmt == NULL ||
+		pstmt->commandType != CMD_SELECT ||
+		pstmt->planTree == NULL ||
+		!IsA(pstmt->planTree, Result) ||
+		pstmt->planTree->lefttree != NULL ||
+		pstmt->planTree->righttree != NULL ||
+		pstmt->planTree->initPlan != NIL ||
+		pstmt->subplans != NIL)
+		return false;
+
+	foreach(lc, pstmt->rtable)
+	{
+		const RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte != NULL && rte->rtekind != RTE_RESULT)
+			return false;
+	}
+	return true;
+}
+
+static void
+pg_yaap_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+{
+	PgYaapQueryState *state = pg_yaap_lookup_state(queryDesc);
+	volatile bool block_nested_yaap;
+
+	if (IsParallelWorker())
+	{
+		if (prev_ExecutorRun)
+			prev_ExecutorRun(queryDesc, direction, count);
+		else
+			standard_ExecutorRun(queryDesc, direction, count);
+		return;
+	}
+
+	if (state != NULL && direction != ForwardScanDirection && direction != NoMovementScanDirection)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("pg_yaap: only forward scan direction is supported")));
+
+	/*
+	 * Block recursive pg_yaap planner/EXPLAIN takeover while an active YAAP
+	 * query or any table-scanning / subplan-bearing PostgreSQL query is
+	 * executing (e.g. per-row SQL functions, pg_get_viewdef, or catalog view
+	 * helpers), while still allowing top-level table-free driver calls such as
+	 * `SELECT my_spi_procedure()` (a bare Result node whose rtable only holds
+	 * RTE_RESULT) to plan and execute inner OLAP SPI queries through pg_yaap.
+	 */
+	block_nested_yaap =
+		state != NULL ||
+		IsInParallelMode() ||
+		queryDesc == NULL ||
+		!pg_yaap_is_bare_result_driver_plan(queryDesc->plannedstmt);
+
+	if (block_nested_yaap)
+		pg_yaap_executor_nesting++;
+	PG_TRY();
+	{
+		pg_yaap_ExecutorRun_inner(queryDesc, state, direction, count);
+	}
+	PG_CATCH();
+	{
+		if (block_nested_yaap)
+			pg_yaap_executor_nesting--;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (block_nested_yaap)
+		pg_yaap_executor_nesting--;
 }
 
 static void

@@ -1623,6 +1623,8 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 		foreach(lc, window_clause->partitionClause)
 		{
 			auto *sgc = static_cast<SortGroupClause *>(lfirst(lc));
+			if (!OidIsValid(sgc->sortop))
+				throw yaap::UnsupportedQueryException("Window PARTITION BY column lacks sort operator");
 			auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
 			if (!tle)
 				throw yaap::UnsupportedQueryException("Window partition ref not found in targetList");
