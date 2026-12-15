@@ -2517,6 +2517,13 @@ TestSqlsmithBugfixRegressions()
 static void
 TestSqlsmithArchitecturalRemediation20261214()
 {
+	static_assert(yaap::core::ComputeVarianceDecimalScale(0, 0, false) == 16,
+				  "integer variance keeps 16 fractional digits");
+	static_assert(yaap::core::ComputeVarianceDecimalScale(10, 2, true) == 16,
+				  "DECIMAL(10,2) variance keeps 16 fractional digits (2*8 + 16 <= 37)");
+	static_assert(yaap::core::ComputeVarianceDecimalScale(18, 3, true) == 7,
+				  "DECIMAL(18,3) variance clamps scale to 7 so 2*15 + 7 == 37 fits 128-bit bank");
+
 	const FunctionRegistry &freg = FunctionRegistry::Instance();
 
 	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {

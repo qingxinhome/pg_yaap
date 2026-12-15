@@ -2641,11 +2641,13 @@ ANALYZE arch_rj_build;
     # 2. PlanCapabilityValidator 128-bit statistical aggregate boundary & unbounded NUMERIC exp/factorial fallback.
     checked_sql(f"""
 SET search_path TO {SCHEMA}, public;
-CREATE TABLE arch_num_boundary (id int, big_d numeric(30, 4), small_d numeric(8, 2));
+CREATE TABLE arch_num_boundary (id int, big_d numeric(30, 4), small_d numeric(8, 2), ext_d18 numeric(18, 3));
 INSERT INTO arch_num_boundary VALUES
-  (1, 100000000000000000000.1234, 12.50),
-  (2, 200000000000000000000.5678, 25.00),
-  (3, 300000000000000000000.9012, 37.50);
+  (1, 100000000000000000000.1234, 12.50, -999999999999999.999),
+  (2, 200000000000000000000.5678, 25.00,  999999999999999.999),
+  (3, 300000000000000000000.9012, 37.50,                0.000),
+  (4, 100000000000000000000.1234, 12.50,               -0.001),
+  (5, 200000000000000000000.5678, 25.00,              123.456);
 ANALYZE arch_num_boundary;
 """)
     assert_parity(
@@ -2656,7 +2658,12 @@ ANALYZE arch_num_boundary;
     )
     assert_parity(
         'arch20261214_var_pop_fits_128bit_stays_yaap',
-        'SELECT round(var_pop(small_d), 6), round(stddev_samp(small_d), 6) FROM arch_num_boundary;',
+        'SELECT round(var_pop(small_d), 6), round(stddev_samp(small_d), 6), '
+        '(var_pop(ext_d18) > 399990000000000000000000000000::numeric AND '
+        ' var_pop(ext_d18) < 400010000000000000000000000000::numeric), '
+        '(var_samp(ext_d18) FILTER (WHERE id <= 2) > 1999900000000000000000000000000::numeric AND '
+        ' var_samp(ext_d18) FILTER (WHERE id <= 2) < 2000100000000000000000000000000::numeric) '
+        'FROM arch_num_boundary;',
         expect_yaap=True,
     )
     assert_parity(

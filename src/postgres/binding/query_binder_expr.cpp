@@ -1475,10 +1475,11 @@ void
 QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 												   uint32_t func_oid,
 												   uint32_t result_type_oid,
-												   const ::List *args)
+												   const ::List *args,
+												   bool delegate_eval_error)
 {
-	(void) result_type_oid;
 	if (pg_expr == nullptr ||
+		(!delegate_eval_error && static_cast<Oid>(result_type_oid) != NUMERICOID) ||
 		verified_const_numeric_nodes_.count(pg_expr) > 0 ||
 		!PgArgListIsAllConsts(args))
 	{
@@ -1541,8 +1542,12 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 
 	if (!eval_ok)
 	{
-		throw yaap::UnsupportedQueryException(
-			"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
+		if (delegate_eval_error)
+		{
+			throw yaap::UnsupportedQueryException(
+				"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
+		}
+		return;
 	}
 	if (!fits_128)
 	{
@@ -1792,11 +1797,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			std::move(translated_args),
 			type_registry_,
 			static_cast<bool>(func->funcvariadic));
-		if (bound_func_expr && bound_func_expr->type != yaap::ExpressionType::BOUND_CAST)
-		{
-			VerifyImmutableConstNumericFits128Bit(
-				pg_expr, func->funcid, func->funcresulttype, effective_args);
-		}
+		const bool is_host_adapter =
+			bound_func_expr &&
+			bound_func_expr->type == yaap::ExpressionType::BOUND_FUNCTION &&
+			static_cast<const yaap::BoundFunctionExpression *>(bound_func_expr.get())->bound_fn.provider ==
+				yaap::core::FunctionProviderKind::HOST_ADAPTER;
+		VerifyImmutableConstNumericFits128Bit(
+			pg_expr, func->funcid, func->funcresulttype, effective_args, is_host_adapter);
 		return bound_func_expr;
 	}
 
@@ -1806,9 +1813,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (op->opretset)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning operator");
 		InvokePgKernelCall([&]() { set_opfuncid(op); });
-
-		VerifyImmutableConstNumericFits128Bit(
-			pg_expr, op->opfuncid, op->opresulttype, op->args);
 
 		const std::string op_name = LookupOpNameStr(op->opno);
 		std::vector<std::unique_ptr<yaap::Expression>> args;
@@ -1894,7 +1898,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		}
 
-		return FunctionBinder::BindOpExpr(
+		auto bound_op_expr = FunctionBinder::BindOpExpr(
 			op_name.c_str(),
 			static_cast<uint32_t>(op->opfuncid),
 			static_cast<uint32_t>(op->opresulttype),
@@ -1903,6 +1907,14 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			static_cast<uint32_t>(op->inputcollid),
 			std::move(args),
 			type_registry_);
+		const bool is_host_adapter =
+			bound_op_expr &&
+			bound_op_expr->type == yaap::ExpressionType::BOUND_FUNCTION &&
+			static_cast<const yaap::BoundFunctionExpression *>(bound_op_expr.get())->bound_fn.provider ==
+				yaap::core::FunctionProviderKind::HOST_ADAPTER;
+		VerifyImmutableConstNumericFits128Bit(
+			pg_expr, op->opfuncid, op->opresulttype, op->args, is_host_adapter);
+		return bound_op_expr;
 	}
 
 	if (IsA(pg_expr, DistinctExpr))
@@ -3023,9 +3035,13 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				const int in_prec = is_dec_in
 					? static_cast<int>(aggregate->children[0]->return_type.precision)
 					: 0;
-				const int8_t avg_scale = yaap::core::ComputeAvgDecimalScale(
-					in_prec, static_cast<int>(in_scale), is_dec_in);
-				aggregate->return_type = LogicalType::Decimal(38, avg_scale);
+				const int8_t stat_scale =
+					(aggregate->bound_agg.IsVarSamp() || aggregate->bound_agg.IsVarPop())
+						? yaap::core::ComputeVarianceDecimalScale(
+							  in_prec, static_cast<int>(in_scale), is_dec_in)
+						: yaap::core::ComputeAvgDecimalScale(
+							  in_prec, static_cast<int>(in_scale), is_dec_in);
+				aggregate->return_type = LogicalType::Decimal(38, stat_scale);
 			}
 			else if ((aggregate->bound_agg.IsMin() ||
 					  aggregate->bound_agg.IsMax() ||

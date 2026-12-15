@@ -70,7 +70,11 @@ private:
 	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(::Query *pg_query, ::Node *setop_node);
 	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
 	void VerifyImmutableConstNumericFits128Bit(
-		::Node *pg_expr, uint32_t func_oid, uint32_t result_type_oid, const ::List *args);
+		::Node *pg_expr,
+		uint32_t func_oid,
+		uint32_t result_type_oid,
+		const ::List *args,
+		bool delegate_eval_error);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);

@@ -1300,27 +1300,28 @@ ValidateHashAggregate(const yaap::PhysicalHashAggregate &agg, const TypeRegistry
 							  "' requires arbitrary-precision PostgreSQL scale under pg_yaap.numeric_mode = 'strict'");
 			if ((ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp() ||
 				 ba.bound_agg.IsStddevPop() || ba.bound_agg.IsStddevSamp()) &&
-				ba.return_type.id == LogicalTypeId::DECIMAL)
+				ba.return_type.id == LogicalTypeId::DECIMAL &&
+				ba.children[0]->return_type.id == LogicalTypeId::DECIMAL)
 			{
+				const auto &in_lt = ba.children[0]->return_type;
 				int in_int_digits = 0;
 				int in_scale = 0;
-				const bool have_bounds = InferTightDecimalBounds(ba.children[0].get(), in_int_digits, in_scale);
-				const auto &in_lt = ba.children[0]->return_type;
-				if (!have_bounds)
+				if (!InferTightDecimalBounds(ba.children[0].get(), in_int_digits, in_scale))
 				{
-					if (in_lt.id == LogicalTypeId::DECIMAL && !in_lt.IsUnconstrainedDecimal())
-						in_int_digits = std::max(0, static_cast<int>(in_lt.precision) - std::max<int>(0, in_lt.scale));
-					else
-						in_int_digits = 39;
+					in_int_digits = std::max(
+						0,
+						static_cast<int>(in_lt.precision) - std::max<int>(0, in_lt.scale));
 				}
-				const bool is_dec_in = (in_lt.id == LogicalTypeId::DECIMAL);
-				const int in_prec = is_dec_in ? static_cast<int>(in_lt.precision) : 0;
-				const int eff_in_scale = is_dec_in ? std::max<int>(0, in_lt.scale) : 0;
-				const int out_scale = std::max<int>(
-					std::max<int>(0, ba.return_type.scale),
-					static_cast<int>(yaap::core::ComputeAvgDecimalScale(in_prec, eff_in_scale, is_dec_in)));
-				const int factor = (ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp()) ? 2 : 1;
-				if (factor * in_int_digits + out_scale > 38)
+				const bool is_variance = (ba.bound_agg.IsVarPop() || ba.bound_agg.IsVarSamp());
+				const int in_prec = static_cast<int>(in_lt.precision);
+				const int eff_in_scale = std::max<int>(0, in_lt.scale);
+				const int computed_scale = is_variance
+					? static_cast<int>(yaap::core::ComputeVarianceDecimalScale(in_prec, eff_in_scale, true))
+					: static_cast<int>(yaap::core::ComputeAvgDecimalScale(in_prec, eff_in_scale, true));
+				const int out_scale = std::max<int>(std::max<int>(0, ba.return_type.scale), computed_scale);
+				const int factor = is_variance ? 2 : 1;
+				const int max_total_digits = is_variance ? 37 : 38;
+				if (factor * in_int_digits + out_scale > max_total_digits)
 					return Reject("DECIMAL variance/stddev aggregate '" + ba.function_name +
 								  "' magnitude can exceed 128-bit fixed-point capacity");
 			}
