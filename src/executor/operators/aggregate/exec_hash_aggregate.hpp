@@ -5,6 +5,7 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include <array>
 #include <unordered_set>
 
 #include "row_store/aggregate_hash_table.hpp"
@@ -96,6 +97,19 @@ public:
 	bool                 topn_can_record = true;
 	bool                 topn_seen_w0_seeded = false;
 	bool                 can_single_state_filtered_fast_path = false;
+
+	struct DirectShortStrSlot {
+		uint32_t part_idx = 0;
+		uint32_t row_idx = 0;
+	};
+	static constexpr uint32_t kDirectShortStrRadix = 258u; /* 0..255 1-byte, 256 empty, 257 NULL */
+	static constexpr uint8_t  kDirectShortStrMaxSlots = 64u;
+	static constexpr uint8_t  kDirectShortStrEmptySlot = 0xFFu;
+	bool                 direct_short_str_eligible = false;
+	bool                 direct_short_str_disabled = false;
+	uint8_t              direct_short_str_count = 0;
+	PgVector<uint8_t>    direct_code_to_slot;
+	std::array<DirectShortStrSlot, kDirectShortStrMaxSlots> direct_short_str_slots{};
 
 };
 

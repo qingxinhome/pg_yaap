@@ -1277,9 +1277,60 @@ RequiredHeapBytesForChunkRows(const TupleDataLayout *layout,
                               const uint16_t *row_indices,
                               uint16_t count)
 {
+	if (count == 0 || layout == nullptr || !TdcLayoutHasAnyString(layout))
+		return 0u;
+
 	uint64_t required = 0;
-	for (uint16_t i = 0; i < count; ++i)
-		required += TupleDataCollectionRequiredHeapBytesForChunkRow(layout, chunk, row_indices[i]);
+	auto accumulate_slot = [&](uint16_t slot) {
+		Assert(slot < kDataChunkMaxSlots);
+		const auto *vm = chunk.try_validity(slot);
+		const bool has_null = (vm != nullptr && vm->has_any_null(chunk.count));
+		if (!chunk.has_any_dictionary_on_slot(slot) && !chunk.is_constant(slot))
+		{
+			if (const auto *svs = chunk.try_string_col(slot); svs != nullptr)
+			{
+				if (!has_null)
+				{
+					for (uint16_t i = 0; i < count; ++i)
+						required += yaap::core::TdcStringRefHeapBytes(svs[row_indices[i]].len);
+				}
+				else
+				{
+					for (uint16_t i = 0; i < count; ++i)
+					{
+						const uint16_t r = row_indices[i];
+						if (!vm->row_is_null(r))
+							required += yaap::core::TdcStringRefHeapBytes(svs[r].len);
+					}
+				}
+				return;
+			}
+		}
+		for (uint16_t i = 0; i < count; ++i)
+		{
+			const uint16_t r = row_indices[i];
+			if (chunk.is_null(slot, r))
+				continue;
+			required += yaap::core::TdcStringRefHeapBytes(chunk.get_string_ref(slot, r).len);
+		}
+	};
+
+	for (uint16_t c = 0; c < layout->column_count; ++c)
+	{
+		const TdcColumnDesc &col = layout->columns[c];
+		if (col.kind == TdcColumnKind::STRING_REF)
+			accumulate_slot(col.src_col_idx);
+	}
+	if (TdcLayoutHasStringAgg(layout))
+	{
+		const TdcAggregateDesc *aggs = layout->aggregates();
+		for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+		{
+			const TdcAggregateDesc &agg = aggs[a];
+			if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
+				accumulate_slot(agg.src_col_idx);
+		}
+	}
 	return required > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(required);
 }
 
@@ -1300,6 +1351,31 @@ PartitionNeedsGrowForChunkBatch(const TupleDataLayout *layout,
 		return false;
 	return !TupleDataCollectionHasSpaceForAppend(tdc,
 		RequiredHeapBytesForChunkRows(layout, chunk, row_indices, count));
+}
+
+static inline bool
+IsLayoutDirectShortStringEligible(const TupleDataLayout *layout) noexcept
+{
+	if (layout == nullptr ||
+	    (layout->column_count != 1u && layout->column_count != 2u) ||
+	    layout->aggregate_count == 0u ||
+	    layout->aggregate_count > 32u)
+		return false;
+	for (uint16_t i = 0; i < layout->column_count; ++i)
+	{
+		const TdcColumnDesc &col = layout->columns[i];
+		if (col.kind != TdcColumnKind::STRING_REF ||
+		    (col.flags & (kTdcColFlagIsInterval | kTdcColFlagIsTimetz)) != 0 ||
+		    col.src_col_idx >= kDataChunkMaxSlots)
+			return false;
+	}
+	const TdcAggregateDesc *aggs = layout->aggregates();
+	for (uint16_t a = 0; a < layout->aggregate_count; ++a)
+	{
+		if (!CanSingleStateFastAccumulate(aggs[a]))
+			return false;
+	}
+	return true;
 }
 
 static bool
@@ -1818,10 +1894,12 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		state->segmented_writers.resize(state->partition_count);
 		bool any_bypass = false;
 		bool any_frozen = false;
+		bool any_segment_backed = false;
 		for (uint32_t p = 0; p < state->partition_count; ++p)
 		{
 			any_bypass |= state->local_partitions[p].bypass_local_aht;
 			any_frozen |= state->local_partitions[p].freeze_local_aht;
+			any_segment_backed |= state->local_partitions[p].segment_backed;
 		}
 		if (any_bypass || any_frozen)
 		{
@@ -1867,6 +1945,12 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			state->segmented_writers[part_idx].segment_count = 1;
 			state->segmented_writers[part_idx].row_count = part.segment_row_count;
 		}
+		state->direct_short_str_eligible =
+			!state->has_distinct_count &&
+			!state->local_aht_bypassed &&
+			!state->local_aht_frozen &&
+			!any_segment_backed &&
+			IsLayoutDirectShortStringEligible(state->layout);
 		return state;
 	}
 
@@ -1876,6 +1960,7 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		dsa_get_address(ctx.dsa, state->local_partitions_dp));
 	state->segmented_writers.resize(state->partition_count);
 
+	bool any_segment_backed = false;
 	for (uint32_t part_idx = 0; part_idx < state->partition_count; ++part_idx)
 	{
 		HashAggPartition &part = state->local_partitions[part_idx];
@@ -1887,6 +1972,7 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			TryInitSegmentBackedTdc(ctx, part, global.layout_dp, state->layout,
 									 state->partition_count, initial_local_partition_rows))
 		{
+			any_segment_backed = true;
 			AggregateHashTable *aht = nullptr;
 			AllocAhtForTdc(ctx, part.tdc_dp, initial_local_partition_rows,
 						   &part.aht_dp, &aht);
@@ -1922,6 +2008,12 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		AllocAhtForTdc(ctx, part.tdc_dp, initial_local_partition_rows, &part.aht_dp, &aht);
 	}
 	registry[slot] = state->local_partitions_dp;
+	state->direct_short_str_eligible =
+		!state->has_distinct_count &&
+		!state->local_aht_bypassed &&
+		!state->local_aht_frozen &&
+		!any_segment_backed &&
+		IsLayoutDirectShortStringEligible(state->layout);
 
 	return state;
 }
@@ -1992,6 +2084,75 @@ InsertNullDistinctGroupRows(ExecCtx &ctx,
 		PG_END_TRY();
 		LWLockRelease(&group_part.mutex);
 	}
+}
+
+static TupleDataCollection *
+EnsureLocalPartitionTdcCapacity(ExecCtx &ctx,
+                                HashAggGlobalSinkState &global,
+                                HashAggLocalSinkState &local,
+                                uint32_t part_idx,
+                                HashAggPartition &part,
+                                const TupleDataLayout *layout,
+                                dsa_pointer layout_dp,
+                                const PipelineChunk &chunk,
+                                const uint16_t *row_indices,
+                                uint16_t count,
+                                uint64_t local_flush_budget,
+                                bool track_aht_grow,
+                                bool clear_topn_on_flush,
+                                const char *missing_err_context)
+{
+	TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+	if (tdc == nullptr)
+		elog(ERROR, "pg_yaap: %s TDC missing", missing_err_context);
+
+	bool heap_computed = false;
+	uint32_t req_heap = 0u;
+	const bool check_heap = TdcLayoutHasAnyString(layout);
+	auto needs_grow = [&](const TupleDataCollection *cur_tdc) -> bool {
+		if (cur_tdc == nullptr)
+			return true;
+		const uint32_t rc = pg_atomic_read_u32(
+			const_cast<pg_atomic_uint32 *>(&cur_tdc->row_count));
+		if (static_cast<uint64_t>(rc) + count > cur_tdc->row_capacity)
+			return true;
+		if (!check_heap)
+			return false;
+		if (!heap_computed)
+		{
+			req_heap = RequiredHeapBytesForChunkRows(layout, chunk, row_indices, count);
+			heap_computed = true;
+		}
+		return !TupleDataCollectionHasSpaceForAppend(cur_tdc, req_heap);
+	};
+
+	if (!needs_grow(tdc))
+		return tdc;
+
+	if (check_heap && !heap_computed)
+	{
+		req_heap = RequiredHeapBytesForChunkRows(layout, chunk, row_indices, count);
+		heap_computed = true;
+	}
+	if (pg_atomic_read_u32(&tdc->row_count) > 0u &&
+		ProjectedLocalGrowBytes(layout, tdc, req_heap, count, track_aht_grow) > local_flush_budget)
+	{
+		if (clear_topn_on_flush)
+			local.topn_can_record = false;
+		FlushLocalPartitionToGlobal(ctx, global, local, part_idx, local_flush_budget);
+		tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+		if (tdc == nullptr)
+			elog(ERROR, "pg_yaap: %s TDC missing after flush", missing_err_context);
+	}
+
+	while (needs_grow(tdc))
+	{
+		GrowLocalTdc(ctx, layout, layout_dp, part, req_heap, count);
+		tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+		if (tdc == nullptr)
+			elog(ERROR, "pg_yaap: %s TDC missing after grow", missing_err_context);
+	}
+	return tdc;
 }
 
 static SinkResultType
@@ -2117,34 +2278,12 @@ SinkChunkDistinctLocal(ExecCtx &ctx, HashAggLocalSinkState &local,
 			continue;
 
 		HashAggPartition &part = local.local_partitions[part_idx];
-		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-		if (tdc == nullptr)
-			elog(ERROR, "pg_yaap: local distinct hash aggregate TDC missing");
-		if (PartitionNeedsGrowForChunkBatch(local.distinct_layout, tdc, in, part_rows, probe_count))
-		{
-			const uint32_t req_heap = RequiredHeapBytesForChunkRows(local.distinct_layout,
-				in, part_rows, probe_count);
-			if (pg_atomic_read_u32(&tdc->row_count) > 0 &&
-				ProjectedLocalGrowBytes(local.distinct_layout, tdc, req_heap, probe_count) > local_flush_budget)
-			{
-				FlushLocalPartitionToGlobal(ctx, global, local, part_idx, local_flush_budget);
-				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-				if (tdc == nullptr)
-					elog(ERROR, "pg_yaap: local distinct hash aggregate TDC missing after flush");
-			}
-		}
-		while (PartitionNeedsGrowForChunkBatch(local.distinct_layout, tdc, in, part_rows, probe_count))
-		{
-			GrowLocalTdc(ctx,
-				local.distinct_layout,
-				local.distinct_layout_dp,
-				part,
-				RequiredHeapBytesForChunkRows(local.distinct_layout, in, part_rows, probe_count),
-				probe_count);
-			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-			if (tdc == nullptr)
-				elog(ERROR, "pg_yaap: local distinct hash aggregate TDC missing after grow");
-		}
+		TupleDataCollection *tdc = EnsureLocalPartitionTdcCapacity(
+			ctx, global, local, part_idx, part,
+			local.distinct_layout, local.distinct_layout_dp,
+			in, part_rows, probe_count,
+			local_flush_budget, true, false,
+			"local distinct hash aggregate");
 		AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
 		for (uint16_t i = 0; i < probe_count; ++i)
 		{
@@ -3151,36 +3290,12 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 			}
 			continue;
 		}
-		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-		if (tdc == nullptr)
-			elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
-		if (PartitionNeedsGrowForChunkBatch(local.layout, tdc, in, part_rows, probe_count))
-		{
-			const uint32_t req_heap = RequiredHeapBytesForChunkRows(local.layout,
-				in, part_rows, probe_count);
-			if (pg_atomic_read_u32(&tdc->row_count) > 0 &&
-				ProjectedLocalGrowBytes(local.layout, tdc, req_heap, probe_count,
-					!part.bypass_local_aht) > local_flush_budget)
-			{
-				local.topn_can_record = false;
-				FlushLocalPartitionToGlobal(ctx, global, local, part_idx, local_flush_budget);
-				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-				if (tdc == nullptr)
-					elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after flush");
-			}
-		}
-		while (PartitionNeedsGrowForChunkBatch(local.layout, tdc, in, part_rows, probe_count))
-		{
-			GrowLocalTdc(ctx,
-				local.layout,
-				local.layout_dp,
-				part,
-				RequiredHeapBytesForChunkRows(local.layout, in, part_rows, probe_count),
-				probe_count);
-			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-			if (tdc == nullptr)
-				elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after grow");
-		}
+		TupleDataCollection *tdc = EnsureLocalPartitionTdcCapacity(
+			ctx, global, local, part_idx, part,
+			local.layout, local.layout_dp,
+			in, part_rows, probe_count,
+			local_flush_budget, !part.bypass_local_aht, true,
+			"local hash aggregate partition");
 		AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
 		for (uint16_t i = 0; i < probe_count; ++i)
 		{
@@ -3244,6 +3359,263 @@ SinkChunkPreAggInt(ExecCtx &ctx,
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
+static bool
+TrySinkChunkDirectShortString(ExecCtx &ctx,
+                              HashAggLocalSinkState &local,
+                              PipelineChunk &in)
+{
+	if (local.local_aht_bypassed ||
+	    local.local_aht_frozen ||
+	    DecimalAggInputMayHaveSpecial(local.layout, in))
+		return false;
+
+	const uint16_t logical_n = in.logical_count();
+	if (logical_n == 0u)
+		return true;
+
+	const uint16_t col_count = local.layout->column_count;
+	const TdcColumnDesc &col0 = local.layout->columns[0];
+	const uint16_t slot0 = col0.src_col_idx;
+	if (in.has_any_dictionary_on_slot(slot0) || in.is_constant(slot0))
+		return false;
+	const yaap::core::YaapStringView *const sv0 = in.try_string_col(slot0);
+	if (sv0 == nullptr)
+		return false;
+
+	uint16_t slot1 = UINT16_MAX;
+	bool trim1 = false;
+	const yaap::core::YaapStringView *sv1 = nullptr;
+	if (col_count == 2u)
+	{
+		const TdcColumnDesc &col1 = local.layout->columns[1];
+		slot1 = col1.src_col_idx;
+		if (in.has_any_dictionary_on_slot(slot1) || in.is_constant(slot1))
+			return false;
+		sv1 = in.try_string_col(slot1);
+		if (sv1 == nullptr)
+			return false;
+		trim1 = (col1.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
+	}
+	const bool trim0 = (col0.flags & kTdcColFlagTrimsTrailingSpaces) != 0;
+
+	const bool check_nulls = (local.layout->validity_width > 0);
+	const auto *vm0 = check_nulls ? in.try_validity(slot0) : nullptr;
+	const bool has_null0 = (vm0 != nullptr && vm0->has_any_null(in.count));
+	const auto *vm1 = (check_nulls && col_count == 2u) ? in.try_validity(slot1) : nullptr;
+	const bool has_null1 = (vm1 != nullptr && vm1->has_any_null(in.count));
+
+	auto disable_fast_path = [&]() {
+		local.direct_short_str_disabled = true;
+		PgVector<uint8_t> empty(local.direct_code_to_slot.get_allocator());
+		local.direct_code_to_slot.swap(empty);
+	};
+
+	auto encode_str = [](const yaap::core::YaapStringView &sv,
+	                     bool trim,
+	                     uint32_t &out_code) noexcept -> bool {
+		const uint32_t raw_len = sv.len;
+		if (likely(raw_len == 1u))
+		{
+			const uint8_t b = static_cast<uint8_t>(sv.prefix[0]);
+			out_code = (trim && b == static_cast<uint8_t>(' '))
+				? 256u
+				: static_cast<uint32_t>(b);
+			return true;
+		}
+		if (raw_len == 0u)
+		{
+			out_code = 256u;
+			return true;
+		}
+		uint32_t len = raw_len;
+		const char *ptr = sv.data();
+		if (trim && ptr != nullptr)
+		{
+			while (len > 0u && ptr[len - 1u] == ' ')
+				--len;
+		}
+		if (len == 0u)
+		{
+			out_code = 256u;
+			return true;
+		}
+		if (len == 1u && ptr != nullptr)
+		{
+			out_code = static_cast<uint32_t>(static_cast<uint8_t>(ptr[0]));
+			return true;
+		}
+		return false;
+	};
+
+	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> keys;
+	if (!in.has_selection && col_count == 2u && !has_null0 && !has_null1)
+	{
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			uint32_t c0 = 0u;
+			uint32_t c1 = 0u;
+			if (unlikely(!encode_str(sv0[s], trim0, c0) ||
+			             !encode_str(sv1[s], trim1, c1)))
+			{
+				disable_fast_path();
+				return false;
+			}
+			keys[s] = c0 * HashAggLocalSinkState::kDirectShortStrRadix + c1;
+		}
+	}
+	else if (!in.has_selection && col_count == 1u && !has_null0)
+	{
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			uint32_t c0 = 0u;
+			if (unlikely(!encode_str(sv0[s], trim0, c0)))
+			{
+				disable_fast_path();
+				return false;
+			}
+			keys[s] = c0;
+		}
+	}
+	else
+	{
+		for (uint16_t s = 0; s < logical_n; ++s)
+		{
+			const uint16_t row_idx = in.physical_row(s);
+			uint32_t c0 = 257u;
+			if (!(has_null0 && vm0->row_is_null(row_idx)))
+			{
+				if (unlikely(!encode_str(sv0[row_idx], trim0, c0)))
+				{
+					disable_fast_path();
+					return false;
+				}
+			}
+			if (col_count == 1u)
+			{
+				keys[s] = c0;
+				continue;
+			}
+			uint32_t c1 = 257u;
+			if (!(has_null1 && vm1->row_is_null(row_idx)))
+			{
+				if (unlikely(!encode_str(sv1[row_idx], trim1, c1)))
+				{
+					disable_fast_path();
+					return false;
+				}
+			}
+			keys[s] = c0 * HashAggLocalSinkState::kDirectShortStrRadix + c1;
+		}
+	}
+
+	if (local.direct_code_to_slot.empty())
+	{
+		const size_t table_size = (col_count == 1u)
+			? static_cast<size_t>(HashAggLocalSinkState::kDirectShortStrRadix)
+			: static_cast<size_t>(HashAggLocalSinkState::kDirectShortStrRadix) *
+			  static_cast<size_t>(HashAggLocalSinkState::kDirectShortStrRadix);
+		local.direct_code_to_slot.assign(
+			table_size, HashAggLocalSinkState::kDirectShortStrEmptySlot);
+	}
+
+	const uint64_t local_flush_budget =
+		LocalPartitionFlushBudgetBytes(ctx, local.partition_count);
+	uint8_t *__restrict code_to_slot = local.direct_code_to_slot.data();
+	std::array<uint32_t, PIPELINE_DEFAULT_CHUNK_SIZE> slot_ids;
+	for (uint16_t s = 0; s < logical_n; ++s)
+	{
+		const uint32_t key = keys[s];
+		uint8_t slot = code_to_slot[key];
+		if (unlikely(slot == HashAggLocalSinkState::kDirectShortStrEmptySlot))
+		{
+			if (local.direct_short_str_count >= HashAggLocalSinkState::kDirectShortStrMaxSlots)
+			{
+				disable_fast_path();
+				return false;
+			}
+			const uint16_t row_idx = in.physical_row(s);
+			const uint64_t h = HashGroup(local.layout, in, row_idx);
+			const uint32_t part_idx =
+				static_cast<uint32_t>(h >> local.partition_shift) & local.partition_mask;
+			HashAggPartition &part = local.local_partitions[part_idx];
+			if (part.segment_backed || part.bypass_local_aht || part.freeze_local_aht)
+			{
+				disable_fast_path();
+				return false;
+			}
+			TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+			if (tdc == nullptr)
+				elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
+
+			const uint32_t rc = pg_atomic_read_u32(&tdc->row_count);
+			const uint32_t req_heap_1 =
+				TupleDataCollectionRequiredHeapBytesForChunkRow(local.layout, in, row_idx);
+			const bool need_tdc_grow =
+				(static_cast<uint64_t>(rc) + 1u > tdc->row_capacity) ||
+				!TupleDataCollectionHasSpaceForAppend(tdc, req_heap_1);
+			if (need_tdc_grow && rc > 0u &&
+				ProjectedLocalGrowBytes(local.layout, tdc, req_heap_1, 1u, true) >
+					local_flush_budget)
+			{
+				disable_fast_path();
+				return false;
+			}
+			while (static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + 1u >
+			           tdc->row_capacity ||
+			       !TupleDataCollectionHasSpaceForAppend(tdc, req_heap_1))
+			{
+				GrowLocalTdc(ctx, local.layout, local.layout_dp, part, req_heap_1, 1u);
+				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+				if (tdc == nullptr)
+					elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after grow");
+			}
+			AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
+			if (aht == nullptr)
+				elog(ERROR, "pg_yaap: local hash aggregate partition AHT missing");
+			if (AggregateHashTableNeedsResizeForCount(
+					aht->capacity,
+					static_cast<uint64_t>(pg_atomic_read_u32(&tdc->row_count)) + 1u))
+			{
+				ResizeAhtForTdc(ctx, part.tdc_dp, tdc, local.layout, &part.aht_dp);
+				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
+				aht = ResolveAht(ctx.dsa, part.aht_dp);
+			}
+
+			AggregateHashTableBatchProbeInput probe_in{row_idx, h};
+			AggregateHashTableBatchProbeResult probe_out{};
+			AggregateHashTableFindOrInsertBatch(
+				aht, tdc, local.layout, in, &probe_in, 1u, &probe_out);
+			if (AggregateHashTableShouldResize(aht, tdc))
+				ResizeAhtForTdc(ctx, part.tdc_dp, tdc, local.layout, &part.aht_dp);
+
+			slot = local.direct_short_str_count++;
+			local.direct_short_str_slots[slot] = {part_idx, probe_out.canonical_row_idx};
+			code_to_slot[key] = slot;
+		}
+		slot_ids[s] = static_cast<uint32_t>(slot);
+	}
+
+	std::array<uint8_t *, HashAggLocalSinkState::kDirectShortStrMaxSlots> slot_row_ptrs{};
+	for (uint32_t g = 0u; g < local.direct_short_str_count; ++g)
+	{
+		const auto &tgt = local.direct_short_str_slots[g];
+		TupleDataCollection *ptdc =
+			ResolveTdc(ctx.dsa, local.local_partitions[tgt.part_idx].tdc_dp);
+		if (ptdc == nullptr)
+			elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
+		slot_row_ptrs[g] = TupleDataCollectionGetRow(ptdc, tgt.row_idx);
+	}
+
+	UpdateAggregatesGatherDenseSmallPtrs(local.layout,
+		slot_row_ptrs.data(),
+		slot_ids.data(),
+		in,
+		in.has_selection ? in.sel_rows() : nullptr,
+		logical_n,
+		local.direct_short_str_count);
+	return true;
+}
+
 SinkResultType
 ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 {
@@ -3284,6 +3656,14 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 	}
 
 	MaterializeAggregateInputsIfEncoded(local.layout, in);
+
+	if (local.direct_short_str_eligible &&
+	    !local.direct_short_str_disabled &&
+	    topn_filter_.enabled == 0 &&
+	    TrySinkChunkDirectShortString(ctx, local, in))
+	{
+		return SinkResultType::NEED_MORE_INPUT;
+	}
 
 	if (!in.has_selection &&
 		logical_n >= 32 &&
@@ -3703,36 +4083,12 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			}
 			continue;
 		}
-		TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-		if (tdc == nullptr)
-			elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
-		if (PartitionNeedsGrowForChunkBatch(local.layout, tdc, in, part_rows, probe_count))
-		{
-			const uint32_t req_heap = RequiredHeapBytesForChunkRows(local.layout,
-				in, part_rows, probe_count);
-			if (pg_atomic_read_u32(&tdc->row_count) > 0 &&
-				ProjectedLocalGrowBytes(local.layout, tdc, req_heap, probe_count,
-					!part.bypass_local_aht) > local_flush_budget)
-			{
-				local.topn_can_record = false;
-				FlushLocalPartitionToGlobal(ctx, global, local, part_idx, local_flush_budget);
-				tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-				if (tdc == nullptr)
-					elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after flush");
-			}
-		}
-		while (PartitionNeedsGrowForChunkBatch(local.layout, tdc, in, part_rows, probe_count))
-		{
-			GrowLocalTdc(ctx,
-				local.layout,
-				local.layout_dp,
-				part,
-				RequiredHeapBytesForChunkRows(local.layout, in, part_rows, probe_count),
-				probe_count);
-			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
-			if (tdc == nullptr)
-				elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing after grow");
-		}
+		TupleDataCollection *tdc = EnsureLocalPartitionTdcCapacity(
+			ctx, global, local, part_idx, part,
+			local.layout, local.layout_dp,
+			in, part_rows, probe_count,
+			local_flush_budget, !part.bypass_local_aht, true,
+			"local hash aggregate partition");
 		AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
 		for (uint16_t i = 0; i < probe_count; ++i)
 		{

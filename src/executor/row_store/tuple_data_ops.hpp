@@ -255,6 +255,18 @@ void UpdateAggregatesGatherDenseSmall(const TupleDataLayout *layout,
                                       dsa_area *dsa = nullptr,
                                       buffer::YaapBufferSharedState *buffer_state = nullptr);
 
+/**
+ * Pointer-table variant of UpdateAggregatesGatherDenseSmall where group slot `g`
+ * in `[0, distinct_count)` lives at `group_row_ptrs[g]` (e.g. across local partitions).
+ */
+void UpdateAggregatesGatherDenseSmallPtrs(const TupleDataLayout *layout,
+                                          uint8_t *const *group_row_ptrs,
+                                          const uint32_t *canonical_row_indices,
+                                          const PipelineChunk &chunk,
+                                          const uint16_t *row_indices,
+                                          uint16_t count,
+                                          uint32_t distinct_count);
+
 /*
  * CombineAggregates:
  *   For each aggregate a:

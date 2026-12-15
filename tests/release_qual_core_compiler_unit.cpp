@@ -3445,6 +3445,167 @@ TestSqlsmithRun49334757102Remediation()
 	}
 }
 
+static void
+TestConstantOrderPruningAndDistinctProp()
+{
+	/* Helper: LogicalGet -> LogicalProjection([const 'store', col1]) */
+	auto make_proj_with_const = [](size_t get_tid, size_t proj_tid) {
+		auto get = std::make_unique<yaap::LogicalGet>(
+			yaap::TableIndex{get_tid}, get_tid, 9800u + get_tid, "const_ord_src");
+		get->estimated_cardinality = 1000;
+		get->output_names = {"k"};
+		get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		get->projected_columns = {yaap::ProjectionIndex{0}};
+
+		auto proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{proj_tid});
+		proj->output_names = {"channel", "k"};
+		proj->expressions.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Varchar("store", LogicalType::Varchar())));
+		proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{get_tid}, yaap::ProjectionIndex{0}},
+			"const_ord_src", "k", LogicalType::Integer()));
+		proj->children.push_back(std::move(get));
+		return proj;
+	};
+
+	yaap::PlannerNormalizer normalizer;
+	yaap::FilterPushdown fp;
+
+	/* 1. q14b shape: ORDER BY const_col, non_const_col -> constant sort key pruned */
+	{
+		auto proj = make_proj_with_const(1, 2);
+		auto ord = std::make_unique<yaap::LogicalOrder>();
+		ord->orders.push_back(yaap::OrderByNode{
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"proj", "channel", LogicalType::Varchar()),
+			true, false});
+		ord->orders.push_back(yaap::OrderByNode{
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{1}},
+				"proj", "k", LogicalType::Integer()),
+			true, false});
+		ord->children.push_back(std::move(proj));
+
+		auto top_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{3});
+		top_proj->output_names = {"channel", "k"};
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"proj", "channel", LogicalType::Varchar()));
+		top_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{1}},
+			"proj", "k", LogicalType::Integer()));
+		top_proj->children.push_back(std::move(ord));
+
+		auto norm = normalizer.Normalize(std::move(top_proj));
+		norm = fp.Optimize(std::move(norm));
+		assert(norm != nullptr);
+
+		const yaap::LogicalOrder *found_ord = nullptr;
+		std::vector<const yaap::LogicalOperator *> stack{norm.get()};
+		while (!stack.empty())
+		{
+			const auto *cur = stack.back();
+			stack.pop_back();
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_ORDER)
+				found_ord = static_cast<const yaap::LogicalOrder *>(cur);
+			for (const auto &ch : cur->children)
+				stack.push_back(ch.get());
+		}
+		assert(found_ord != nullptr);
+		assert(found_ord->orders.size() == 1);
+		assert(found_ord->orders[0].expression != nullptr);
+		assert(found_ord->orders[0].expression->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+		const auto *kept_cr =
+			static_cast<const yaap::BoundColumnRefExpression *>(found_ord->orders[0].expression.get());
+		assert(kept_cr->return_type.id == LogicalTypeId::INTEGER);
+		assert(kept_cr->binding.table_index.index == 2);
+		assert(kept_cr->binding.column_index.index == 0);
+	}
+
+	/* 2. All-constant ORDER BY without WITH TIES -> LOGICAL_ORDER elided completely */
+	{
+		auto proj = make_proj_with_const(10, 11);
+		auto ord = std::make_unique<yaap::LogicalOrder>();
+		ord->orders.push_back(yaap::OrderByNode{
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{11}, yaap::ProjectionIndex{0}},
+				"proj", "channel", LogicalType::Varchar()),
+			true, false});
+		ord->children.push_back(std::move(proj));
+
+		auto lim = std::make_unique<yaap::LogicalLimit>();
+		lim->limit_with_ties = false;
+		lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(5));
+		lim->children.push_back(std::move(ord));
+
+		auto norm = normalizer.Normalize(std::move(lim));
+		norm = fp.Optimize(std::move(norm));
+		assert(norm != nullptr && norm->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
+		bool has_order = false;
+		std::vector<const yaap::LogicalOperator *> stack{norm.get()};
+		while (!stack.empty())
+		{
+			const auto *cur = stack.back();
+			stack.pop_back();
+			if (cur->type == yaap::LogicalOperatorType::LOGICAL_ORDER)
+				has_order = true;
+			for (const auto &ch : cur->children)
+				stack.push_back(ch.get());
+		}
+		assert(!has_order);
+	}
+
+	/* 3. All-constant ORDER BY under LIMIT ... WITH TIES -> preserves one BoundColumnRefExpression */
+	{
+		auto proj = make_proj_with_const(20, 21);
+		auto ord = std::make_unique<yaap::LogicalOrder>();
+		ord->orders.push_back(yaap::OrderByNode{
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{21}, yaap::ProjectionIndex{0}},
+				"proj", "channel", LogicalType::Varchar()),
+			true, false});
+		ord->children.push_back(std::move(proj));
+
+		auto lim = std::make_unique<yaap::LogicalLimit>();
+		lim->limit_with_ties = true;
+		lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(Value::Bigint(5));
+		lim->children.push_back(std::move(ord));
+
+		auto norm = normalizer.Normalize(std::move(lim));
+		norm = fp.Optimize(std::move(norm));
+		assert(norm != nullptr && norm->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
+		assert(!norm->children.empty() && norm->children[0] != nullptr);
+		assert(norm->children[0]->type == yaap::LogicalOperatorType::LOGICAL_ORDER);
+		const auto *kept_ord = static_cast<const yaap::LogicalOrder *>(norm->children[0].get());
+		assert(kept_ord->orders.size() == 1);
+		assert(kept_ord->orders[0].expression != nullptr);
+		assert(kept_ord->orders[0].expression->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+	}
+
+	/* 4. LOGICAL_DISTINCT must never rewrite bare BoundColumnRefExpression into constant */
+	{
+		auto proj = make_proj_with_const(30, 31);
+		auto dist = std::make_unique<yaap::LogicalDistinct>();
+		dist->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{31}, yaap::ProjectionIndex{0}},
+			"proj", "channel", LogicalType::Varchar()));
+		dist->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{31}, yaap::ProjectionIndex{1}},
+			"proj", "k", LogicalType::Integer()));
+		dist->children.push_back(std::move(proj));
+
+		auto norm = normalizer.Normalize(std::move(dist));
+		assert(norm != nullptr && norm->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT);
+		const auto *kept_dist = static_cast<const yaap::LogicalDistinct *>(norm.get());
+		assert(kept_dist->expressions.size() == 2);
+		assert(kept_dist->expressions[0] != nullptr &&
+			   kept_dist->expressions[0]->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+		assert(kept_dist->expressions[1] != nullptr &&
+			   kept_dist->expressions[1]->type == yaap::ExpressionType::BOUND_COLUMN_REF);
+	}
+}
+
 }  // namespace
 
 int
@@ -3460,6 +3621,7 @@ main()
 	TestSqlsmithBugfixRegressions();
 	TestSqlsmithArchitecturalRemediation20261214();
 	TestSqlsmithRun49334757102Remediation();
+	TestConstantOrderPruningAndDistinctProp();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

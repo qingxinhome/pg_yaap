@@ -693,4 +693,75 @@ void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
     }
 }
 
+void PruneConstantOrderKeysInPlan(std::unique_ptr<LogicalOperator>& plan,
+                                  bool under_limit_with_ties) {
+    if (!plan) {
+        return;
+    }
+
+    auto is_pure_constant_order_expr = [](const Expression* e) -> bool {
+        if (!e || e->type != ExpressionType::BOUND_CONSTANT) {
+            return false;
+        }
+        return !IsParamConstant(static_cast<const BoundConstantExpression*>(e));
+    };
+
+    if (plan->type == LogicalOperatorType::LOGICAL_LIMIT) {
+        auto* lim = static_cast<LogicalLimit*>(plan.get());
+        if (!lim->children.empty()) {
+            PruneConstantOrderKeysInPlan(lim->children[0], lim->limit_with_ties);
+        }
+        for (size_t i = 1; i < lim->children.size(); ++i) {
+            PruneConstantOrderKeysInPlan(lim->children[i], false);
+        }
+    } else if (plan->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (!plan->children.empty()) {
+            PruneConstantOrderKeysInPlan(plan->children[0], under_limit_with_ties);
+        }
+        for (size_t i = 1; i < plan->children.size(); ++i) {
+            PruneConstantOrderKeysInPlan(plan->children[i], false);
+        }
+    } else {
+        for (auto& ch : plan->children) {
+            PruneConstantOrderKeysInPlan(ch, false);
+        }
+    }
+
+    if (plan->type == LogicalOperatorType::LOGICAL_ORDER) {
+        auto* ord = static_cast<LogicalOrder*>(plan.get());
+        bool any_const = false;
+        for (const auto& node : ord->orders) {
+            if (is_pure_constant_order_expr(node.expression.get())) {
+                any_const = true;
+                break;
+            }
+        }
+        if (!any_const) {
+            if (ord->orders.empty() &&
+                !under_limit_with_ties &&
+                ord->children.size() == 1 &&
+                ord->children[0] != nullptr) {
+                plan = std::move(ord->children[0]);
+            }
+            return;
+        }
+        std::vector<OrderByNode> kept;
+        kept.reserve(ord->orders.size());
+        for (auto& node : ord->orders) {
+            if (!is_pure_constant_order_expr(node.expression.get())) {
+                kept.push_back(std::move(node));
+            }
+        }
+        if (!kept.empty()) {
+            ord->orders = std::move(kept);
+            return;
+        }
+        if (!under_limit_with_ties &&
+            ord->children.size() == 1 &&
+            ord->children[0] != nullptr) {
+            plan = std::move(ord->children[0]);
+        }
+    }
+}
+
 } // namespace yaap
