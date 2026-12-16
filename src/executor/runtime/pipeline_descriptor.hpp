@@ -1222,7 +1222,7 @@ struct SharedChannelState {
 	StageId          last_consumer_stage_id;
 	uint32_t         payload_borrowed;
 	pg_atomic_uint32 remaining_consumers;
-	uint32_t         _pad0;
+	pg_atomic_uint32 short_circuited_empty;
 	pg_atomic_uint64 payload_dp;
 };
 
@@ -1271,6 +1271,7 @@ struct PipelineSpec {
 	uint32_t                       stage_count;
 	MetaPipelineId                 meta_pipeline_id;
 	yaap::core::RelSlice<uint32_t> depends_on;
+	yaap::core::RelSlice<uint32_t> gate_channels;
 };
 
 static_assert(std::is_trivially_copyable_v<PipelineSpec>);

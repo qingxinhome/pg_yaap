@@ -115,6 +115,8 @@ public:
 	bool IsSink() const override { return true; }
 	bool AcceptsEncodedVectors() const override { return true; }
 	bool BlocksUpstreamEarlySaturation() const override { return true; }
+	bool IsZeroOutputShortCircuited(ExecCtx &ctx) const override;
+	void MarkZeroRowBuildShortCircuit(uint64_t total_build_rows);
 	int  MaxThreads(ExecCtx &ctx) const override;
 
 	SinkTaskPlan GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const override;

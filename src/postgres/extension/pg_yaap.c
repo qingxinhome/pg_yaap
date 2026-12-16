@@ -1960,7 +1960,102 @@ typedef struct YaapPermissionFlattenContext
 	List	  **permInfos;		/* PlannedStmt->permInfos being extended */
 	List	   *current_rteperminfos;	/* rteperminfos of the query level being walked */
 	int			query_level;	/* 1 = top-level query */
+	bool		eval_const_error;
+	bool		capture_rethrow;
+	ErrorData  *rethrow_edata;
 } YaapPermissionFlattenContext;
+
+static Node *
+pg_yaap_prune_const_false_quals(Node *qual)
+{
+	if (qual == NULL)
+		return NULL;
+	if (IsA(qual, Const))
+	{
+		const Const *c = (const Const *) qual;
+
+		if (c->constisnull || (c->consttype == BOOLOID && !DatumGetBool(c->constvalue)))
+			return (Node *) makeBoolConst(false, false);
+		return qual;
+	}
+	if (IsA(qual, List))
+	{
+		List	   *qlist = (List *) qual;
+		List	   *new_list = NIL;
+		bool		saw_const_false = false;
+		ListCell   *lc;
+
+		foreach(lc, qlist)
+		{
+			Node	   *sub = pg_yaap_prune_const_false_quals((Node *) lfirst(lc));
+
+			if (sub != NULL && IsA(sub, Const))
+			{
+				const Const *sc = (const Const *) sub;
+
+				if (sc->constisnull || (sc->consttype == BOOLOID && !DatumGetBool(sc->constvalue)))
+					saw_const_false = true;
+			}
+			new_list = lappend(new_list, sub);
+		}
+		if (saw_const_false && !contain_volatile_functions((Node *) new_list))
+			return (Node *) list_make1(makeBoolConst(false, false));
+		return (Node *) new_list;
+	}
+	if (IsA(qual, BoolExpr))
+	{
+		BoolExpr   *be = (BoolExpr *) qual;
+
+		if (be->boolop == AND_EXPR)
+		{
+			List	   *new_args = NIL;
+			bool		saw_const_false = false;
+			ListCell   *lc;
+
+			foreach(lc, be->args)
+			{
+				Node	   *sub = pg_yaap_prune_const_false_quals((Node *) lfirst(lc));
+
+				if (sub != NULL && IsA(sub, Const))
+				{
+					const Const *sc = (const Const *) sub;
+
+					if (sc->constisnull || (sc->consttype == BOOLOID && !DatumGetBool(sc->constvalue)))
+						saw_const_false = true;
+				}
+				new_args = lappend(new_args, sub);
+			}
+			be->args = new_args;
+			if (saw_const_false && !contain_volatile_functions((Node *) be))
+				return (Node *) makeBoolConst(false, false);
+		}
+	}
+	return qual;
+}
+
+static void
+pg_yaap_prune_jointree_const_false_quals(Node *jtnode)
+{
+	if (jtnode == NULL)
+		return;
+	if (IsA(jtnode, FromExpr))
+	{
+		FromExpr   *fe = (FromExpr *) jtnode;
+		ListCell   *lc;
+
+		fe->quals = pg_yaap_prune_const_false_quals(fe->quals);
+		foreach(lc, fe->fromlist)
+			pg_yaap_prune_jointree_const_false_quals((Node *) lfirst(lc));
+	}
+	else if (IsA(jtnode, JoinExpr))
+	{
+		JoinExpr   *je = (JoinExpr *) jtnode;
+
+		je->quals = pg_yaap_prune_const_false_quals(je->quals);
+		pg_yaap_prune_jointree_const_false_quals(je->larg);
+		pg_yaap_prune_jointree_const_false_quals(je->rarg);
+	}
+}
 
 static bool
 pg_yaap_flatten_permissions_walker(Node *node, void *context)
@@ -1983,13 +2078,14 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 
 		/*
 		 * Match PostgreSQL's planner order (preprocess_expression ->
-		 * eval_const_expressions before SS_process_sublinks): if a SubLink sits
-		 * inside a dead expression branch or strict-NULL call (e.g.
-		 * `(SELECT ... FROM pg_subscription) ~* NULL`), PostgreSQL folds the
-		 * SubLink away before flattening its rangetable/permInfos.  RangeTblEntry
+		 * eval_const_expressions + const_qual_eval before SS_process_sublinks):
+		 * if a SubLink sits inside a dead expression branch, strict-NULL call,
+		 * or const-false/NULL top-level AND qual (e.g. `WHERE NULL AND
+		 * (SELECT ... FROM pg_subscription) ...`), PostgreSQL prunes the dead
+		 * SubLink before flattening its rangetable/permInfos.  RangeTblEntry
 		 * items in query->rtable itself are preserved untouched.
 		 */
-		if (query->hasSubLinks)
+		if (query->hasSubLinks || ctx->rtable == NULL)
 		{
 			PG_TRY();
 			{
@@ -2005,9 +2101,15 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 				qcopy = copyObject(query);
 				qcopy->targetList = (List *) eval_const_expressions(NULL, (Node *) qcopy->targetList);
 				if (qcopy->jointree != NULL)
+				{
 					qcopy->jointree = (FromExpr *) eval_const_expressions(NULL, (Node *) qcopy->jointree);
+					pg_yaap_prune_jointree_const_false_quals((Node *) qcopy->jointree);
+				}
 				if (qcopy->havingQual != NULL)
+				{
 					qcopy->havingQual = eval_const_expressions(NULL, qcopy->havingQual);
+					qcopy->havingQual = pg_yaap_prune_const_false_quals(qcopy->havingQual);
+				}
 				if (qcopy->limitOffset != NULL)
 					qcopy->limitOffset = eval_const_expressions(NULL, qcopy->limitOffset);
 				if (qcopy->limitCount != NULL)
@@ -2047,8 +2149,18 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 					tmp_cxt = NULL;
 				}
 				if (rethrow_err)
-					PG_RE_THROW();
-				walk_query = query;
+				{
+					if (!ctx->capture_rethrow)
+						PG_RE_THROW();
+					MemoryContextSwitchTo(TopMemoryContext);
+					ctx->rethrow_edata = CopyErrorData();
+					MemoryContextSwitchTo(saved_cxt);
+					FlushErrorState();
+					ctx->eval_const_error = true;
+					return true;
+				}
+				ctx->eval_const_error = true;
+				return true;
 			}
 			PG_END_TRY();
 		}
@@ -2079,7 +2191,9 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 	{
 		RangeTblEntry *rte = (RangeTblEntry *) node;
 
-		if (ctx->query_level > 1 &&
+		if (ctx->rtable != NULL &&
+			ctx->permInfos != NULL &&
+			ctx->query_level > 1 &&
 			rte->perminfoindex > 0 &&
 			rte->perminfoindex <= (Index) list_length(ctx->current_rteperminfos))
 		{
@@ -2122,7 +2236,32 @@ pg_yaap_flatten_subquery_permissions(Query *parse, PlannedStmt *result)
 	ctx.permInfos = &result->permInfos;
 	ctx.current_rteperminfos = NIL;
 	ctx.query_level = 0;
+	ctx.eval_const_error = false;
+	ctx.capture_rethrow = false;
+	ctx.rethrow_edata = NULL;
 	pg_yaap_flatten_permissions_walker((Node *) parse, &ctx);
+}
+
+bool
+pg_yaap_verify_plan_time_const_eval(Query *parse, ErrorData **out_rethrow_edata)
+{
+	YaapPermissionFlattenContext ctx;
+
+	if (out_rethrow_edata != NULL)
+		*out_rethrow_edata = NULL;
+	if (parse == NULL)
+		return true;
+	ctx.rtable = NULL;
+	ctx.permInfos = NULL;
+	ctx.current_rteperminfos = NIL;
+	ctx.query_level = 0;
+	ctx.eval_const_error = false;
+	ctx.capture_rethrow = (out_rethrow_edata != NULL);
+	ctx.rethrow_edata = NULL;
+	(void) pg_yaap_flatten_permissions_walker((Node *) parse, &ctx);
+	if (ctx.rethrow_edata != NULL && out_rethrow_edata != NULL)
+		*out_rethrow_edata = ctx.rethrow_edata;
+	return !ctx.eval_const_error;
 }
 
 static PlannedStmt *

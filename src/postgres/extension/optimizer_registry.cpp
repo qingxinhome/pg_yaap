@@ -24,6 +24,7 @@ extern "C" {
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/query_binder.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
+#include "postgres/functions/function_binder.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "optimizer/rules/optimizer_core.hpp"
 #include "physical/physical_planner.hpp"
@@ -78,6 +79,159 @@ enum class BuildPlanOutcome : uint8_t {
 
 /* Executes inside a pure C++ scope without calling ereport(ERROR), ensuring
  * all C++ stack objects unwind cleanly before any PostgreSQL longjmp. */
+
+bool
+ExprHasHostAdapter(const yaap::Expression *e) noexcept
+{
+	if (e == nullptr)
+		return false;
+	switch (e->type)
+	{
+		case yaap::ExpressionType::BOUND_FUNCTION:
+		{
+			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
+			if (fn->bound_fn.IsValid() &&
+				fn->bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER)
+				return true;
+			for (const auto &ch : fn->children)
+				if (ExprHasHostAdapter(ch.get()))
+					return true;
+			return ExprHasHostAdapter(fn->filter_expr.get());
+		}
+		case yaap::ExpressionType::BOUND_CAST:
+		{
+			const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
+			if (cast->bound_fn.IsValid() &&
+				cast->bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER)
+				return true;
+			return ExprHasHostAdapter(cast->child.get());
+		}
+		case yaap::ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(e)->children)
+				if (ExprHasHostAdapter(ch.get()))
+					return true;
+			return false;
+		case yaap::ExpressionType::BOUND_CASE:
+		{
+			const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
+			for (const auto &chk : c->case_checks)
+				if (ExprHasHostAdapter(chk.when_expr.get()) || ExprHasHostAdapter(chk.then_expr.get()))
+					return true;
+			return ExprHasHostAdapter(c->else_expr.get());
+		}
+		case yaap::ExpressionType::BOUND_AGGREGATE:
+		{
+			const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(e);
+			for (const auto &ch : agg->children)
+				if (ExprHasHostAdapter(ch.get()))
+					return true;
+			if (ExprHasHostAdapter(agg->filter_expr.get()))
+				return true;
+			for (const auto &ok : agg->order_by)
+				if (ExprHasHostAdapter(ok.expr.get()))
+					return true;
+			for (const auto &da : agg->direct_args)
+				if (ExprHasHostAdapter(da.get()))
+					return true;
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
+LogicalPlanHasHostAdapter(const yaap::LogicalOperator *op) noexcept
+{
+	if (op == nullptr)
+		return false;
+	switch (op->type)
+	{
+		case yaap::LogicalOperatorType::LOGICAL_GET:
+			for (const auto &e : static_cast<const yaap::LogicalGet *>(op)->filters)
+				if (ExprHasHostAdapter(e.get()))
+					return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_FILTER:
+			for (const auto &e : static_cast<const yaap::LogicalFilter *>(op)->expressions)
+				if (ExprHasHostAdapter(e.get()))
+					return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+			for (const auto &e : static_cast<const yaap::LogicalProjection *>(op)->expressions)
+				if (ExprHasHostAdapter(e.get()))
+					return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		{
+			const auto *agg = static_cast<const yaap::LogicalAggregate *>(op);
+			for (const auto &e : agg->groups)
+				if (ExprHasHostAdapter(e.get()))
+					return true;
+			for (const auto &e : agg->expressions)
+				if (ExprHasHostAdapter(e.get()))
+					return true;
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_ORDER:
+			for (const auto &o : static_cast<const yaap::LogicalOrder *>(op)->orders)
+				if (ExprHasHostAdapter(o.expression.get()))
+					return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_LIMIT:
+		{
+			const auto *lim = static_cast<const yaap::LogicalLimit *>(op);
+			if (ExprHasHostAdapter(lim->limit_count.get()) ||
+				ExprHasHostAdapter(lim->limit_offset.get()))
+				return true;
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_VALUES:
+			for (const auto &row : static_cast<const yaap::LogicalValues *>(op)->rows)
+				for (const auto &e : row)
+					if (ExprHasHostAdapter(e.get()))
+						return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_DISTINCT:
+			for (const auto &e : static_cast<const yaap::LogicalDistinct *>(op)->expressions)
+				if (ExprHasHostAdapter(e.get()))
+					return true;
+			break;
+		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+		{
+			const auto *win = static_cast<const yaap::LogicalWindow *>(op);
+			for (const auto &we : win->window_exprs)
+			{
+				for (const auto &a : we.args)
+					if (ExprHasHostAdapter(a.get()))
+						return true;
+				if (ExprHasHostAdapter(we.filter_expr.get()))
+					return true;
+			}
+			for (const auto &p : win->partitions)
+				if (ExprHasHostAdapter(p.get()))
+					return true;
+			for (const auto &o : win->orders)
+				if (ExprHasHostAdapter(o.expression.get()))
+					return true;
+			break;
+		}
+		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
+			for (const auto &e : static_cast<const yaap::LogicalComparisonJoin *>(op)->conditions)
+				if (ExprHasHostAdapter(e.get()))
+					return true;
+			break;
+		default:
+			break;
+	}
+	for (const auto &ch : op->children)
+		if (LogicalPlanHasHostAdapter(ch.get()))
+			return true;
+	return false;
+}
+
 BuildPlanOutcome
 TryBuildOptimizerPlanCpp(Query *parse,
 						 ParamListInfo bound_params,
@@ -90,6 +244,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	{
 		auto bundle = std::make_unique<OptimizerPlanBundle>();
 
+		const uint64_t host_bind_epoch_before =
+			yaap::postgres::FunctionBinder::HostAdapterBindEpoch();
 		yaap::postgres::QueryBinder binder(bundle->type_registry, nullptr, bound_params);
 		auto logical_plan = binder.BindQuery(parse);
 		if (!logical_plan)
@@ -97,6 +253,20 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			std::snprintf(error_buf, error_buf_len,
 						  "pg_yaap: host query binding returned null");
 			return BuildPlanOutcome::FATAL_ERROR;
+		}
+		if (yaap::postgres::FunctionBinder::HostAdapterBindEpoch() != host_bind_epoch_before ||
+			LogicalPlanHasHostAdapter(logical_plan.get()))
+		{
+			ErrorData *const_rethrow = nullptr;
+			if (!pg_yaap_verify_plan_time_const_eval(parse, &const_rethrow))
+			{
+				if (const_rethrow != nullptr)
+				{
+					*out_pg_edata = const_rethrow;
+					return BuildPlanOutcome::PG_KERNEL_ERROR;
+				}
+				return BuildPlanOutcome::UNSUPPORTED;
+			}
 		}
 
 		using Clock = std::chrono::steady_clock;

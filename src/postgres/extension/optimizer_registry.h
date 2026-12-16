@@ -11,6 +11,7 @@
 extern "C" {
 #endif
 
+bool pg_yaap_verify_plan_time_const_eval(Query *parse, ErrorData **out_rethrow_edata);
 bool pg_yaap_try_build_optimizer_plan(Query *parse, ParamListInfo bound_params, void **out_bundle);
 void pg_yaap_populate_plannedstmt_deps(PlannedStmt *plannedstmt, Query *parse, void *bundle);
 uint64 pg_yaap_register_optimizer_plan_id(void *bundle, MemoryContext owner_mcxt);

@@ -1,4 +1,5 @@
 #include "compiler/pipeline_compiler_internal.hpp"
+#include "expression/expression.hpp"
 
 namespace pg_yaap::compiler_detail {
 
@@ -557,6 +558,25 @@ TryCompileRangeJoinNode(const std::vector<Expression *> &residuals,
 	return true;
 }
 
+static bool
+IsPhysicalDummyRootedGate(const PhysicalOperator &op);
+
+static bool
+IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op);
+
+static bool
+HasPhysicalCrossProduct(const PhysicalOperator &op)
+{
+	if (op.type == yaap::PhysicalOperatorType::CROSS_PRODUCT)
+		return true;
+	for (const auto &ch : op.children)
+	{
+		if (ch != nullptr && HasPhysicalCrossProduct(*ch))
+			return true;
+	}
+	return false;
+}
+
 bool
 CompileHashJoinNode(const PhysicalHashJoin &join,
 					LoweringContext &lctx,
@@ -604,11 +624,18 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		 (!OutputBindingsMatch(join.outputs, join.children[0]->outputs) &&
 		  OutputBindingsMatch(join.outputs, join.children[1]->outputs)));
 
+	uint32_t left_first_pid = 0;
+	uint32_t left_end_pid = 0;
+	uint32_t right_first_pid = 0;
+	uint32_t right_end_pid = 0;
+	bool has_delim_correlation = false;
 	auto translate_children = [&](CompiledStream &left_out,
 								  CompiledStream &right_out) -> bool
 	{
+		left_first_pid = lctx.builder->NumPipelines();
 		if (!CompileOptimizerNode(*join.children[0], lctx, left_out) || !left_out.valid())
 			return false;
+		left_end_pid = lctx.builder->NumPipelines();
 		const bool need_delim_spool = join.delim_join &&
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
 		uint32_t delim_producer_pid = kInvalidDraftPipeline;
@@ -644,10 +671,14 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			left_out.pipeline_id = lctx.builder->EmitSourcePrebuilt(mat_src);
 			lctx.builder->AddDependency(left_out.pipeline_id, delim_producer_pid);
 		}
+		has_delim_correlation = need_delim_spool || join.delim_join ||
+			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
 		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
+		right_first_pid = lctx.builder->NumPipelines();
 		if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
 			return false;
+		right_end_pid = lctx.builder->NumPipelines();
 		return true;
 	};
 
@@ -925,6 +956,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	const auto &build_schema = swap_sides ? left_child.schema : right_child.schema;
 	const auto &build_outputs = swap_sides ? left_child.outputs : right_child.outputs;
 	const PhysicalOperator *probe_source_op = swap_sides ? join.children[1].get() : join.children[0].get();
+	const PhysicalOperator *build_source_op = swap_sides ? join.children[0].get() : join.children[1].get();
 	const auto &probe_keys = swap_sides ? right_keys : left_keys;
 	const auto &build_keys = swap_sides ? left_keys : right_keys;
 
@@ -1372,6 +1404,43 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	hj_desc.secondary_channel_id = probe_ch_id;
 	lctx.builder->SetSinkPrebuilt(build_pid, hj_desc);
 	lctx.builder->AddDependency(probe_pid, build_pid);
+	if (!has_delim_correlation &&
+		(join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
+		 join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI) &&
+		probe_source_op != nullptr &&
+		IsPhysicalSubtreeNonThrowing(*probe_source_op))
+	{
+		/* Always gate the probe MetaPipeline members: they already depend on
+		 * `build_pid` via `AddDependency(probe_pid, build_pid)` above, so
+		 * attaching `hj_ch_id` adds zero extra build-to-build serialization. */
+		for (uint32_t mpid : lctx.builder->MetaPipelineMembers(probe_pid))
+		{
+			if (mpid != build_pid)
+				lctx.builder->AddGateChannel(mpid, hj_ch_id);
+		}
+		/* Only serialize and gate auxiliary sub-pipelines inside the probe
+		 * subtree when the build side is a gate / estimated <= 1 row or the
+		 * probe subtree contains a CROSS_PRODUCT, keeping multi-way dimension
+		 * hash builds concurrent on standard star/snowflake joins. */
+		const bool gate_probe_subpipelines =
+			build_source_op != nullptr &&
+			(build_source_op->estimated_cardinality <= 1 ||
+			 IsPhysicalDummyRootedGate(*build_source_op) ||
+			 HasPhysicalCrossProduct(*probe_source_op));
+		if (gate_probe_subpipelines)
+		{
+			const uint32_t gate_first_pid = swap_sides ? right_first_pid : left_first_pid;
+			const uint32_t gate_end_pid = swap_sides ? right_end_pid : left_end_pid;
+			for (uint32_t gpid = gate_first_pid; gpid < gate_end_pid; ++gpid)
+			{
+				if (gpid == build_pid ||
+				    lctx.builder->DependsOnMeta(build_pid, gpid))
+					continue;
+				lctx.builder->AddDependency(gpid, build_pid);
+				lctx.builder->AddGateChannel(gpid, hj_ch_id);
+			}
+		}
+	}
 	if (use_partition_probe)
 	{
 		pipeline::OpDescriptor probe_desc = hj_desc;
@@ -1411,6 +1480,66 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	return true;
 }
 
+static bool
+IsPhysicalDummyRootedGate(const PhysicalOperator &op)
+{
+	if (op.type == yaap::PhysicalOperatorType::PROJECTION)
+	{
+		const auto &proj = static_cast<const PhysicalProjection &>(op);
+		if (proj.output_names.size() == 1 && proj.output_names[0] == "__yaap_onetime_gate")
+			return true;
+	}
+	const PhysicalOperator *cur = &op;
+	while (cur != nullptr)
+	{
+		switch (cur->type)
+		{
+			case yaap::PhysicalOperatorType::DUMMY_SCAN:
+				return true;
+			case yaap::PhysicalOperatorType::FILTER:
+			case yaap::PhysicalOperatorType::PROJECTION:
+				if (cur->children.size() != 1 || cur->children[0] == nullptr)
+					return false;
+				cur = cur->children[0].get();
+				continue;
+			case yaap::PhysicalOperatorType::HASH_JOIN:
+			{
+				const auto &hj = static_cast<const PhysicalHashJoin &>(*cur);
+				if ((hj.join_type == yaap::JOIN_SINGLE || hj.join_type == yaap::JOIN_SEMI ||
+				     hj.join_type == yaap::JOIN_ANTI || hj.join_type == yaap::JOIN_MARK) &&
+				    cur->children.size() == 2 && cur->children[0] != nullptr)
+				{
+					cur = cur->children[0].get();
+					continue;
+				}
+				return false;
+			}
+			default:
+				return false;
+		}
+	}
+	return false;
+}
+
+static bool
+IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
+{
+	if (op.type == yaap::PhysicalOperatorType::HASH_JOIN &&
+	    static_cast<const PhysicalHashJoin &>(op).join_type == yaap::JOIN_SINGLE)
+		return false;
+	for (const auto &e : op.expression_storage)
+	{
+		if (!yaap::core::IsGuaranteedNonThrowingExpr(e.get(), true, false))
+			return false;
+	}
+	for (const auto &ch : op.children)
+	{
+		if (ch != nullptr && !IsPhysicalSubtreeNonThrowing(*ch))
+			return false;
+	}
+	return true;
+}
+
 bool
 CompileCrossProductNode(const PhysicalCrossProduct &join,
 						LoweringContext &lctx,
@@ -1424,16 +1553,59 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		return false;
 	}
 
-	CompiledStream left_child;
-	CompiledStream right_child;
-	if (!CompileOptimizerNode(*join.children[0], lctx, left_child) ||
-		!CompileOptimizerNode(*join.children[1], lctx, right_child) ||
-		!left_child.valid() || !right_child.valid())
+	const bool left_is_gate = IsPhysicalDummyRootedGate(*join.children[0]);
+	const bool right_is_gate = IsPhysicalDummyRootedGate(*join.children[1]);
+	const bool left_non_throwing = IsPhysicalSubtreeNonThrowing(*join.children[0]);
+	const bool right_non_throwing = IsPhysicalSubtreeNonThrowing(*join.children[1]);
+	const size_t left_est = join.children[0]->estimated_cardinality;
+	const size_t right_est = join.children[1]->estimated_cardinality;
+
+	bool swap_sides = false;
+	if (right_is_gate && !left_is_gate)
+	{
+		swap_sides = false;
+	}
+	else if (left_is_gate && !right_is_gate)
+	{
+		swap_sides = true;
+	}
+	else if (!left_non_throwing || !right_non_throwing)
+	{
+		/* Preserve Nested-Loop left-to-right driving order when either branch
+		 * can raise data/catalog/cardinality errors, unless the left branch is
+		 * large and non-throwing while the right branch is tiny and non-throwing. */
+		swap_sides = (left_est <= 4096u || left_est <= right_est || !left_non_throwing);
+	}
+	else
+	{
+		swap_sides = (left_est <= right_est);
+	}
+
+	const PhysicalOperator &build_op = swap_sides ? *join.children[0] : *join.children[1];
+	const PhysicalOperator &probe_op = swap_sides ? *join.children[1] : *join.children[0];
+
+	/* Compile the build/gating side FIRST, then compile the probe side so every
+	 * pipeline created inside the probe subtree can depend on and short-circuit
+	 * when the build side finalizes with 0 rows. */
+	CompiledStream build_child;
+	if (!CompileOptimizerNode(build_op, lctx, build_child) || !build_child.valid())
 	{
 		if (pg_yaap_trace_hooks)
-			elog(LOG, "pg_yaap: optimizer cross product rejected: child compilation failed");
+			elog(LOG, "pg_yaap: optimizer cross product rejected: build child compilation failed");
 		return false;
 	}
+	const uint32_t probe_first_pid = lctx.builder->NumPipelines();
+	CompiledStream probe_child;
+	if (!CompileOptimizerNode(probe_op, lctx, probe_child) || !probe_child.valid())
+	{
+		if (pg_yaap_trace_hooks)
+			elog(LOG, "pg_yaap: optimizer cross product rejected: probe child compilation failed");
+		return false;
+	}
+	const uint32_t probe_end_pid = lctx.builder->NumPipelines();
+
+	const CompiledStream &left_child = swap_sides ? build_child : probe_child;
+	const CompiledStream &right_child = swap_sides ? probe_child : build_child;
 
 	std::vector<ColumnRef> raw_output_cols = left_child.cols;
 	raw_output_cols.insert(raw_output_cols.end(), right_child.cols.begin(), right_child.cols.end());
@@ -1455,18 +1627,18 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	if (output_cols.empty())
 		output_cols = raw_output_cols;
 
-	TupleDataLayoutSpec right_layout;
-	if (!BuildColumnOnlyLayout(right_child.schema, right_layout))
+	TupleDataLayoutSpec build_layout;
+	if (!BuildColumnOnlyLayout(build_child.schema, build_layout))
 		return false;
 
 	std::vector<HashJoinOutputColumnDesc> output_mappings;
 	std::vector<ColumnSchema> output_schema;
 	std::vector<yaap::PhysicalOperator::OutputColumn> output_bindings;
 	if (!BuildHashJoinOutputMappings(output_cols,
-			left_child.cols,
-			left_child.schema,
-			right_child.cols,
-			right_child.schema,
+			probe_child.cols,
+			probe_child.schema,
+			build_child.cols,
+			build_child.schema,
 			output_mappings,
 			output_schema))
 		return false;
@@ -1476,27 +1648,38 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		output_bindings = join.outputs;
 
 	auto &arena = lctx.builder->arena();
-	const yaap::core::RelOffset right_layout_off = PackTupleDataLayout(arena, right_layout);
+	const yaap::core::RelOffset build_layout_off = PackTupleDataLayout(arena, build_layout);
 	const auto output_columns_slice = arena.AppendSlice(output_mappings.data(), output_mappings.size());
-	if (right_layout_off.empty() || output_columns_slice.empty())
+	if (build_layout_off.empty() || output_columns_slice.empty())
 		return false;
 
 	pipeline::OpDescriptor cp_desc{};
 	cp_desc.kind = pipeline::OpKind::CROSS_PRODUCT;
-	cp_desc.body.cross_product.right_payload_layout = right_layout_off;
+	cp_desc.body.cross_product.right_payload_layout = build_layout_off;
 	cp_desc.body.cross_product.output_columns = output_columns_slice;
 	cp_desc.body.cross_product.output_column_count = static_cast<uint16_t>(output_mappings.size());
-	cp_desc.body.cross_product.max_rows = EstimateHashJoinBuildRows(join.children[1]->estimated_cardinality);
+	cp_desc.body.cross_product.max_rows = EstimateHashJoinBuildRows(build_op.estimated_cardinality);
 	const pipeline::OperatorId cp_op_id = lctx.builder->AllocOperatorId();
 	const pipeline::SharedChannelId cp_ch_id = lctx.builder->AllocChannel(cp_op_id);
 	cp_desc.operator_id = cp_op_id;
 	cp_desc.shared_channel_id = cp_ch_id;
 	cp_desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
-	lctx.builder->SetSinkPrebuilt(right_child.pipeline_id, cp_desc);
-	lctx.builder->AddDependency(left_child.pipeline_id, right_child.pipeline_id);
-	lctx.builder->AppendMidOpPrebuilt(left_child.pipeline_id, cp_desc);
+	const bool build_is_gate = swap_sides ? left_is_gate : right_is_gate;
+	const bool probe_non_throwing = swap_sides ? right_non_throwing : left_non_throwing;
+	lctx.builder->SetSinkPrebuilt(build_child.pipeline_id, cp_desc);
+	lctx.builder->AddDependency(probe_child.pipeline_id, build_child.pipeline_id);
+	for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)
+	{
+		if (pid == build_child.pipeline_id ||
+		    lctx.builder->DependsOnMeta(build_child.pipeline_id, pid))
+			continue;
+		lctx.builder->AddDependency(pid, build_child.pipeline_id);
+		if (swap_sides || build_is_gate || probe_non_throwing)
+			lctx.builder->AddGateChannel(pid, cp_ch_id);
+	}
+	lctx.builder->AppendMidOpPrebuilt(probe_child.pipeline_id, cp_desc);
 
-	out.pipeline_id = left_child.pipeline_id;
+	out.pipeline_id = probe_child.pipeline_id;
 	out.cols = std::move(output_cols);
 	out.schema = std::move(output_schema);
 	out.outputs = std::move(output_bindings);

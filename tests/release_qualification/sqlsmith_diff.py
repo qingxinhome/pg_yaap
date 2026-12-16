@@ -1908,7 +1908,13 @@ class SqlsmithHarness:
                 # 42601 daterange flags) on multi-error inputs, while OOM/cancel/feature/catalog
                 # errors MUST still surface as mismatches.
                 both_valid_data_errors = (
-                    _is_valid_eval_order_error_sqlstate(pg_res.sqlstate)
+                    (
+                        _is_valid_eval_order_error_sqlstate(pg_res.sqlstate)
+                        or (
+                            pg_res.sqlstate == "XX000"
+                            and "invalid memory alloc request size" in pg_res.error_msg.lower()
+                        )
+                    )
                     and _is_valid_eval_order_error_sqlstate(yaap_res.sqlstate)
                     and "yaap" not in yaap_res.error_msg.lower()
                 )

@@ -177,6 +177,47 @@ class TestFalsePositiveGuards(unittest.TestCase):
         h.numeric_mode = "strict"
         return h
 
+    def test_pg_alloc_request_size_vs_yaap_data_error_parity(self) -> None:
+        exp = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
+        sql = "SELECT repeat('x', i4), CAST(s AS char(0)) FROM rq.type_extremes"
+
+        # PG palloc MaxAllocSize failure (XX000: invalid memory alloc request size)
+        # on one row vs valid YAAP SQL data error (e.g. 22001) on another row is valid
+        # unordered multi-error evaluation parity.
+        h_ok = self._make_mock_harness(
+            pg_res=SessionResult(
+                ok=False,
+                sqlstate="XX000",
+                error_msg="invalid memory alloc request size 2147483647",
+            ),
+            yaap_res=SessionResult(
+                ok=False,
+                sqlstate="22001",
+                error_msg="value too long for type character(0)",
+            ),
+            explain_res=exp,
+        )
+        out_ok = h_ok.evaluate_statement(sql, analyze_sql_determinism(sql), recover_on_crash=False)
+        self.assertEqual(out_ok.category, STATUS_PASS)
+        self.assertIsNone(out_ok.bug_status)
+
+        # Unrelated PG XX000 errors must still report BUG_ERROR_MISMATCH.
+        h_bad = self._make_mock_harness(
+            pg_res=SessionResult(
+                ok=False,
+                sqlstate="XX000",
+                error_msg="unexpected planner failure",
+            ),
+            yaap_res=SessionResult(
+                ok=False,
+                sqlstate="22001",
+                error_msg="value too long for type character(0)",
+            ),
+            explain_res=exp,
+        )
+        out_bad = h_bad.evaluate_statement(sql, analyze_sql_determinism(sql), recover_on_crash=False)
+        self.assertEqual(out_bad.bug_status, BUG_ERROR_MISMATCH)
+
     def test_skips_non_repeatable_tablesample_and_volatile_content_diffs(self) -> None:
         exp = SessionResult(ok=True, rows=[("Planner: YAAP optimizer",)])
 

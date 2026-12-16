@@ -48,6 +48,18 @@ void ReleaseRunInputs(ExecCtx &ctx, Pipeline &pipeline)
 		op->ReleaseAfterConsumerRun(ctx);
 }
 
+bool IsPipelineZeroRowGated(ExecCtx &ctx, const Pipeline &pipeline)
+{
+	for (SharedChannelState *ch : pipeline.gate_channels)
+	{
+		if (ch != nullptr && pg_atomic_read_u32(&ch->short_circuited_empty) != 0)
+			return true;
+	}
+	if (pipeline.source != nullptr && pipeline.source->IsZeroOutputShortCircuited(ctx))
+		return true;
+	return false;
+}
+
 }  /* namespace */
 
 void
@@ -329,6 +341,20 @@ TaskScheduler::AdvanceOperatorWorkWave(EventId id)
 	return true;
 }
 
+static void
+NotifyPipelineShortCircuited(ExecCtx &ctx, const Pipeline &pipeline)
+{
+	if (pipeline.source != nullptr)
+		pipeline.source->OnPipelineShortCircuited(ctx);
+	for (auto *op : pipeline.ops)
+	{
+		if (op != nullptr)
+			op->OnPipelineShortCircuited(ctx);
+	}
+	if (pipeline.sink != nullptr)
+		pipeline.sink->OnPipelineShortCircuited(ctx);
+}
+
 bool
 TaskScheduler::AdvanceSourceWave(EventId id)
 {
@@ -338,6 +364,11 @@ TaskScheduler::AdvanceSourceWave(EventId id)
 	Assert(pipeline != nullptr && pipeline->source != nullptr && pipeline->sink != nullptr);
 	if (!pipeline->source->HasMultiWaveSource())
 		return false;
+	if (IsPipelineZeroRowGated(ctx_, *pipeline))
+	{
+		NotifyPipelineShortCircuited(ctx_, *pipeline);
+		return false;
+	}
 
 	const uint32_t worker_budget = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx_));
 	uint32_t max_prep = worker_budget;
@@ -453,10 +484,20 @@ TaskScheduler::Activate(EventId id)
 			event.phase = SharedEventPhase::RUNNING;
 			event.activated_by = ctx_.worker_index;
 
-			if (pipeline->source->HasMultiWaveSource())
+			if (IsPipelineZeroRowGated(ctx_, *pipeline))
+			{
+				NotifyPipelineShortCircuited(ctx_, *pipeline);
+				event.task_count = 0;
+				event.next_task = 0;
+				event.max_concurrency = 0;
+				event.partitioned = false;
+				pg_atomic_write_u32(&event.tasks_remaining, 0);
+			}
+			else if (pipeline->source->HasMultiWaveSource())
 			{
 				if (!AdvanceSourceWave(id))
 				{
+					NotifyPipelineShortCircuited(ctx_, *pipeline);
 					event.task_count = 0;
 					event.next_task = 0;
 					event.max_concurrency = 0;
@@ -466,6 +507,7 @@ TaskScheduler::Activate(EventId id)
 			else if (IsMetaPipelineSaturated(event.meta_pipeline_id) ||
 			         pipeline->sink->IsSinkSaturated(ctx_))
 			{
+				NotifyPipelineShortCircuited(ctx_, *pipeline);
 				event.task_count = 0;
 				event.next_task = 0;
 				event.max_concurrency = 0;

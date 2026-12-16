@@ -144,7 +144,8 @@ void JoinOrderOptimizer::ExtractJoinGraph(std::unique_ptr<LogicalOperator> plan,
         return;
     }
 
-	if (plan->type == LogicalOperatorType::LOGICAL_FILTER && plan->children.size() == 1 && plan->children[0]) {
+	if (plan->type == LogicalOperatorType::LOGICAL_FILTER && plan->children.size() == 1 && plan->children[0] &&
+	    IsReorderableJoinTree(plan->children[0].get())) {
 		auto* filter = static_cast<LogicalFilter*>(plan.get());
 		for (auto& expression : filter->expressions) {
 			if (expression && expression->type == ExpressionType::BOUND_CONJUNCTION) {

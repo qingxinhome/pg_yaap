@@ -6,6 +6,8 @@ extern "C" {
 #include "catalog/pg_type.h"
 #include "fmgr.h"
 #include "mb/pg_wchar.h"
+#include "miscadmin.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/fmgroids.h"
@@ -521,6 +523,20 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 	return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
 }
 
+static uint64_t g_host_adapter_bind_epoch = 0;
+
+uint64_t
+FunctionBinder::HostAdapterBindEpoch() noexcept
+{
+	return g_host_adapter_bind_epoch;
+}
+
+void
+FunctionBinder::NoteHostAdapterBound() noexcept
+{
+	++g_host_adapter_bind_epoch;
+}
+
 BoundFunction
 FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 									  uint32_t func_oid,
@@ -554,6 +570,12 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 	std::vector<Oid> proc_arg_oids(pronargs);
 	for (int i = 0; i < pronargs; ++i)
 		proc_arg_oids[i] = proc->proargtypes.values[i];
+	bool has_custom_proacl = false;
+	InvokePgKernelCall([&]() {
+		bool proacl_isnull = true;
+		(void) SysCacheGetAttr(PROCOID, proc_tup.get(), Anum_pg_proc_proacl, &proacl_isnull);
+		has_custom_proacl = !proacl_isnull;
+	});
 	proc_tup.Reset();
 
 	if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE)
@@ -634,7 +656,21 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 		env_deps |= kFuncEnvDepTimezone;
 	if (provol != PROVOLATILE_IMMUTABLE)
 		env_deps |= kFuncEnvDepSessionGuc;
+	/* Preserve custom-ACL host functions in compiled plans even when the
+	 * planning role holds ACL_EXECUTE (e.g. PREPARE as superuser followed by
+	 * SET ROLE unpriv; EXECUTE), while leaving default pg_catalog functions
+	 * (proacl IS NULL) eligible for constant-NULL / contradiction folding. */
+	if (payload.skip_acl_check == 0 &&
+		(has_custom_proacl ||
+		 InvokePgKernelCall([func_oid]() {
+			 return object_aclcheck(
+				 ProcedureRelationId, static_cast<Oid>(func_oid), GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
+		 })))
+	{
+		env_deps |= kFuncEnvDepNoExecAcl;
+	}
 
+	NoteHostAdapterBound();
 	BoundFunction bf;
 	bf.provider = FunctionProviderKind::HOST_ADAPTER;
 	bf.native_kernel_id = NativeKernelId::kNone;

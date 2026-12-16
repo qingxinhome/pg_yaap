@@ -36,6 +36,7 @@ struct DraftPipeline {
 	std::vector<pipeline::OpDescriptor>     ops;
 	pipeline::OpDescriptor                  sink{};
 	std::vector<uint32_t>                   depends_on;
+	std::vector<uint32_t>                   gate_channels;
 };
 
 struct DraftMetaPipeline {
@@ -129,6 +130,28 @@ public:
 		child.depends_on.reserve(meta.pipelines.size());
 		for (uint32_t prior_pid : meta.pipelines)
 			child.depends_on.push_back(prior_pid);
+		const bool scans_build_results =
+			source_desc.kind == pipeline::OpKind::HASH_JOIN_SOURCE &&
+			pipeline::HashJoinScansBuildResults(source_desc.body.hash_join.join_mode);
+		if (!scans_build_results && !meta.pipelines.empty())
+		{
+			/* A channel gates `child` iff it gates EVERY upstream feeder pipeline
+			 * in this MetaPipeline (e.g. across merged UNION ALL probe branches). */
+			child.gate_channels = pipelines_[meta.pipelines[0]].gate_channels;
+			for (size_t i = 1; i < meta.pipelines.size() && !child.gate_channels.empty(); ++i)
+			{
+				const auto &other_gc = pipelines_[meta.pipelines[i]].gate_channels;
+				child.gate_channels.erase(
+					std::remove_if(
+						child.gate_channels.begin(),
+						child.gate_channels.end(),
+						[&](uint32_t cid) {
+							return std::find(other_gc.begin(), other_gc.end(), cid) ==
+							       other_gc.end();
+						}),
+					child.gate_channels.end());
+			}
+		}
 		meta.pipelines.push_back(child_pid);
 		return child_pid;
 	}
@@ -171,6 +194,48 @@ public:
 		return meta_pipelines_[meta_id].pipelines;
 	}
 
+	/* Return true if `from_pid`'s MetaPipeline already equals or transitively
+	 * depends on `target_pid`'s MetaPipeline (used to guard optional cross-branch
+	 * gating edges against introducing MetaPipeline dependency cycles). */
+	bool DependsOnMeta(uint32_t from_pid, uint32_t target_pid) const
+	{
+		if (from_pid >= pipelines_.size() || target_pid >= pipelines_.size())
+			return false;
+		const uint32_t start_meta = pipelines_[from_pid].draft_meta_id;
+		const uint32_t goal_meta = pipelines_[target_pid].draft_meta_id;
+		if (start_meta == goal_meta)
+			return true;
+		std::vector<uint8_t> visited(meta_pipelines_.size(), 0);
+		std::vector<uint32_t> stack;
+		if (start_meta < meta_pipelines_.size())
+		{
+			visited[start_meta] = 1;
+			stack.push_back(start_meta);
+		}
+		while (!stack.empty())
+		{
+			const uint32_t cur_meta = stack.back();
+			stack.pop_back();
+			for (uint32_t member_pid : meta_pipelines_[cur_meta].pipelines)
+			{
+				for (uint32_t dep_pid : pipelines_[member_pid].depends_on)
+				{
+					if (dep_pid >= pipelines_.size())
+						continue;
+					const uint32_t next_meta = pipelines_[dep_pid].draft_meta_id;
+					if (next_meta == goal_meta)
+						return true;
+					if (next_meta < meta_pipelines_.size() && !visited[next_meta])
+					{
+						visited[next_meta] = 1;
+						stack.push_back(next_meta);
+					}
+				}
+			}
+		}
+		return false;
+	}
+
 	uint32_t NumPipelines() const noexcept
 	{
 		return static_cast<uint32_t>(pipelines_.size());
@@ -207,6 +272,16 @@ public:
 		}
 		for (uint32_t member_pid : meta_pipelines_[consumer_meta].pipelines)
 			pipelines_[member_pid].depends_on.push_back(producer_pid);
+	}
+
+	void AddGateChannel(uint32_t pid, pipeline::SharedChannelId cid)
+	{
+		Assert(pid < pipelines_.size());
+		if (cid == pipeline::kInvalidRuntimeId)
+			return;
+		auto &gc = pipelines_[pid].gate_channels;
+		if (std::find(gc.begin(), gc.end(), cid) == gc.end())
+			gc.push_back(cid);
 	}
 
 	uint32_t EmitLeafSource(
@@ -479,6 +554,8 @@ public:
 					rdeps.push_back(rdep);
 			}
 			const auto deps_slice = arena_.AppendSlice(rdeps.data(), rdeps.size());
+			const auto gates_slice =
+				arena_.AppendSlice(dp.gate_channels.data(), dp.gate_channels.size());
 
 			pipeline::PipelineSpec pspec{};
 			pspec.pipeline_id = static_cast<int32_t>(fp_idx);
@@ -486,6 +563,7 @@ public:
 			pspec.stage_count = stage_count;
 			pspec.meta_pipeline_id = final_meta_id;
 			pspec.depends_on = deps_slice;
+			pspec.gate_channels = gates_slice;
 			arena_.MutableSlicePtr(pipelines_slice)[fp_idx] = pspec;
 		}
 

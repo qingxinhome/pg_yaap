@@ -43,6 +43,9 @@ public:
 	bool AcceptsEncodedVectors() const override { return true; }
 	bool HasFinalExecute() const override { return true; }
 	bool BlocksUpstreamEarlySaturation() const override { return true; }
+	bool IsZeroOutputShortCircuited(ExecCtx &ctx) const override {
+		return join_->IsZeroOutputShortCircuited(ctx);
+	}
 	int MaxThreads(ExecCtx &ctx) const override;
 
 	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
@@ -52,6 +55,7 @@ public:
 	                                OperatorState &state) override;
 
 	/* ExecHashJoinSource owns post-probe batch & build payload retirement. */
+	void OnPipelineShortCircuited(ExecCtx &ctx) override;
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override { (void) ctx; }
 	void ReleaseAtQueryEnd(ExecCtx &ctx) override;
 
@@ -83,6 +87,9 @@ public:
 	bool IsSink() const override { return false; }
 	bool ParallelSource() const override { return true; }
 	bool HasMultiWaveSource() const override { return true; }
+	bool IsZeroOutputShortCircuited(ExecCtx &ctx) const override {
+		return join_->IsZeroOutputShortCircuited(ctx);
+	}
 	int MaxThreads(ExecCtx &ctx) const override;
 
 	SourceWavePlan PlanNextSourceWave(ExecCtx &ctx,
@@ -99,6 +106,7 @@ public:
 	std::unique_ptr<LocalSourceState> GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &state) override;
 	SourceResultType GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input) override;
 
+	void OnPipelineShortCircuited(ExecCtx &ctx) override;
 	void ReleaseAfterConsumerRun(ExecCtx &ctx) override;
 	void ReleaseAtQueryEnd(ExecCtx &ctx) override;
 

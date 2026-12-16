@@ -72,6 +72,9 @@ private:
     void CheckMarkToSemi(LogicalOperator* plan, std::set<size_t> table_bindings);
 
     void SplitConjunctions(std::vector<std::unique_ptr<Expression>>& expressions);
+    TableIndex AllocTableIndex() noexcept { return TableIndex{next_free_table_index_++}; }
+
+    size_t next_free_table_index_ = 100000;
 };
 
 class JoinPredicateExtraction : public OptimizerRule {
@@ -133,8 +136,13 @@ private:
 
 class RemoveUnusedColumns : public OptimizerRule {
 public:
+    explicit RemoveUnusedColumns(bool allow_unsafe_single_prune = false) noexcept
+        : allow_unsafe_single_prune_(allow_unsafe_single_prune) {}
     OptimizerPass Pass() const override;
     std::unique_ptr<LogicalOperator> Optimize(std::unique_ptr<LogicalOperator> plan) override;
+
+private:
+    bool allow_unsafe_single_prune_ = false;
 };
 
 class CardinalityEstimator : public OptimizerRule {

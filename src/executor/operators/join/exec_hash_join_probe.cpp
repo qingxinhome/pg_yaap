@@ -2799,6 +2799,27 @@ ExecHashJoinSource::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 	return result;
 }
 
+void ExecHashJoinProbe::OnPipelineShortCircuited(ExecCtx &ctx) {
+	/* Only abandon the shared ProbePayload when THIS join's own build table
+	 * short-circuited with zero output (INNER/SEMI 0-row build). If an upstream
+	 * gate short-circuited only this probe pipeline, a RIGHT/FULL child source
+	 * pipeline still needs `p` to emit unmatched build rows, and a sibling
+	 * UNION ALL probe pipeline in the same MetaPipeline may still be probing `p`. */
+	if (!this->IsZeroOutputShortCircuited(ctx))
+		return;
+	if (auto *p = PayloadFromOp(ctx, *this); p != nullptr && !p->consumed) {
+		pg_atomic_write_u32(&p->abandoned, 1);
+		p->stage_phase = HybridStagePhase::COMPLETE;
+	}
+}
+
+void ExecHashJoinSource::OnPipelineShortCircuited(ExecCtx &ctx) {
+	if (auto *p = PayloadFromOp(ctx, *this); p != nullptr && !p->consumed) {
+		pg_atomic_write_u32(&p->abandoned, 1);
+		p->stage_phase = HybridStagePhase::COMPLETE;
+	}
+}
+
 void ExecHashJoinSource::ReleaseAfterConsumerRun(ExecCtx &ctx) {
 	auto *p = PayloadFromOp(ctx, *this);
 	if (p != nullptr && !p->consumed)

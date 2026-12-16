@@ -169,6 +169,8 @@ public:
 class BoundConstantExpression : public Expression {
 public:
 	core::Value val;
+	bool runtime_derived = false;
+	bool from_not_null_test = false;
 
 	explicit BoundConstantExpression(core::Value value)
 		: Expression(ExpressionType::BOUND_CONSTANT, value.type()),
@@ -185,7 +187,10 @@ public:
 
 	std::unique_ptr<BoundConstantExpression> Clone() const
 	{
-		return std::make_unique<BoundConstantExpression>(val);
+		auto copy = std::make_unique<BoundConstantExpression>(val);
+		copy->runtime_derived = runtime_derived;
+		copy->from_not_null_test = from_not_null_test;
+		return copy;
 	}
 
 	std::unique_ptr<Expression> Copy() const override;
