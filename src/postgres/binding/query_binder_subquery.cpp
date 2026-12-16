@@ -1670,7 +1670,12 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 					for (auto &cond : join->conditions)
 						cond = WrapFilterWithGuardCase(*guard_expr, std::move(cond));
 					if (join_plan->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
-						static_cast<yaap::LogicalDependentJoin *>(join_plan.get())->has_branch_guard = true;
+					{
+						std::set<size_t> guard_left_tables;
+						CollectOutputTables(join_plan->children[0].get(), guard_left_tables);
+						if (!CollectColumnBindings(guard_expr.get(), guard_left_tables).empty())
+							static_cast<yaap::LogicalDependentJoin *>(join_plan.get())->has_branch_guard = true;
+					}
 				}
 				expression = std::make_unique<yaap::BoundColumnRefExpression>(
 					yaap::ColumnBinding{join->mark_index, yaap::ProjectionIndex{0}},
@@ -1721,18 +1726,23 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				active_guard != nullptr &&
 				((!is_array_sublink && !IsSubqueryProvablyAtMostOneRow(subquery_plan.get())) ||
 				 !IsGuaranteedNonThrowingSubplan(subquery_plan.get()));
+			bool guard_has_outer_refs = false;
 			if (need_branch_guard)
 			{
 				auto guard_expr = RewriteToProducedBinding(plan.get(), active_guard->Copy());
 				if (!guard_expr || ContainsUnmaterializedAggOrWindow(guard_expr.get()))
 					throw yaap::UnsupportedQueryException(
 						"Unsupported conditional scalar subquery guard");
+				std::set<size_t> guard_left_tables;
+				CollectOutputTables(plan.get(), guard_left_tables);
+				guard_has_outer_refs =
+					!CollectColumnBindings(guard_expr.get(), guard_left_tables).empty();
 				InjectSubqueryBranchGuard(subquery_plan, *guard_expr);
 			}
 
 			auto join = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
 			join->dependent = true;
-			join->has_branch_guard = need_branch_guard;
+			join->has_branch_guard = guard_has_outer_refs;
 			join->children.push_back(std::move(plan));
 			join->children.push_back(std::move(subquery_plan));
 			join->estimated_cardinality = join->children[0]->estimated_cardinality;
@@ -1974,11 +1984,61 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		}
 	}
 
+	auto is_static_false_or_null_const = [](const yaap::Expression *e) noexcept -> bool {
+		if (!e || e->type != yaap::ExpressionType::BOUND_CONSTANT)
+			return false;
+		const auto *c = static_cast<const yaap::BoundConstantExpression *>(e);
+		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+			return false;
+		if (c->IsNull())
+			return true;
+		if (c->return_type.id != LogicalTypeId::BOOLEAN)
+			return false;
+		if (c->val.HasInt64())
+			return c->val.GetInt64() == 0;
+		const std::string &t = c->Text();
+		return t == "false" || t == "FALSE" || t == "f" || t == "0";
+	};
+	for (const auto &ce : onetime_pure_filters)
+	{
+		if (is_static_false_or_null_const(ce.get()))
+		{
+			auto filter = std::make_unique<yaap::LogicalFilter>();
+			filter->expressions.push_back(MakeTypedBoolConst(false));
+			filter->estimated_cardinality = 0;
+			filter->children.push_back(std::move(plan));
+			return filter;
+		}
+	}
+	for (const auto &ce : pure_filters)
+	{
+		if (is_static_false_or_null_const(ce.get()))
+		{
+			auto filter = std::make_unique<yaap::LogicalFilter>();
+			filter->expressions.push_back(MakeTypedBoolConst(false));
+			filter->estimated_cardinality = 0;
+			filter->children.push_back(std::move(plan));
+			return filter;
+		}
+	}
+
 	if (onetime_subq_conjuncts.empty() && !onetime_pure_filters.empty())
 	{
-		for (auto &op : onetime_pure_filters)
-			pure_filters.push_back(std::move(op));
-		onetime_pure_filters.clear();
+		bool all_onetime_pure_non_throwing = true;
+		for (const auto &op : onetime_pure_filters)
+		{
+			if (!IsGuaranteedNonThrowingExpr(op.get()))
+			{
+				all_onetime_pure_non_throwing = false;
+				break;
+			}
+		}
+		if (all_onetime_pure_non_throwing)
+		{
+			for (auto &op : onetime_pure_filters)
+				pure_filters.push_back(std::move(op));
+			onetime_pure_filters.clear();
+		}
 	}
 
 	if (!pure_filters.empty())
@@ -1993,7 +2053,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 
 	plan = apply_subq_conjuncts(std::move(plan), subq_conjuncts);
 
-	if (!onetime_subq_conjuncts.empty())
+	if (!onetime_subq_conjuncts.empty() || !onetime_pure_filters.empty())
 	{
 		std::unique_ptr<yaap::LogicalOperator> gate_plan =
 			std::make_unique<yaap::LogicalDummyScan>(binder.GenerateTableIndex());
@@ -2005,7 +2065,8 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			gflt->children.push_back(std::move(gate_plan));
 			gate_plan = std::move(gflt);
 		}
-		gate_plan = apply_subq_conjuncts(std::move(gate_plan), onetime_subq_conjuncts);
+		if (!onetime_subq_conjuncts.empty())
+			gate_plan = apply_subq_conjuncts(std::move(gate_plan), onetime_subq_conjuncts);
 		auto gproj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
 		gproj->estimated_cardinality = 1;
 		gproj->expressions.push_back(MakeTypedBoolConst(true));

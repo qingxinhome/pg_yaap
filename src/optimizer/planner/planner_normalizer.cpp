@@ -402,13 +402,88 @@ bool SubtreeReferencesAnyTableSet(const LogicalOperator* op, const std::set<size
     return false;
 }
 
+bool SubtreeIsPullUpEmptyNorm(const LogicalOperator* op) {
+    if (!op) return false;
+    auto is_static_false_const = [](const Expression* e) -> bool {
+        if (!e || e->type != ExpressionType::BOUND_CONSTANT) return false;
+        const auto* c = static_cast<const BoundConstantExpression*>(e);
+        if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0) {
+            return false;
+        }
+        if (c->IsNull()) return true;
+        if (c->return_type.id == core::LogicalTypeId::BOOLEAN) {
+            if (c->val.HasInt64()) return c->val.GetInt64() == 0;
+            const std::string& t = c->Text();
+            return t == "false" || t == "FALSE" || t == "f" || t == "0";
+        }
+        return false;
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_LIMIT:
+            return false;
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            const auto* f = static_cast<const LogicalFilter*>(op);
+            for (const auto& e : f->expressions) {
+                if (is_static_false_const(e.get())) return true;
+            }
+            return !f->children.empty() && SubtreeIsPullUpEmptyNorm(f->children[0].get());
+        }
+        case LogicalOperatorType::LOGICAL_GET: {
+            const auto* g = static_cast<const LogicalGet*>(op);
+            for (const auto& e : g->filters) {
+                if (is_static_false_const(e.get())) return true;
+            }
+            return false;
+        }
+        case LogicalOperatorType::LOGICAL_VALUES:
+            return static_cast<const LogicalValues*>(op)->rows.empty();
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+        case LogicalOperatorType::LOGICAL_ORDER:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            return !op->children.empty() && SubtreeIsPullUpEmptyNorm(op->children[0].get());
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            return op->children.size() == 2 &&
+                   (SubtreeIsPullUpEmptyNorm(op->children[0].get()) ||
+                    SubtreeIsPullUpEmptyNorm(op->children[1].get()));
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (j->children.size() != 2) return false;
+            if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI) {
+                for (const auto& c : j->conditions) {
+                    if (is_static_false_const(c.get())) return true;
+                }
+                return SubtreeIsPullUpEmptyNorm(j->children[0].get()) ||
+                       SubtreeIsPullUpEmptyNorm(j->children[1].get());
+            }
+            if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
+                j->join_type == JOIN_MARK || j->join_type == JOIN_SINGLE) {
+                return SubtreeIsPullUpEmptyNorm(j->children[0].get());
+            }
+            if (j->join_type == JOIN_RIGHT) {
+                return SubtreeIsPullUpEmptyNorm(j->children[1].get());
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
 void HoistOuterOnlyFiltersFromSpine(LogicalOperator* op,
                                     const std::set<size_t>& exposed_left_tables,
-                                    std::vector<std::unique_ptr<Expression>>& hoisted) {
+                                    std::vector<std::unique_ptr<Expression>>& hoisted,
+                                    bool allow_top_throwing = false,
+                                    bool saw_throwing_above = false) {
     if (!op || exposed_left_tables.empty()) {
         return;
     }
-    auto extract_from_list = [&](std::vector<std::unique_ptr<Expression>>& exprs) {
+    if (allow_top_throwing && SubtreeIsPullUpEmptyNorm(op)) {
+        allow_top_throwing = false;
+    }
+    auto extract_from_list = [&](std::vector<std::unique_ptr<Expression>>& exprs,
+                                 bool allow_throwing_here) {
         SplitConjunctionList(exprs);
         std::vector<std::unique_ptr<Expression>> kept;
         kept.reserve(exprs.size());
@@ -416,7 +491,7 @@ void HoistOuterOnlyFiltersFromSpine(LogicalOperator* op,
             if (e &&
                 ExpressionReferencesAnyAllowedTable(e.get(), exposed_left_tables) &&
                 ExpressionReferencesOnlyAllowedTables(e.get(), exposed_left_tables) &&
-                IsNonThrowingExpr(e.get())) {
+                (allow_throwing_here || IsNonThrowingExpr(e.get()))) {
                 hoisted.push_back(std::move(e));
             } else {
                 kept.push_back(std::move(e));
@@ -429,33 +504,103 @@ void HoistOuterOnlyFiltersFromSpine(LogicalOperator* op,
     };
 
     switch (op->type) {
-        case LogicalOperatorType::LOGICAL_FILTER:
-            extract_from_list(static_cast<LogicalFilter*>(op)->expressions);
-            if (op->children.size() == 1) {
-                HoistOuterOnlyFiltersFromSpine(op->children[0].get(), exposed_left_tables, hoisted);
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            auto& exprs = static_cast<LogicalFilter*>(op)->expressions;
+            std::vector<std::unique_ptr<Expression>> local_hoisted;
+            SplitConjunctionList(exprs);
+            std::vector<std::unique_ptr<Expression>> kept;
+            kept.reserve(exprs.size());
+            for (auto& e : exprs) {
+                if (e &&
+                    ExpressionReferencesAnyAllowedTable(e.get(), exposed_left_tables) &&
+                    ExpressionReferencesOnlyAllowedTables(e.get(), exposed_left_tables) &&
+                    (allow_top_throwing || IsNonThrowingExpr(e.get()))) {
+                    local_hoisted.push_back(std::move(e));
+                } else {
+                    kept.push_back(std::move(e));
+                }
+            }
+            if (kept.empty()) {
+                kept.push_back(std::make_unique<BoundConstantExpression>(core::Value::Boolean(true)));
+            }
+            exprs = std::move(kept);
+
+            bool local_has_throwing = false;
+            for (const auto& lh : local_hoisted) {
+                if (lh && !IsNonThrowingExpr(lh.get())) {
+                    local_has_throwing = true;
+                    break;
+                }
+            }
+            bool has_remaining_filter = false;
+            bool has_remaining_throwing = false;
+            for (const auto& rem : exprs) {
+                if (!rem || rem->type != ExpressionType::BOUND_CONSTANT) {
+                    has_remaining_filter = true;
+                }
+                if (rem && !IsNonThrowingExpr(rem.get())) {
+                    has_remaining_throwing = true;
+                }
+            }
+            if (!has_remaining_throwing && op->children.size() == 1) {
+                HoistOuterOnlyFiltersFromSpine(
+                    op->children[0].get(),
+                    exposed_left_tables,
+                    hoisted,
+                    allow_top_throwing && !has_remaining_filter,
+                    saw_throwing_above || local_has_throwing);
+            }
+            for (auto& lh : local_hoisted) {
+                hoisted.push_back(std::move(lh));
             }
             return;
+        }
         case LogicalOperatorType::LOGICAL_GET:
-            extract_from_list(static_cast<LogicalGet*>(op)->filters);
+            extract_from_list(static_cast<LogicalGet*>(op)->filters, false);
             return;
         case LogicalOperatorType::LOGICAL_PROJECTION:
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_DISTINCT:
             if (op->children.size() == 1) {
-                HoistOuterOnlyFiltersFromSpine(op->children[0].get(), exposed_left_tables, hoisted);
+                HoistOuterOnlyFiltersFromSpine(
+                    op->children[0].get(), exposed_left_tables, hoisted,
+                    allow_top_throwing, saw_throwing_above);
             }
             return;
         case LogicalOperatorType::LOGICAL_LIMIT: {
             const auto* lim = static_cast<const LogicalLimit*>(op);
-            if (!lim->limit_with_ties && op->children.size() == 1) {
-                HoistOuterOnlyFiltersFromSpine(op->children[0].get(), exposed_left_tables, hoisted);
+            /* Do not hoist inner filters across a LIMIT pull-up barrier when a
+             * potentially-throwing filter already sits above this LIMIT (on the
+             * outer child or hoisted from an enclosing SubPlan One-Time Filter),
+             * otherwise OrderFilterConjunctsInPlan can reorder the inner filter
+             * ahead of the outer throwing expression. */
+            if (!saw_throwing_above && !lim->limit_with_ties && op->children.size() == 1) {
+                const bool is_limit_all =
+                    !lim->limit_count ||
+                    (lim->limit_count->type == ExpressionType::BOUND_CONSTANT &&
+                     static_cast<const BoundConstantExpression*>(lim->limit_count.get())->IsNull() &&
+                     !IsParamConst(static_cast<const BoundConstantExpression*>(lim->limit_count.get())));
+                int64_t cnt = -1;
+                const bool is_pos_limit =
+                    is_limit_all ||
+                    (TryExtractConstNonNegInt64(lim->limit_count.get(), cnt) && cnt >= 1);
+                const bool keep_top_throwing =
+                    allow_top_throwing &&
+                    IsZeroOrNullOffsetExpr(lim->limit_offset.get()) &&
+                    is_pos_limit &&
+                    !SubtreeIsPullUpEmptyNorm(op->children[0].get());
+                HoistOuterOnlyFiltersFromSpine(
+                    op->children[0].get(), exposed_left_tables, hoisted,
+                    keep_top_throwing, saw_throwing_above);
             }
             return;
         }
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
             if (op->children.size() == 2) {
-                HoistOuterOnlyFiltersFromSpine(op->children[0].get(), exposed_left_tables, hoisted);
-                HoistOuterOnlyFiltersFromSpine(op->children[1].get(), exposed_left_tables, hoisted);
+                HoistOuterOnlyFiltersFromSpine(
+                    op->children[0].get(), exposed_left_tables, hoisted, false, saw_throwing_above);
+                HoistOuterOnlyFiltersFromSpine(
+                    op->children[1].get(), exposed_left_tables, hoisted, false, saw_throwing_above);
             }
             return;
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -463,14 +608,45 @@ void HoistOuterOnlyFiltersFromSpine(LogicalOperator* op,
         case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
             auto* j = static_cast<LogicalComparisonJoin*>(op);
             if (j->join_type == JOIN_INNER && !j->null_aware_mark && op->children.size() == 2) {
-                extract_from_list(j->conditions);
-                HoistOuterOnlyFiltersFromSpine(op->children[0].get(), exposed_left_tables, hoisted);
-                HoistOuterOnlyFiltersFromSpine(op->children[1].get(), exposed_left_tables, hoisted);
+                extract_from_list(j->conditions, false);
+                bool cond_may_throw = false;
+                for (const auto& c : j->conditions) {
+                    if (c && !IsNonThrowingExpr(c.get())) {
+                        cond_may_throw = true;
+                        break;
+                    }
+                }
+                if (!cond_may_throw) {
+                    HoistOuterOnlyFiltersFromSpine(
+                        op->children[0].get(), exposed_left_tables, hoisted, false, saw_throwing_above);
+                    HoistOuterOnlyFiltersFromSpine(
+                        op->children[1].get(), exposed_left_tables, hoisted, false, saw_throwing_above);
+                }
             } else if ((j->join_type == JOIN_LEFT || j->join_type == JOIN_SEMI ||
                         j->join_type == JOIN_ANTI || j->join_type == JOIN_SINGLE ||
                         j->join_type == JOIN_MARK) &&
                        op->children.size() == 2) {
-                HoistOuterOnlyFiltersFromSpine(op->children[0].get(), exposed_left_tables, hoisted);
+                bool cond_may_throw = false;
+                for (const auto& c : j->conditions) {
+                    if (c && !IsNonThrowingExpr(c.get())) {
+                        cond_may_throw = true;
+                        break;
+                    }
+                }
+                const bool single_rhs_safe =
+                    j->join_type != JOIN_SINGLE ||
+                    (!j->dependent &&
+                     IsProvablyAtMostOneRow(op->children[1].get()) &&
+                     SubtreeIsNonThrowingForEmptyPrune(op->children[1].get()));
+                if (!cond_may_throw && single_rhs_safe) {
+                    const bool pass_top =
+                        allow_top_throwing &&
+                        j->join_type == JOIN_SINGLE &&
+                        j->conditions.empty();
+                    HoistOuterOnlyFiltersFromSpine(
+                        op->children[0].get(), exposed_left_tables, hoisted,
+                        pass_top, saw_throwing_above);
+                }
             }
             return;
         }
@@ -479,8 +655,214 @@ void HoistOuterOnlyFiltersFromSpine(LogicalOperator* op,
     }
 }
 
+bool SubtreeNonProjectionReferencesAnyTable(const LogicalOperator* op,
+                                            const std::set<size_t>& target_tables) {
+    if (!op || target_tables.empty()) return false;
+    auto check_list = [&](const std::vector<std::unique_ptr<Expression>>& exprs) {
+        for (const auto& e : exprs) {
+            if (ExpressionReferencesAnyAllowedTable(e.get(), target_tables)) return true;
+        }
+        return false;
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            if (check_list(static_cast<const LogicalGet*>(op)->filters)) return true;
+            break;
+        case LogicalOperatorType::LOGICAL_FILTER:
+            if (check_list(static_cast<const LogicalFilter*>(op)->expressions)) return true;
+            break;
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            const auto* agg = static_cast<const LogicalAggregate*>(op);
+            if (check_list(agg->groups) || check_list(agg->expressions)) return true;
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+            if (check_list(static_cast<const LogicalComparisonJoin*>(op)->conditions)) return true;
+            break;
+        case LogicalOperatorType::LOGICAL_ORDER:
+            for (const auto& o : static_cast<const LogicalOrder*>(op)->orders) {
+                if (ExpressionReferencesAnyAllowedTable(o.expression.get(), target_tables)) return true;
+            }
+            break;
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto* lim = static_cast<const LogicalLimit*>(op);
+            if (ExpressionReferencesAnyAllowedTable(lim->limit_count.get(), target_tables) ||
+                ExpressionReferencesAnyAllowedTable(lim->limit_offset.get(), target_tables)) {
+                return true;
+            }
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            if (check_list(static_cast<const LogicalDistinct*>(op)->expressions)) return true;
+            break;
+        case LogicalOperatorType::LOGICAL_WINDOW: {
+            const auto* win = static_cast<const LogicalWindow*>(op);
+            if (check_list(win->partitions)) return true;
+            for (const auto& o : win->orders) {
+                if (ExpressionReferencesAnyAllowedTable(o.expression.get(), target_tables)) return true;
+            }
+            for (const auto& we : win->window_exprs) {
+                if (check_list(we.args) ||
+                    ExpressionReferencesAnyAllowedTable(we.filter_expr.get(), target_tables)) {
+                    return true;
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    for (const auto& ch : op->children) {
+        if (SubtreeNonProjectionReferencesAnyTable(ch.get(), target_tables)) return true;
+    }
+    return false;
+}
+
+bool SubtreeAnyExpressionReferencesTables(const LogicalOperator* op,
+                                          const std::set<size_t>& target_tables) {
+    if (!op || target_tables.empty()) return false;
+    if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        for (const auto& e : static_cast<const LogicalProjection*>(op)->expressions) {
+            if (ExpressionReferencesAnyAllowedTable(e.get(), target_tables)) return true;
+        }
+    }
+    return SubtreeNonProjectionReferencesAnyTable(op, target_tables);
+}
+
+bool AllSingleTableRefsHoistableFromSpine(const LogicalOperator* op,
+                                          const std::set<size_t>& single_tables,
+                                          const std::set<size_t>& outer_tables,
+                                          bool allow_projections,
+                                          bool allow_top_throwing = true) {
+    if (!op || single_tables.empty()) return true;
+    if (!SubtreeAnyExpressionReferencesTables(op, single_tables)) return true;
+    if (SubtreeIsPullUpEmptyNorm(op)) return false;
+
+    std::set<size_t> allowed = outer_tables;
+    allowed.insert(single_tables.begin(), single_tables.end());
+
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            if (!allow_projections) {
+                for (const auto& e : static_cast<const LogicalProjection*>(op)->expressions) {
+                    if (ExpressionReferencesAnyAllowedTable(e.get(), single_tables)) return false;
+                }
+            }
+            return op->children.size() == 1 &&
+                   AllSingleTableRefsHoistableFromSpine(
+                       op->children[0].get(), single_tables, outer_tables,
+                       allow_projections, allow_top_throwing);
+        }
+        case LogicalOperatorType::LOGICAL_ORDER: {
+            for (const auto& o : static_cast<const LogicalOrder*>(op)->orders) {
+                if (ExpressionReferencesAnyAllowedTable(o.expression.get(), single_tables)) return false;
+            }
+            return op->children.size() == 1 &&
+                   AllSingleTableRefsHoistableFromSpine(
+                       op->children[0].get(), single_tables, outer_tables,
+                       allow_projections, allow_top_throwing);
+        }
+        case LogicalOperatorType::LOGICAL_DISTINCT: {
+            for (const auto& e : static_cast<const LogicalDistinct*>(op)->expressions) {
+                if (ExpressionReferencesAnyAllowedTable(e.get(), single_tables)) return false;
+            }
+            return op->children.size() == 1 &&
+                   AllSingleTableRefsHoistableFromSpine(
+                       op->children[0].get(), single_tables, outer_tables,
+                       allow_projections, allow_top_throwing);
+        }
+        case LogicalOperatorType::LOGICAL_LIMIT: {
+            const auto* lim = static_cast<const LogicalLimit*>(op);
+            if (lim->limit_with_ties || op->children.size() != 1 ||
+                ExpressionReferencesAnyAllowedTable(lim->limit_count.get(), single_tables) ||
+                ExpressionReferencesAnyAllowedTable(lim->limit_offset.get(), single_tables)) {
+                return false;
+            }
+            const bool is_limit_all =
+                !lim->limit_count ||
+                (lim->limit_count->type == ExpressionType::BOUND_CONSTANT &&
+                 static_cast<const BoundConstantExpression*>(lim->limit_count.get())->IsNull() &&
+                 !IsParamConst(static_cast<const BoundConstantExpression*>(lim->limit_count.get())));
+            int64_t cnt = -1;
+            const bool is_pos_limit =
+                is_limit_all ||
+                (TryExtractConstNonNegInt64(lim->limit_count.get(), cnt) && cnt >= 1);
+            const bool keep_top_throwing =
+                allow_top_throwing &&
+                IsZeroOrNullOffsetExpr(lim->limit_offset.get()) &&
+                is_pos_limit &&
+                !SubtreeIsPullUpEmptyNorm(op->children[0].get());
+            return AllSingleTableRefsHoistableFromSpine(
+                op->children[0].get(), single_tables, outer_tables,
+                allow_projections, keep_top_throwing);
+        }
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            const auto* flt = static_cast<const LogicalFilter*>(op);
+            bool has_rem_filter = false;
+            bool has_rem_throwing = false;
+            auto check_conj = [&](auto&& self, Expression* e) -> bool {
+                if (!e) return true;
+                if (e->type == ExpressionType::BOUND_CONJUNCTION &&
+                    static_cast<const BoundConjunctionExpression*>(e)->conjunction_kind == ConjunctionKind::AND) {
+                    for (const auto& ch : static_cast<const BoundConjunctionExpression*>(e)->children) {
+                        if (!self(self, ch.get())) return false;
+                    }
+                    return true;
+                }
+                const bool touches_single = ExpressionReferencesAnyAllowedTable(e, single_tables);
+                const bool can_hoist =
+                    ExpressionReferencesAnyAllowedTable(e, allowed) &&
+                    ExpressionReferencesOnlyAllowedTables(e, allowed) &&
+                    (allow_top_throwing || IsNonThrowingExpr(e));
+                if (touches_single && !can_hoist) return false;
+                if (!can_hoist) {
+                    if (e->type != ExpressionType::BOUND_CONSTANT) has_rem_filter = true;
+                    if (!IsNonThrowingExpr(e)) has_rem_throwing = true;
+                }
+                return true;
+            };
+            for (const auto& e : flt->expressions) {
+                if (!check_conj(check_conj, e.get())) return false;
+            }
+            if (op->children.size() != 1) return false;
+            if (has_rem_throwing) {
+                return !SubtreeAnyExpressionReferencesTables(op->children[0].get(), single_tables);
+            }
+            return AllSingleTableRefsHoistableFromSpine(
+                op->children[0].get(), single_tables, outer_tables,
+                allow_projections, allow_top_throwing && !has_rem_filter);
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (op->children.size() != 2) return false;
+            for (const auto& c : j->conditions) {
+                if (ExpressionReferencesAnyAllowedTable(c.get(), single_tables)) return false;
+            }
+            if (j->join_type == JOIN_SINGLE &&
+                !j->dependent &&
+                j->conditions.empty() &&
+                IsProvablyAtMostOneRow(op->children[1].get()) &&
+                SubtreeIsNonThrowingForEmptyPrune(op->children[1].get()) &&
+                !SubtreeAnyExpressionReferencesTables(op->children[1].get(), single_tables)) {
+                return AllSingleTableRefsHoistableFromSpine(
+                    op->children[0].get(), single_tables, outer_tables,
+                    allow_projections, allow_top_throwing);
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
 void HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator>& node,
+                                           const LogicalOperator* spine_root,
                                            const std::set<size_t>& outer_tables,
+                                           bool allow_projections,
                                            std::vector<std::unique_ptr<LogicalOperator>>& hoisted_singles) {
     if (!node) return;
     switch (node->type) {
@@ -489,13 +871,15 @@ void HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator>& nod
         case LogicalOperatorType::LOGICAL_ORDER:
         case LogicalOperatorType::LOGICAL_DISTINCT:
             if (node->children.size() == 1) {
-                HoistUncorrelatedSingleJoinsFromSpine(node->children[0], outer_tables, hoisted_singles);
+                HoistUncorrelatedSingleJoinsFromSpine(
+                    node->children[0], spine_root, outer_tables, allow_projections, hoisted_singles);
             }
             return;
         case LogicalOperatorType::LOGICAL_LIMIT: {
             const auto* lim = static_cast<const LogicalLimit*>(node.get());
             if (!lim->limit_with_ties && node->children.size() == 1) {
-                HoistUncorrelatedSingleJoinsFromSpine(node->children[0], outer_tables, hoisted_singles);
+                HoistUncorrelatedSingleJoinsFromSpine(
+                    node->children[0], spine_root, outer_tables, allow_projections, hoisted_singles);
             }
             return;
         }
@@ -505,10 +889,18 @@ void HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator>& nod
                 return;
             }
             if (j->join_type == JOIN_SINGLE && !j->dependent && !j->has_mark_index && j->conditions.empty()) {
-                HoistUncorrelatedSingleJoinsFromSpine(node->children[0], outer_tables, hoisted_singles);
+                HoistUncorrelatedSingleJoinsFromSpine(
+                    node->children[0], spine_root, outer_tables, allow_projections, hoisted_singles);
                 std::set<size_t> forbidden = outer_tables;
                 decorrelate_detail::CollectExposedOutputTables(node->children[0].get(), forbidden);
+                std::set<size_t> single_tables;
+                decorrelate_detail::CollectExposedOutputTables(node->children[1].get(), single_tables);
+                const bool refs_ok =
+                    (allow_projections && !SubtreeNonProjectionReferencesAnyTable(spine_root, single_tables)) ||
+                    AllSingleTableRefsHoistableFromSpine(
+                        spine_root, single_tables, outer_tables, allow_projections, /*allow_top_throwing=*/true);
                 if (!SubtreeReferencesAnyTableSet(node->children[1].get(), forbidden) &&
+                    refs_ok &&
                     IsProvablyAtMostOneRow(node->children[1].get()) &&
                     SubtreeIsNonThrowingForEmptyPrune(node->children[1].get())) {
                     auto left_child = std::move(node->children[0]);
@@ -519,8 +911,10 @@ void HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator>& nod
                 return;
             }
             if (j->join_type == JOIN_INNER && !j->dependent && !j->null_aware_mark) {
-                HoistUncorrelatedSingleJoinsFromSpine(node->children[0], outer_tables, hoisted_singles);
-                HoistUncorrelatedSingleJoinsFromSpine(node->children[1], outer_tables, hoisted_singles);
+                HoistUncorrelatedSingleJoinsFromSpine(
+                    node->children[0], spine_root, outer_tables, allow_projections, hoisted_singles);
+                HoistUncorrelatedSingleJoinsFromSpine(
+                    node->children[1], spine_root, outer_tables, allow_projections, hoisted_singles);
             }
             return;
         }
@@ -1029,6 +1423,13 @@ void StripSemiAntiMarkRedundantLimit(std::unique_ptr<LogicalOperator>& right_chi
     if (lim->limit_with_ties || !IsZeroOrNullOffsetExpr(lim->limit_offset.get())) {
         return;
     }
+    /* In PostgreSQL, LIMIT (including LIMIT ALL) inside a subquery acts as a
+     * pull_up_subqueries barrier: do not strip it above a statically empty
+     * child, otherwise the join collapses into a pull-up One-Time Filter: false
+     * and erases throwing outer filters on the preserved/probing side. */
+    if (SubtreeIsStaticallyEmptyPreDecorrelate(lim->children[0].get())) {
+        return;
+    }
     if (!lim->limit_count ||
         (lim->limit_count->type == ExpressionType::BOUND_CONSTANT &&
          static_cast<const BoundConstantExpression*>(lim->limit_count.get())->IsNull() &&
@@ -1093,7 +1494,9 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
         StripSemiAntiMarkRedundantDistinct(plan->children[1], join->conditions, changed);
         if ((join->join_type == JOIN_SEMI || join->join_type == JOIN_ANTI) &&
             SubtreeIsStaticallyEmptyPreDecorrelate(plan->children[1].get()) &&
-            SubtreeIsNonThrowingForEmptyPrune(plan->children[1].get())) {
+            SubtreeIsNonThrowingForEmptyPrune(plan->children[1].get()) &&
+            (SubtreeIsPullUpEmptyNorm(plan->children[1].get()) ||
+             SubtreeIsNonThrowingForEmptyPrune(plan->children[0].get()))) {
             if (join->join_type == JOIN_SEMI) {
                 auto flt = std::make_unique<LogicalFilter>();
                 flt->estimated_cardinality = 0;
@@ -1124,29 +1527,34 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
     const bool has_top_ungrouped_agg =
         (decorrelate_detail::FindTopUngroupedAggregate(plan->children[1].get(), nullptr) != nullptr);
 
-    /* Hoist outer-only non-throwing filter conjuncts out of JOIN_INNER / JOIN_SEMI
-     * dependent subtrees so inner LIMIT/JOIN blocks can become uncorrelated. */
-    if (!has_top_ungrouped_agg && !join->null_aware_mark &&
-        (join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI)) {
-        std::vector<std::unique_ptr<Expression>> hoisted;
-        HoistOuterOnlyFiltersFromSpine(plan->children[1].get(), hoistable_outer_tables, hoisted);
-        if (!hoisted.empty()) {
-            auto left_flt = std::make_unique<LogicalFilter>();
-            left_flt->estimated_cardinality = plan->children[0]->estimated_cardinality;
-            left_flt->expressions = std::move(hoisted);
-            left_flt->children.push_back(std::move(plan->children[0]));
-            plan->children[0] = std::move(left_flt);
+    auto refresh_branch_guard = [&]() {
+        if (!dependent_join->has_branch_guard) {
+            return;
+        }
+        for (const auto& c : join->conditions) {
+            if (!IsNonThrowingExpr(c.get())) {
+                return;
+            }
+        }
+        if ((join->join_type != JOIN_SINGLE || IsProvablyAtMostOneRow(plan->children[1].get())) &&
+            SubtreeIsNonThrowingForEmptyPrune(plan->children[1].get())) {
+            dependent_join->has_branch_guard = false;
             changed = true;
         }
-    }
+    };
+    refresh_branch_guard();
 
-    /* Hoist uncorrelated scalar JOIN_SINGLE subqueries out of JOIN_INNER
-     * dependent subtrees onto children[0] BEFORE lifting pass-through projections,
-     * so hoisted scalar tables join exposed_left_tables and can also be lifted out
-     * of dependent inner projections in the same pass. */
-    if (!has_top_ungrouped_agg && join->join_type == JOIN_INNER) {
+    /* Hoist uncorrelated scalar JOIN_SINGLE subqueries (InitPlans) out of
+     * JOIN_INNER / JOIN_SEMI dependent subtrees onto children[0] FIRST, so
+     * SubPlan-level One-Time Filters referencing (InitPlan, outer_cols) can be
+     * hoisted together in their original evaluation order. */
+    if (!has_top_ungrouped_agg && !join->null_aware_mark &&
+        (join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI)) {
+        const bool allow_proj_refs = (join->join_type == JOIN_INNER);
         std::vector<std::unique_ptr<LogicalOperator>> hoisted_singles;
-        HoistUncorrelatedSingleJoinsFromSpine(plan->children[1], hoistable_outer_tables, hoisted_singles);
+        HoistUncorrelatedSingleJoinsFromSpine(
+            plan->children[1], plan->children[1].get(), hoistable_outer_tables,
+            allow_proj_refs, hoisted_singles);
         if (!hoisted_singles.empty()) {
             for (auto& single_op : hoisted_singles) {
                 decorrelate_detail::CollectExposedOutputTables(single_op->children[1].get(), exposed_left_tables);
@@ -1155,6 +1563,30 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
                 single_op->children[0] = std::move(plan->children[0]);
                 plan->children[0] = std::move(single_op);
             }
+            changed = true;
+            refresh_branch_guard();
+        }
+    }
+
+    /* Hoist outer-only filter conjuncts out of JOIN_INNER / JOIN_SEMI
+     * dependent subtrees so inner LIMIT/JOIN blocks can become uncorrelated.
+     * Preserve outer-only branch guards inside children[1] when has_branch_guard
+     * remains active so FlattenDependentJoinWithDelimGet gates throwing leaves. */
+    if (!has_top_ungrouped_agg && !join->null_aware_mark &&
+        !dependent_join->has_branch_guard &&
+        (join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI)) {
+        std::vector<std::unique_ptr<Expression>> hoisted;
+        const bool outer_has_throwing =
+            !SubtreeIsNonThrowingForEmptyPrune(plan->children[0].get());
+        HoistOuterOnlyFiltersFromSpine(
+            plan->children[1].get(), hoistable_outer_tables, hoisted,
+            /*allow_top_throwing=*/true, outer_has_throwing);
+        if (!hoisted.empty()) {
+            auto left_flt = std::make_unique<LogicalFilter>();
+            left_flt->estimated_cardinality = plan->children[0]->estimated_cardinality;
+            left_flt->expressions = std::move(hoisted);
+            left_flt->children.push_back(std::move(plan->children[0]));
+            plan->children[0] = std::move(left_flt);
             changed = true;
         }
     }
@@ -1473,7 +1905,13 @@ std::unique_ptr<LogicalOperator> PlannerNormalizer::Normalize(std::unique_ptr<Lo
         return nullptr;
     }
 
-    RemoveUnusedColumns remove_unused_columns;
+    /* Match PostgreSQL's remove_unused_subquery_outputs before constant-NULL folding
+     * collapses live CASE/boolean expressions that reference scalar SubPlans. */
+    {
+        RemoveUnusedColumns initial_dead_output_pruner(/*allow_unsafe_single_prune=*/true);
+        plan = initial_dead_output_pruner.Optimize(std::move(plan));
+    }
+    RemoveUnusedColumns remove_unused_columns(/*allow_unsafe_single_prune=*/false);
     for (size_t iteration = 0; iteration < MAX_PLANNER_NORMALIZATION_ROUNDS; ++iteration) {
         bool iteration_changed = false;
         (void) PropagateNonNullableProjectionConstants(plan.get(), iteration_changed);

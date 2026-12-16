@@ -1696,10 +1696,40 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		 (max_groups >= 32768u && TdcLayoutHasAnyString(layout)))) ? 64u : 1u;
 	const bool ungrouped_shared_distinct =
 		(layout->column_count == 0 && has_any_distinct && !single_count_distinct_fast);
-	const uint32_t partition_count =
+	auto *budget = ResolveBufferState(ctx);
+	uint64_t small_seg_bytes = 262336u;
+	uint64_t large_seg_bytes = 1048752u;
+	if (ctx.control != nullptr)
+	{
+		if (DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+		{
+			if (const auto *a = buffer::YaapSharedSegmentArenaResolve(
+					ctx.dsa, ctx.control->shared_segment_arena_root);
+				a != nullptr && a->segment_size > 0)
+				small_seg_bytes = a->segment_size;
+		}
+		if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
+		{
+			if (const auto *a = buffer::YaapSharedSegmentArenaResolve(
+					ctx.dsa, ctx.control->large_shared_segment_arena_root);
+				a != nullptr && a->segment_size > 0)
+				large_seg_bytes = a->segment_size;
+		}
+	}
+
+	uint32_t partition_count =
 		(use_single_state || ungrouped_shared_distinct) ? 1u :
 		std::max(min_parts, std::min(max_parts,
 			HashAggChoosePartitionCount(workers, layout->row_width)));
+	if (!has_any_distinct && budget != nullptr && budget->hard_limit > 0)
+	{
+		while (partition_count > 1u &&
+			   static_cast<uint64_t>(partition_count) * small_seg_bytes >
+				   budget->hard_limit / 6u)
+		{
+			partition_count >>= 1;
+		}
+	}
 	const uint32_t per_partition_groups = PartitionRowCapacity(max_groups, partition_count);
 	const uint32_t initial_global_partition_rows = InitialPartitionRows(ctx, layout,
 		max_groups, partition_count, workers);
@@ -1735,8 +1765,7 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 	}
 
 	uint32_t global_aht_init_rows = initial_global_partition_rows;
-	if (auto *budget = ResolveBufferState(ctx);
-		budget != nullptr && budget->hard_limit > 0 && partition_count > 0)
+	if (budget != nullptr && budget->hard_limit > 0 && partition_count > 0)
 	{
 		const uint64_t aht_budget_divisor = max_groups >= 10000000u ? 8u : 32u;
 		const uint32_t aht_cap_rows = max_groups >= 10000000u ? 524288u : 131072u;
@@ -1750,7 +1779,10 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		if (capped > global_aht_init_rows)
 			global_aht_init_rows = capped;
 	}
-	const bool prefer_large_arena = max_groups >= 200000u;
+	const bool prefer_large_arena =
+		(max_groups >= 200000u) &&
+		(budget == nullptr || budget->hard_limit == 0 ||
+		 static_cast<uint64_t>(partition_count) * large_seg_bytes <= budget->hard_limit / 4u);
 
 	for (uint32_t part_idx = 0; part_idx < partition_count; ++part_idx)
 	{
@@ -1975,12 +2007,36 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		dsa_get_address(ctx.dsa, state->local_partitions_dp));
 	state->segmented_writers.resize(state->partition_count);
 
+	auto *local_budget = ResolveBufferState(ctx);
+	uint64_t local_small_seg_bytes = 262336u;
+	if (ctx.control != nullptr && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+	{
+		if (const auto *a = buffer::YaapSharedSegmentArenaResolve(
+				ctx.dsa, ctx.control->shared_segment_arena_root);
+			a != nullptr && a->segment_size > 0)
+			local_small_seg_bytes = a->segment_size;
+	}
+	const uint32_t local_slots = global.payload != nullptr
+		? std::max<uint32_t>(1u, global.payload->local_state_slot_count)
+		: EffectiveWorkerCount(ctx);
+	const uint64_t local_seg_footprint =
+		static_cast<uint64_t>(local_slots + 1u) *
+		state->partition_count * local_small_seg_bytes;
+	const bool allow_local_segment_backed =
+		(local_budget == nullptr || local_budget->hard_limit == 0 ||
+		 local_seg_footprint <= local_budget->hard_limit / 2u) &&
+		(local_budget == nullptr || local_budget->soft_limit == 0 ||
+		 local_seg_footprint <= std::max<uint64_t>(
+			 local_budget->soft_limit * 2u,
+			 local_budget->hard_limit > 0 ? local_budget->hard_limit / 3u : 0u));
+
 	bool any_segment_backed = false;
 	for (uint32_t part_idx = 0; part_idx < state->partition_count; ++part_idx)
 	{
 		HashAggPartition &part = state->local_partitions[part_idx];
 		LWLockInitialize(&part.mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-		if (!state->has_distinct_count &&
+		if (allow_local_segment_backed &&
+			!state->has_distinct_count &&
 			!IsSingleStateAggregate(state->layout) &&
 			global.partitions != nullptr && global.partitions[part_idx].segment_backed &&
 			initial_local_partition_rows >= kMinLocalSegmentBackedRows &&

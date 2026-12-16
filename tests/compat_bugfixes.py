@@ -285,6 +285,7 @@ def teardown_schema():
     run_sql(f"""
 DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;
 DROP ROLE IF EXISTS yaap_acl_unpriv_{os.getpid()};
+DROP ROLE IF EXISTS yaap_r49517_unpriv_{os.getpid()};
 """)
 
 
@@ -3330,6 +3331,383 @@ FOR EACH STATEMENT EXECUTE FUNCTION pr81_after_ins_trig_fn();
     print('[PASS] pr81_executor_finish_and_xact_abort_nesting_recovery', flush=True)
 
 
+def test_sqlsmith_run_49517828515_fixes():
+    """Regression coverage for Nightly SQLsmith Run #49517828515 (Issues #84-#88 + 9 deferred_cap clusters)."""
+    unpriv_role = f'yaap_r49517_unpriv_{os.getpid()}'
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP ROLE IF EXISTS {unpriv_role};
+CREATE ROLE {unpriv_role} NOLOGIN;
+
+CREATE TABLE r49517_base (
+    id int NOT NULL,
+    grp int,
+    bad_flags text NOT NULL,
+    payload text
+);
+INSERT INTO r49517_base VALUES
+  (1, 10, 'invalid_flags', 'alpha'),
+  (2, 20, 'invalid_flags', 'beta'),
+  (3, 10, 'invalid_flags', 'gamma');
+
+CREATE TABLE r49517_empty (
+    id int NOT NULL,
+    txt text
+);
+
+CREATE TABLE r49517_big (
+    id int NOT NULL,
+    g1 text,
+    g2 text,
+    v int
+);
+INSERT INTO r49517_big
+SELECT i,
+       'grp_a_' || (i % 97)::text || '_' || repeat('x', 24),
+       'grp_b_' || (i % 53)::text || '_' || repeat('y', 24),
+       i % 100
+FROM generate_series(1, 1200) i;
+
+CREATE TABLE r49517_secret (secret_col text);
+INSERT INTO r49517_secret VALUES ('top_secret');
+
+CREATE FUNCTION {SCHEMA}.r49517_denied_fn(int4) RETURNS int4
+  AS 'int4inc' LANGUAGE internal IMMUTABLE STRICT PARALLEL SAFE;
+REVOKE ALL ON FUNCTION {SCHEMA}.r49517_denied_fn(int4) FROM PUBLIC;
+REVOKE ALL ON TABLE r49517_secret FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA {SCHEMA} TO {unpriv_role};
+GRANT SELECT ON r49517_base, r49517_empty, r49517_big TO {unpriv_role};
+
+ANALYZE r49517_base;
+ANALYZE r49517_empty;
+ANALYZE r49517_big;
+""")
+
+    # 1. Cluster 1 (#84, #85): Self-comparison contradiction (col < col) + runtime 0-row
+    #    pipeline gating across multi-way CROSS_PRODUCT and HASH_JOIN + uncorrelated JOIN_SINGLE gate.
+    assert_parity(
+        'run49517828515_self_contradiction_and_zero_row_join_gate',
+        'SELECT count(*) FROM r49517_big a '
+        'CROSS JOIN r49517_big b '
+        'INNER JOIN (SELECT id FROM r49517_big c WHERE c.id < c.id) e ON a.id = e.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+    assert_parity(
+        'run49517828515_uncorrelated_single_only_gate_short_circuits_cross_product',
+        'SELECT count(*) FROM r49517_big a CROSS JOIN r49517_big b '
+        'WHERE (SELECT max(id) FROM r49517_base) < 0;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+
+    # 2. Cluster 2 (182820426aa6): Parallel wide-group HashAggregate under tight
+    #    memory_limit=64MB, memory_soft_limit=1MB must not exhaust shared-segment arena (53200).
+    assert_parity(
+        'run49517828515_hash_agg_segment_budget_under_64mb_soft_1mb',
+        'SELECT count(*), sum(s) FROM ('
+        '  SELECT g1, g2, sum(v) AS s, max(g1), min(g2) '
+        '  FROM r49517_big GROUP BY g1, g2'
+        ') sub;',
+        expect_yaap=True,
+        extra_setup='SET pg_yaap.memory_limit = 64;\nSET pg_yaap.memory_soft_limit = 1;\n',
+        workers_list=(1, 4),
+    )
+
+    # 3. Cluster 3 & 4 (#86 49120f7dd418, 1eafe9088c66):
+    #    - Plan-time eval_const_expressions error over empty table delegates cleanly to PG;
+    #    - runtime_derived NULL (from CASE / NOT NULL Var) and NULLIF equality must NOT erase throwing args.
+    assert_error(
+        'run49517828515_plan_time_const_eval_error_on_empty_table',
+        'SELECT 1 FROM r49517_empty '
+        'WHERE pg_catalog.numrange(NULL, NULL, CAST(pg_catalog.icu_unicode_version() AS text)) '
+        '      <@ pg_catalog.nummultirange();',
+        'invalid range bound flags',
+        expect_yaap=None,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'run49517828515_nullif_not_null_case_preserves_throwing_rhs',
+        'SELECT NULLIF('
+        '  CASE WHEN r.id IS NOT NULL THEN NULL ELSE CAST(NULL AS daterange) END, '
+        '  pg_catalog.daterange(NULL, NULL, r.bad_flags)'
+        ') FROM r49517_base r;',
+        'invalid range bound flags',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'run49517828515_runtime_case_null_preserves_throwing_lhs',
+        'SELECT NULL FROM r49517_base r '
+        'WHERE pg_catalog.range_send(pg_catalog.numrange(NULL, NULL, (SELECT bad_flags FROM r49517_base LIMIT 1))) '
+        '   ~~ CASE WHEN r.id < r.id THEN NULL '
+        '           ELSE CASE WHEN CAST(NULL AS int4) = r.grp OR FALSE THEN NULL ELSE CAST(NULL AS bytea) END '
+        '      END;',
+        'invalid range bound flags',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 4. 1eafe9088c66 & #87 (0b7869327ab1):
+    #    JOIN_SINGLE whose output column becomes unreferenced after CASE-NULL folding
+    #    must NOT be pruned by RemoveUnusedColumns when it can return >1 rows or throw.
+    for qname, qsql, err_sub in [
+        (
+            'run49517828515_folded_case_unreferenced_multirow_scalar_subquery_not_pruned',
+            'SELECT NULL AS c0 '
+            'WHERE CASE WHEN (SELECT b.id FROM r49517_base b) IS NULL THEN NULL ELSE NULL END IS NULL;',
+            'more than one row returned by a subquery used as an expression',
+        ),
+        (
+            'run49517828515_folded_case_unreferenced_throwing_scalar_subquery_not_pruned',
+            'SELECT NULL AS c0 '
+            'WHERE CASE WHEN (SELECT 1 / (b.id - 1) FROM r49517_base b ORDER BY b.id LIMIT 1) IS NULL '
+            '           THEN NULL ELSE NULL END IS NULL;',
+            'division by zero',
+        ),
+    ]:
+        pg_chk = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
+        if pg_chk.returncode == 0 or err_sub not in pg_chk.stderr.lower():
+            raise AssertionError(f'{qname} PG baseline mismatch: {pg_chk.stderr}')
+        assert_error(qname, qsql, err_sub, expect_yaap=True, workers_list=(1, 2))
+    assert_parity(
+        'run49517828515_derived_table_unused_scalar_subquery_pruned_like_pg',
+        'SELECT sub.id FROM ('
+        '  SELECT r.id, '
+        '         (SELECT b.id FROM r49517_base b) AS unused_multi, '
+        '         (SELECT 1 / (b.id - 1) FROM r49517_base b ORDER BY b.id LIMIT 1) AS unused_throw '
+        '  FROM r49517_base r LIMIT 10'
+        ') sub ORDER BY sub.id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'run49517828515_issue87_pulled_up_initplan_onetime_filter_short_circuits_scan_error',
+        'SELECT sub.c0 FROM ('
+        '  SELECT (SELECT v FROM r49517_big WHERE id = 1 LIMIT 1) AS c0 '
+        '  FROM r49517_base r '
+        '  WHERE pg_catalog.int4range(NULL, NULL, (SELECT bad_flags FROM r49517_base LIMIT 1)) @> r.id'
+        ') sub WHERE sub.c0 IS NULL;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 5. #88 (98f982f412fc), 5ee0d34dcf18, 92d59c109849:
+    #    - Strict function lacking ACL_EXECUTE with runtime-NULL argument or behind FALSE AND still raises 42501;
+    #    - Dead SubLink under const-false/NULL AND is pruned before RTEPermissionInfo flattening.
+    role_setup = f'SET ROLE {unpriv_role};\n'
+    acl_null_q = (
+        f'SELECT 1 FROM r49517_base r '
+        f'WHERE (r.id < r.id) AND '
+        f'{SCHEMA}.r49517_denied_fn(CASE WHEN r.id > 0 THEN CAST(NULL AS int4) ELSE CAST(NULL AS int4) END) > 0;'
+    )
+    pg_acl_chk = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + acl_null_q)
+    if pg_acl_chk.returncode == 0 or 'permission denied for function' not in pg_acl_chk.stderr.lower():
+        raise AssertionError(f'PG baseline ACL check failed: {pg_acl_chk.stderr}')
+    assert_error(
+        'run49517828515_no_exec_acl_not_erased_by_runtime_null_or_contradiction_and',
+        acl_null_q,
+        'permission denied for function',
+        expect_yaap=True,
+        extra_setup=role_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'run49517828515_const_null_and_prunes_dead_unprivileged_sublink',
+        'SELECT NULL AS c0 WHERE NULL AND (SELECT secret_col FROM r49517_secret LIMIT 1) IS NOT NULL;',
+        expect_yaap=True,
+        extra_setup=role_setup,
+        workers_list=(1, 2),
+    )
+
+    # 6. Subquery pull-up LIMIT barrier vs pull-up-able WHERE false (9a2b0808f49f, 9631e47daec5):
+    #    - With LIMIT inside subquery, pull-up is blocked so outer One-Time Filter runs and raises 42704;
+    #    - Without LIMIT inside subquery, WHERE false pulls up and short-circuits outer One-Time Filter.
+    assert_error(
+        'run49517828515_limit_subquery_blocks_empty_pullup_before_outer_onetime_filter',
+        'SELECT sub.id FROM (SELECT id FROM r49517_base WHERE FALSE LIMIT 5) sub '
+        'WHERE pg_catalog.current_setting((SELECT bad_flags FROM r49517_base LIMIT 1)) = (SELECT payload FROM r49517_base LIMIT 1);',
+        'unrecognized configuration parameter',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'run49517828515_non_limit_empty_subquery_pulls_up_before_outer_onetime_filter',
+        'SELECT sub.c0 FROM ('
+        '  SELECT (SELECT id FROM r49517_base LIMIT 1) AS c0 '
+        '  FROM (SELECT id FROM r49517_base WHERE id > 0) inner_s '
+        '  WHERE FALSE'
+        ') sub '
+        'WHERE pg_catalog.current_setting((SELECT bad_flags FROM r49517_base LIMIT 1)) = (SELECT payload FROM r49517_base LIMIT 1);',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    # 7. Deep review regressions:
+    #    7a. (A INNER JOIN EmptyB) RIGHT JOIN C and FULL OUTER JOIN C must preserve
+    #        all unmatched rows of C even when the upstream probe pipeline short-circuits.
+    for pprobe in ('on', 'off'):
+        assert_parity(
+            f'run49517828515_rv_short_circuit_probe_right_join_preserves_build_pprobe_{pprobe}',
+            'SELECT a.id, c.id, c.payload '
+            'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
+            'RIGHT JOIN r49517_base c ON a.id = c.id '
+            'ORDER BY c.id;',
+            expect_yaap=True,
+            extra_setup=f'SET pg_yaap.hash_join_partition_probe = {pprobe};\n',
+            workers_list=(1, 4),
+        )
+        assert_parity(
+            f'run49517828515_rv_short_circuit_probe_full_join_preserves_build_pprobe_{pprobe}',
+            'SELECT a.id, c.id, c.payload '
+            'FROM (r49517_base a INNER JOIN r49517_empty e ON a.id = e.id) '
+            'FULL OUTER JOIN r49517_base c ON a.id = c.id '
+            'ORDER BY c.id NULLS LAST;',
+            expect_yaap=True,
+            extra_setup=f'SET pg_yaap.hash_join_partition_probe = {pprobe};\n',
+            workers_list=(1, 4),
+        )
+
+    #    7b. Merged UNION ALL probe MetaPipeline where one branch short-circuits on a
+    #        0-row build gate while a sibling branch probes a partitioned/spilling HashJoin.
+    assert_parity(
+        'run49517828515_rv_union_all_partial_short_circuit_shared_hybrid_probe',
+        'SELECT count(*), sum(c.v) FROM ('
+        '  SELECT a.id FROM r49517_big a INNER JOIN r49517_empty e ON a.id = e.id '
+        '  UNION ALL '
+        '  SELECT b.id FROM r49517_big b WHERE b.id <= 400'
+        ') u INNER JOIN r49517_big c ON u.id = c.id;',
+        expect_yaap=True,
+        extra_setup=(
+            'SET pg_yaap.hash_join_partition_probe = on;\n'
+            'SET pg_yaap.memory_limit = 64;\n'
+            'SET pg_yaap.memory_soft_limit = 1;\n'
+        ),
+        workers_list=(1, 4),
+    )
+
+    #    7c. Multi-way star join with non-empty dimension builds (concurrent builds preserved).
+    assert_parity(
+        'run49517828515_rv_multiway_concurrent_dimension_builds_star_join',
+        'SELECT count(*), sum(f.v) '
+        'FROM r49517_big f '
+        'INNER JOIN r49517_base d1 ON (f.id % 3) + 1 = d1.id '
+        'INNER JOIN r49517_base d2 ON d1.id = d2.id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+
+    #    7d. PREPARE as privileged user + SET ROLE unpriv + EXECUTE must enforce custom
+    #        pg_proc ACL even behind a contradictory runtime predicate (r.id < r.id).
+    prep_acl_sql = (
+        'PREPARE p_r49517_role_switch AS '
+        f'SELECT 1 FROM r49517_base r WHERE (r.id < r.id) AND {SCHEMA}.r49517_denied_fn(r.id) > 0;\n'
+        f'SET ROLE {unpriv_role};\n'
+        'EXECUTE p_r49517_role_switch;\n'
+    )
+    pg_prep_acl = run_sql(setup_prefix(workers=1, enabled=False) + prep_acl_sql)
+    if pg_prep_acl.returncode == 0 or 'permission denied for function' not in pg_prep_acl.stderr.lower():
+        raise AssertionError(f'PG baseline PREPARE+SET ROLE ACL check failed:\n{pg_prep_acl.stderr}')
+    for w in (1, 2):
+        yaap_prep_acl = run_sql(setup_prefix(workers=w, enabled=True) + prep_acl_sql)
+        if yaap_prep_acl.returncode == 0 or 'permission denied for function' not in yaap_prep_acl.stderr.lower():
+            raise AssertionError(
+                f'YAAP PREPARE+SET ROLE ACL check failed (workers={w}):\n'
+                f'stdout={yaap_prep_acl.stdout}\nstderr={yaap_prep_acl.stderr}'
+            )
+    print('[PASS] run49517828515_rv_prepare_set_role_execute_custom_proacl_enforced', flush=True)
+
+    #    7e. Plan-time constant HOST_ADAPTER evaluation order & runtime_derived ACL parity:
+    #        - FALSE before constant HOST_ADAPTER error short-circuits left-to-right (0 rows on YAAP);
+    #        - Constant HOST_ADAPTER error before FALSE or beside (r.id < r.id) raises 22000 like PG;
+    #        - runtime_derived (r.id IS NULL) on NOT NULL column still enforces custom function ACL.
+    assert_parity(
+        'run49517828515_rv_false_and_short_circuits_trailing_const_error',
+        "SELECT 1 FROM r49517_empty WHERE FALSE AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'run49517828515_rv_false_and_sublink_short_circuits_trailing_const_error',
+        'SELECT 1 FROM r49517_empty '
+        'WHERE FALSE AND EXISTS (SELECT 1 FROM r49517_base) '
+        "  AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    for qname, qsql in (
+        (
+            'run49517828515_rv_plan_time_const_error_before_and_false',
+            "SELECT 1 FROM r49517_empty WHERE (pg_catalog.int4range(10, 1, '[]') @> 5) AND FALSE;",
+        ),
+        (
+            'run49517828515_rv_plan_time_const_error_with_sublink_before_and_false',
+            'SELECT 1 FROM r49517_empty '
+            'WHERE EXISTS (SELECT 1 FROM r49517_base) '
+            "  AND (pg_catalog.int4range(10, 1, '[]') @> 5) AND FALSE;",
+        ),
+        (
+            'run49517828515_rv_plan_time_const_error_behind_self_contradiction',
+            "SELECT 1 FROM r49517_empty r WHERE (r.id < r.id) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
+        ),
+        (
+            'run49517828515_rv_plan_time_const_error_behind_not_null_is_null',
+            "SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
+        ),
+    ):
+        pg_c_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
+        if pg_c_err.returncode == 0 or 'range lower bound' not in pg_c_err.stderr.lower():
+            raise AssertionError(f'{qname} PG baseline mismatch:\n{pg_c_err.stderr}')
+        assert_error(
+            qname,
+            qsql,
+            'range lower bound',
+            expect_yaap=None,
+            workers_list=(1, 2),
+        )
+    # PG 18 restriction_is_always_false prunes sibling quals under top-level (not_null_col IS NULL)
+    # and NOT (not_null_col IS NOT NULL), while still enforcing ACL in SELECT targetlist and behind
+    # CASE-folded runtime_derived FALSE.
+    assert_parity(
+        'run49517828515_rv_top_level_not_null_is_null_prunes_sibling_qual_acl_like_pg18',
+        f'SELECT 1 FROM r49517_base r WHERE (r.id IS NULL) AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
+        expect_yaap=True,
+        extra_setup=role_setup,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'run49517828515_rv_top_level_negated_not_null_prunes_sibling_qual_acl_like_pg18',
+        f'SELECT 1 FROM r49517_base r WHERE NOT (r.id IS NOT NULL) AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
+        expect_yaap=True,
+        extra_setup=role_setup,
+        workers_list=(1, 2),
+    )
+    for qname, qsql in (
+        (
+            'run49517828515_rv_select_targetlist_acl_enforced_under_not_null_is_null',
+            f'SELECT {SCHEMA}.r49517_denied_fn(r.id) FROM r49517_base r WHERE (r.id IS NULL);',
+        ),
+        (
+            'run49517828515_rv_case_folded_not_null_false_preserves_no_exec_acl',
+            f'SELECT 1 FROM r49517_base r '
+            f'WHERE (CASE WHEN r.id IS NOT NULL THEN FALSE ELSE TRUE END) '
+            f'  AND {SCHEMA}.r49517_denied_fn(r.id) > 0;',
+        ),
+    ):
+        pg_nn_acl = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
+        if pg_nn_acl.returncode == 0 or 'permission denied for function' not in pg_nn_acl.stderr.lower():
+            raise AssertionError(f'{qname} PG baseline ACL check failed:\n{pg_nn_acl.stderr}')
+        assert_error(
+            qname,
+            qsql,
+            'permission denied for function',
+            expect_yaap=True,
+            extra_setup=role_setup,
+            workers_list=(1, 2),
+        )
+
+
 def main():
     setup_schema()
     try:
@@ -3370,6 +3748,7 @@ def main():
         test_pr79_review_fixes()
         test_sqlsmith_run_49334757102_fixes()
         test_pr81_review_fixes()
+        test_sqlsmith_run_49517828515_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

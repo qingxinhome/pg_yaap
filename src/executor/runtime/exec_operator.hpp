@@ -95,6 +95,15 @@ public:
 	virtual bool BlocksUpstreamEarlySaturation() const { return HasFinalExecute(); }
 	virtual bool EmitsEarlySaturationOnFinish() const { return false; }
 	virtual bool CanShortCircuitBeforeSource() const { return false; }
+	virtual bool IsZeroOutputShortCircuited(ExecCtx &ctx) const {
+		(void) ctx;
+		return false;
+	}
+
+	virtual void OnPipelineShortCircuited(ExecCtx &ctx)
+	{
+		(void) ctx;
+	}
 
 	virtual void InitializeSharedSourceState(ExecCtx &ctx) { (void) ctx; }
 	virtual void InitializeSharedOperatorState(ExecCtx &ctx) { (void) ctx; }

@@ -25,6 +25,7 @@ extern "C" {
 #include <utility>
 #include <vector>
 
+#include "compiler/pipeline_graph_builder.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/exec_operator.hpp"
@@ -1174,6 +1175,78 @@ static void TestTopologicalDrainFirstIndependentOfPipelineIdOrder() {
     assert(pg_atomic_read_u32(&arena.control->events_remaining) == 0);
 }
 
+static void TestPipelineGraphBuilderGatesAndDependsOnMeta() {
+    using pg_yaap::compiler_detail::PipelineGraphBuilder;
+
+    /* 1. HASH_JOIN_SOURCE in build-result-scanning modes (RIGHT / FULL / BUILD_ANTI)
+     *    must NEVER inherit upstream probe gate_channels, whereas INNER inherits them. */
+    {
+        PipelineGraphBuilder b;
+        OpDescriptor scan_desc{};
+        scan_desc.kind = OpKind::SEQ_SCAN;
+        const uint32_t probe_pid = b.EmitLeafSource(scan_desc);
+        const SharedChannelId gate_ch = b.AllocChannel(b.AllocOperatorId());
+        b.AddGateChannel(probe_pid, gate_ch);
+
+        OpDescriptor right_src{};
+        right_src.kind = OpKind::HASH_JOIN_SOURCE;
+        right_src.operator_id = b.AllocOperatorId();
+        right_src.body.hash_join.join_mode = HashJoinMatchMode::RIGHT;
+        const uint32_t right_child_pid = b.CreateChildSourcePipeline(probe_pid, right_src);
+        assert(b.Pipeline(right_child_pid).gate_channels.empty());
+
+        PipelineGraphBuilder b_inner;
+        const uint32_t inner_probe = b_inner.EmitLeafSource(scan_desc);
+        const SharedChannelId inner_gate = b_inner.AllocChannel(b_inner.AllocOperatorId());
+        b_inner.AddGateChannel(inner_probe, inner_gate);
+        OpDescriptor inner_src = right_src;
+        inner_src.operator_id = b_inner.AllocOperatorId();
+        inner_src.body.hash_join.join_mode = HashJoinMatchMode::INNER;
+        const uint32_t inner_child = b_inner.CreateChildSourcePipeline(inner_probe, inner_src);
+        assert(b_inner.Pipeline(inner_child).gate_channels.size() == 1 &&
+               b_inner.Pipeline(inner_child).gate_channels[0] == inner_gate);
+    }
+
+    /* 2. Merged UNION ALL MetaPipeline: child source pipeline inherits ONLY the
+     *    intersection of gate_channels across all upstream feeder pipelines. */
+    {
+        PipelineGraphBuilder b;
+        OpDescriptor scan_desc{};
+        scan_desc.kind = OpKind::SEQ_SCAN;
+        const uint32_t p0 = b.EmitLeafSource(scan_desc);
+        const uint32_t p1 = b.EmitLeafSource(scan_desc);
+        const SharedChannelId ch_only_p0 = b.AllocChannel(b.AllocOperatorId());
+        const SharedChannelId ch_both = b.AllocChannel(b.AllocOperatorId());
+        b.AddGateChannel(p0, ch_only_p0);
+        b.AddGateChannel(p0, ch_both);
+        b.AddGateChannel(p1, ch_both);
+        b.MergeMetaPipelinesIntoFirst({p0, p1});
+
+        OpDescriptor inner_src{};
+        inner_src.kind = OpKind::HASH_JOIN_SOURCE;
+        inner_src.operator_id = b.AllocOperatorId();
+        inner_src.body.hash_join.join_mode = HashJoinMatchMode::INNER;
+        const uint32_t child_pid = b.CreateChildSourcePipeline(p0, inner_src);
+        assert(b.Pipeline(child_pid).gate_channels.size() == 1 &&
+               b.Pipeline(child_pid).gate_channels[0] == ch_both);
+    }
+
+    /* 3. DependsOnMeta detects transitive dependencies across MetaPipelines. */
+    {
+        PipelineGraphBuilder b;
+        OpDescriptor scan_desc{};
+        scan_desc.kind = OpKind::SEQ_SCAN;
+        const uint32_t pa = b.EmitLeafSource(scan_desc);
+        const uint32_t pb = b.EmitLeafSource(scan_desc);
+        const uint32_t pc = b.EmitLeafSource(scan_desc);
+        b.AddDependency(pb, pa);
+        b.AddDependency(pc, pb);
+        assert(b.DependsOnMeta(pc, pa));
+        assert(b.DependsOnMeta(pb, pa));
+        assert(!b.DependsOnMeta(pa, pc));
+    }
+}
+
 } /* namespace */
 
 int main() {
@@ -1186,5 +1259,6 @@ int main() {
     TestConcurrentPartialWidthAndExclusiveGate();
     TestMetaPipelineSharedSinkMultiWaveAndChainedJoins();
     TestTopologicalDrainFirstIndependentOfPipelineIdOrder();
+    TestPipelineGraphBuilderGatesAndDependsOnMeta();
     return 0;
 }

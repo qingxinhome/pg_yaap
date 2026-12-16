@@ -1,6 +1,10 @@
 #include "postgres/binding/query_binder_internal.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 
+extern "C" {
+#include "nodes/supportnodes.h"
+}
+
 #include <cctype>
 #include <unordered_map>
 
@@ -234,6 +238,86 @@ PgNodeIsImmutableConstTree(const ::Node *n,
 		}
 		return true;
 	}
+	if (IsA(n, NullIfExpr))
+	{
+		const auto *nie = reinterpret_cast<const NullIfExpr *>(n);
+		if (nie->opretset)
+			return false;
+		Oid opfid = nie->opfuncid;
+		if (!OidIsValid(opfid))
+			opfid = InvokePgKernelCall([opno = nie->opno]() { return get_opcode(opno); });
+		if (!OidIsValid(opfid))
+			return false;
+		const char provol = InvokePgKernelCall([opfid]() { return func_volatile(opfid); });
+		if (!(provol == PROVOLATILE_IMMUTABLE ||
+			  (allow_builtin_stable && provol == PROVOLATILE_STABLE && opfid < FirstNormalObjectId)))
+			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, nie->args)
+		{
+			if (!PgNodeIsImmutableConstTree(
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
+				return false;
+		}
+		return true;
+	}
+	if (IsA(n, CaseExpr))
+	{
+		const auto *ce = reinterpret_cast<const CaseExpr *>(n);
+		if (ce->arg != nullptr)
+			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+		{
+			const auto *cw = static_cast<const CaseWhen *>(lfirst(lc));
+			if (cw == nullptr ||
+				!PgNodeIsImmutableConstTree(
+					reinterpret_cast<const ::Node *>(cw->expr), allow_builtin_stable, depth + 1) ||
+				!PgNodeIsImmutableConstTree(
+					reinterpret_cast<const ::Node *>(cw->result), allow_builtin_stable, depth + 1))
+				return false;
+		}
+		return ce->defresult == nullptr ||
+			   PgNodeIsImmutableConstTree(
+				   reinterpret_cast<const ::Node *>(ce->defresult), allow_builtin_stable, depth + 1);
+	}
+	if (IsA(n, CoalesceExpr))
+	{
+		const auto *ce = reinterpret_cast<const CoalesceExpr *>(n);
+		const ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+		{
+			if (!PgNodeIsImmutableConstTree(
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
+				return false;
+		}
+		return true;
+	}
+	if (IsA(n, BoolExpr))
+	{
+		const auto *be = reinterpret_cast<const BoolExpr *>(n);
+		const ListCell *lc = nullptr;
+		foreach(lc, be->args)
+		{
+			if (!PgNodeIsImmutableConstTree(
+					static_cast<const ::Node *>(lfirst(lc)), allow_builtin_stable, depth + 1))
+				return false;
+		}
+		return true;
+	}
+	if (IsA(n, NullTest))
+	{
+		const auto *nt = reinterpret_cast<const NullTest *>(n);
+		return !nt->argisrow &&
+			   PgNodeIsImmutableConstTree(
+				   reinterpret_cast<const ::Node *>(nt->arg), allow_builtin_stable, depth + 1);
+	}
+	if (IsA(n, BooleanTest))
+	{
+		const auto *bt = reinterpret_cast<const BooleanTest *>(n);
+		return PgNodeIsImmutableConstTree(
+			reinterpret_cast<const ::Node *>(bt->arg), allow_builtin_stable, depth + 1);
+	}
 	return false;
 }
 
@@ -304,6 +388,67 @@ CollectImmutableConstTreeExprNodes(const ::Node *n, std::vector<const ::Node *> 
 		const ListCell *lc = nullptr;
 		foreach(lc, oe->args)
 			CollectImmutableConstTreeExprNodes(static_cast<const ::Node *>(lfirst(lc)), out, depth + 1);
+		return;
+	}
+	if (IsA(n, NullIfExpr))
+	{
+		out.push_back(n);
+		const auto *nie = reinterpret_cast<const NullIfExpr *>(n);
+		const ListCell *lc = nullptr;
+		foreach(lc, nie->args)
+			CollectImmutableConstTreeExprNodes(static_cast<const ::Node *>(lfirst(lc)), out, depth + 1);
+		return;
+	}
+	if (IsA(n, CaseExpr))
+	{
+		const auto *ce = reinterpret_cast<const CaseExpr *>(n);
+		const ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+		{
+			const auto *cw = static_cast<const CaseWhen *>(lfirst(lc));
+			if (cw != nullptr)
+			{
+				CollectImmutableConstTreeExprNodes(
+					reinterpret_cast<const ::Node *>(cw->expr), out, depth + 1);
+				CollectImmutableConstTreeExprNodes(
+					reinterpret_cast<const ::Node *>(cw->result), out, depth + 1);
+			}
+		}
+		if (ce->defresult != nullptr)
+			CollectImmutableConstTreeExprNodes(
+				reinterpret_cast<const ::Node *>(ce->defresult), out, depth + 1);
+		return;
+	}
+	if (IsA(n, CoalesceExpr))
+	{
+		const auto *ce = reinterpret_cast<const CoalesceExpr *>(n);
+		const ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+			CollectImmutableConstTreeExprNodes(static_cast<const ::Node *>(lfirst(lc)), out, depth + 1);
+		return;
+	}
+	if (IsA(n, BoolExpr))
+	{
+		const auto *be = reinterpret_cast<const BoolExpr *>(n);
+		const ListCell *lc = nullptr;
+		foreach(lc, be->args)
+			CollectImmutableConstTreeExprNodes(static_cast<const ::Node *>(lfirst(lc)), out, depth + 1);
+		return;
+	}
+	if (IsA(n, NullTest))
+	{
+		CollectImmutableConstTreeExprNodes(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const NullTest *>(n)->arg),
+			out,
+			depth + 1);
+		return;
+	}
+	if (IsA(n, BooleanTest))
+	{
+		CollectImmutableConstTreeExprNodes(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const BooleanTest *>(n)->arg),
+			out,
+			depth + 1);
 		return;
 	}
 }
@@ -591,6 +736,135 @@ FoldAndVerifyConstNodeBottomUp(const ::Node *n,
 		check_folded_numeric(folded);
 		return folded;
 	}
+	if (IsA(n, NullIfExpr))
+	{
+		const auto *nie = reinterpret_cast<const NullIfExpr *>(n);
+		::List *folded_args = NIL;
+		const ListCell *lc = nullptr;
+		foreach(lc, nie->args)
+		{
+			::Node *fa = FoldAndVerifyConstNodeBottomUp(
+				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
+			if (!fits_128 || fa == nullptr)
+				return nullptr;
+			folded_args = lappend(folded_args, fa);
+		}
+		NullIfExpr *shallow = makeNode(NullIfExpr);
+		*shallow = *nie;
+		shallow->args = folded_args;
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
+		check_folded_numeric(folded);
+		return folded;
+	}
+	if (IsA(n, CaseExpr))
+	{
+		const auto *ce = reinterpret_cast<const CaseExpr *>(n);
+		if (ce->arg == nullptr)
+		{
+			::List *folded_whens = NIL;
+			const ListCell *lc = nullptr;
+			foreach(lc, ce->args)
+			{
+				const auto *cw = static_cast<const CaseWhen *>(lfirst(lc));
+				::Node *fe = FoldAndVerifyConstNodeBottomUp(
+					reinterpret_cast<const ::Node *>(cw->expr), allow_scale_round, allow_builtin_stable, fits_128);
+				if (!fits_128 || fe == nullptr)
+					return nullptr;
+				::Node *fr = FoldAndVerifyConstNodeBottomUp(
+					reinterpret_cast<const ::Node *>(cw->result), allow_scale_round, allow_builtin_stable, fits_128);
+				if (!fits_128 || fr == nullptr)
+					return nullptr;
+				CaseWhen *sw = makeNode(CaseWhen);
+				*sw = *cw;
+				sw->expr = reinterpret_cast<Expr *>(fe);
+				sw->result = reinterpret_cast<Expr *>(fr);
+				folded_whens = lappend(folded_whens, sw);
+			}
+			::Node *fdef = nullptr;
+			if (ce->defresult != nullptr)
+			{
+				fdef = FoldAndVerifyConstNodeBottomUp(
+					reinterpret_cast<const ::Node *>(ce->defresult), allow_scale_round, allow_builtin_stable, fits_128);
+				if (!fits_128 || fdef == nullptr)
+					return nullptr;
+			}
+			CaseExpr *shallow = makeNode(CaseExpr);
+			*shallow = *ce;
+			shallow->args = folded_whens;
+			shallow->defresult = reinterpret_cast<Expr *>(fdef);
+			::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
+			check_folded_numeric(folded);
+			return folded;
+		}
+	}
+	if (IsA(n, CoalesceExpr))
+	{
+		const auto *ce = reinterpret_cast<const CoalesceExpr *>(n);
+		::List *folded_args = NIL;
+		const ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+		{
+			::Node *fa = FoldAndVerifyConstNodeBottomUp(
+				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
+			if (!fits_128 || fa == nullptr)
+				return nullptr;
+			folded_args = lappend(folded_args, fa);
+		}
+		CoalesceExpr *shallow = makeNode(CoalesceExpr);
+		*shallow = *ce;
+		shallow->args = folded_args;
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
+		check_folded_numeric(folded);
+		return folded;
+	}
+	if (IsA(n, BoolExpr))
+	{
+		const auto *be = reinterpret_cast<const BoolExpr *>(n);
+		::List *folded_args = NIL;
+		const ListCell *lc = nullptr;
+		foreach(lc, be->args)
+		{
+			::Node *fa = FoldAndVerifyConstNodeBottomUp(
+				static_cast<const ::Node *>(lfirst(lc)), allow_scale_round, allow_builtin_stable, fits_128);
+			if (!fits_128 || fa == nullptr)
+				return nullptr;
+			folded_args = lappend(folded_args, fa);
+		}
+		BoolExpr *shallow = makeNode(BoolExpr);
+		*shallow = *be;
+		shallow->args = folded_args;
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
+		check_folded_numeric(folded);
+		return folded;
+	}
+	if (IsA(n, NullTest))
+	{
+		const auto *nt = reinterpret_cast<const NullTest *>(n);
+		::Node *fa = FoldAndVerifyConstNodeBottomUp(
+			reinterpret_cast<const ::Node *>(nt->arg), allow_scale_round, allow_builtin_stable, fits_128);
+		if (!fits_128 || fa == nullptr)
+			return nullptr;
+		NullTest *shallow = makeNode(NullTest);
+		*shallow = *nt;
+		shallow->arg = reinterpret_cast<Expr *>(fa);
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
+		check_folded_numeric(folded);
+		return folded;
+	}
+	if (IsA(n, BooleanTest))
+	{
+		const auto *bt = reinterpret_cast<const BooleanTest *>(n);
+		::Node *fa = FoldAndVerifyConstNodeBottomUp(
+			reinterpret_cast<const ::Node *>(bt->arg), allow_scale_round, allow_builtin_stable, fits_128);
+		if (!fits_128 || fa == nullptr)
+			return nullptr;
+		BooleanTest *shallow = makeNode(BooleanTest);
+		*shallow = *bt;
+		shallow->arg = reinterpret_cast<Expr *>(fa);
+		::Node *folded = EvalShallowConstOrStableNode(reinterpret_cast<::Node *>(shallow), allow_builtin_stable);
+		check_folded_numeric(folded);
+		return folded;
+	}
 	::Node *copied = static_cast<::Node *>(copyObjectImpl(n));
 	::Node *folded = EvalShallowConstOrStableNode(copied, allow_builtin_stable);
 	check_folded_numeric(folded);
@@ -752,7 +1026,9 @@ ExprIsDeterministicForBoolShortCircuit(const yaap::Expression *e) noexcept
 		case yaap::ExpressionType::BOUND_CAST:
 		{
 			const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
-			if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic)
+			if (cast->bound_fn.IsValid() &&
+				(!cast->bound_fn.properties.deterministic ||
+				 (cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0))
 				return false;
 			return ExprIsDeterministicForBoolShortCircuit(cast->child.get());
 		}
@@ -778,7 +1054,9 @@ ExprIsDeterministicForBoolShortCircuit(const yaap::Expression *e) noexcept
 		case yaap::ExpressionType::BOUND_FUNCTION:
 		{
 			const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
-			if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
+			if (fn->bound_fn.IsValid() &&
+				(!fn->bound_fn.properties.deterministic ||
+				 (fn->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0))
 				return false;
 			for (const auto &ch : fn->children)
 				if (!ExprIsDeterministicForBoolShortCircuit(ch.get()))
@@ -798,6 +1076,8 @@ TryEvalStaticBool3Val(const yaap::Expression *cond, bool &out_is_null, bool &out
 	if (cond->type == yaap::ExpressionType::BOUND_CONSTANT)
 	{
 		const auto *c = static_cast<const yaap::BoundConstantExpression *>(cond);
+		if (c->runtime_derived)
+			return false;
 		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
 			return false;
 		if (c->IsNull())
@@ -1320,6 +1600,11 @@ ExpandNullIfCase(std::unique_ptr<yaap::Expression> a,
 		inputcollid,
 		std::move(eq_args),
 		reg);
+	if (cond && cond->type == yaap::ExpressionType::BOUND_FUNCTION)
+	{
+		static_cast<yaap::BoundFunctionExpression *>(cond.get())
+			->bound_fn.properties.env_deps |= core::kFuncEnvDepNullIfEq;
+	}
 
 	auto null_res = std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 	auto case_expr = std::make_unique<yaap::BoundCaseExpression>(ret_lt);
@@ -1871,6 +2156,143 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 	verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
 }
 
+
+static bool
+VerifyPgFuncExprProsupportAtBind(const ::FuncExpr *func,
+								 ::List *effective_args,
+								 ErrorData **out_rethrow_edata) noexcept
+{
+	if (out_rethrow_edata != nullptr)
+		*out_rethrow_edata = nullptr;
+	if (func == nullptr || effective_args == NIL)
+		return true;
+
+	bool has_foldable_const_arg = false;
+	const ListCell *clc = nullptr;
+	foreach(clc, effective_args)
+	{
+		const ::Node *arg = static_cast<const ::Node *>(lfirst(clc));
+		if (arg != nullptr &&
+			(IsA(arg, Const) || PgNodeIsImmutableConstTree(arg, /*allow_builtin_stable=*/false)))
+		{
+			has_foldable_const_arg = true;
+			break;
+		}
+	}
+	if (!has_foldable_const_arg)
+		return true;
+
+	volatile bool ok = true;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	MemoryContext volatile tmp_mcxt = nullptr;
+	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
+	ResourceOwner volatile tmp_resowner = nullptr;
+	ErrorData *volatile rethrow_edata = nullptr;
+
+	PG_TRY();
+	{
+		const Oid prosupport = get_func_support(func->funcid);
+		if (OidIsValid(prosupport))
+		{
+			tmp_mcxt = AllocSetContextCreate(
+				saved_mcxt, "yaap_bind_prosupport", ALLOCSET_SMALL_SIZES);
+			tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_bind_prosupport");
+			CurrentResourceOwner = tmp_resowner;
+			MemoryContextSwitchTo(tmp_mcxt);
+
+			::List *arg_list = NIL;
+			int param_idx = 1;
+			const ListCell *alc = nullptr;
+			foreach(alc, effective_args)
+			{
+				::Node *raw_arg = static_cast<::Node *>(lfirst(alc));
+				::Node *arg_node = nullptr;
+				if (raw_arg != nullptr && IsA(raw_arg, Const))
+				{
+					arg_node = static_cast<::Node *>(copyObjectImpl(raw_arg));
+				}
+				else if (raw_arg != nullptr &&
+						 PgNodeIsImmutableConstTree(raw_arg, /*allow_builtin_stable=*/false))
+				{
+					bool dummy_fits = true;
+					::Node *folded = FoldAndVerifyConstNodeBottomUp(
+						raw_arg,
+						/*allow_scale_round=*/true,
+						/*allow_builtin_stable=*/false,
+						dummy_fits);
+					if (folded != nullptr && IsA(folded, Const))
+						arg_node = folded;
+				}
+				if (arg_node == nullptr)
+				{
+					Param *prm = makeNode(Param);
+					prm->paramkind = PARAM_EXTERN;
+					prm->paramid = param_idx++;
+					prm->paramtype = raw_arg != nullptr ? exprType(raw_arg) : UNKNOWNOID;
+					prm->paramtypmod = raw_arg != nullptr ? exprTypmod(raw_arg) : -1;
+					prm->paramcollid = raw_arg != nullptr ? exprCollation(raw_arg) : InvalidOid;
+					prm->location = -1;
+					arg_node = reinterpret_cast<::Node *>(prm);
+				}
+				arg_list = lappend(arg_list, arg_node);
+			}
+
+			FuncExpr *call_copy = makeNode(FuncExpr);
+			*call_copy = *func;
+			call_copy->args = arg_list;
+
+			SupportRequestSimplify req;
+			req.type = T_SupportRequestSimplify;
+			req.root = nullptr;
+			req.fcall = call_copy;
+			(void) OidFunctionCall1(prosupport, PointerGetDatum(&req));
+
+			MemoryContextSwitchTo(saved_mcxt);
+			CurrentResourceOwner = saved_resowner;
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+			ResourceOwnerDelete(tmp_resowner);
+			tmp_resowner = nullptr;
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
+	}
+	PG_CATCH();
+	{
+		const int errcode_val = geterrcode();
+		if (errcode_val == ERRCODE_QUERY_CANCELED ||
+			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
+			errcode_val == ERRCODE_OUT_OF_MEMORY)
+		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			rethrow_edata = CopyErrorData();
+		}
+		CurrentResourceOwner = saved_resowner;
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		if (tmp_resowner != nullptr)
+		{
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+			ResourceOwnerDelete(tmp_resowner);
+			tmp_resowner = nullptr;
+		}
+		if (tmp_mcxt != nullptr)
+		{
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
+		ok = false;
+	}
+	PG_END_TRY();
+
+	if (rethrow_edata != nullptr && out_rethrow_edata != nullptr)
+		*out_rethrow_edata = rethrow_edata;
+	return ok;
+}
+
 std::unique_ptr<yaap::BoundConstantExpression>
 QueryBinder::BindConstNode(const ::Const *con)
 {
@@ -2015,6 +2437,17 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				});
 			}
 			proc_tup.Reset();
+		}
+
+		{
+			ErrorData *prosupport_rethrow = nullptr;
+			const bool prosupport_ok =
+				VerifyPgFuncExprProsupportAtBind(func, effective_args, &prosupport_rethrow);
+			if (prosupport_rethrow != nullptr)
+				throw yaap::postgres::PgKernelErrorException(prosupport_rethrow);
+			if (!prosupport_ok)
+				throw yaap::UnsupportedQueryException(
+					"PostgreSQL prosupport rejected constant arguments at bind time; delegating to PostgreSQL");
 		}
 
 		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(func->funcid, effective_args))
@@ -2412,7 +2845,6 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			const bool is_or = (kind == yaap::ConjunctionKind::OR);
 			std::vector<::Node *> raw_args;
 			std::vector<bool> arg_has_sublink;
-			bool any_sublink = false;
 			ListCell *lc;
 			foreach(lc, b->args)
 			{
@@ -2422,37 +2854,40 @@ QueryBinder::BindExpression(::Node *pg_expr)
 					return ContainsPgSubLinkOnlyWalker(an, nullptr);
 				});
 				arg_has_sublink.push_back(has_sl);
-				if (has_sl)
-					any_sublink = true;
 			}
 			std::vector<std::unique_ptr<yaap::Expression>> slots(raw_args.size());
-			if (any_sublink)
+			/*
+			 * Match PostgreSQL's simplify_and_arguments / simplify_or_arguments:
+			 * evaluate non-SubLink arguments left-to-right (SubLinks themselves
+			 * are not entered by eval_const_expressions until SS_process_sublinks)
+			 * and stop immediately once a plan-time FALSE (AND) or TRUE (OR)
+			 * short-circuits all non-volatile siblings.
+			 */
+			for (size_t i = 0; i < raw_args.size(); ++i)
 			{
-				for (size_t i = 0; i < raw_args.size(); ++i)
+				if (arg_has_sublink[i])
+					continue;
+				slots[i] = BindExpression(raw_args[i]);
+				if (!slots[i])
+					throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
+				bool cn = false, cv = false;
+				if (TryEvalStaticBool3Val(slots[i].get(), cn, cv) && !cn && cv == is_or)
 				{
-					if (arg_has_sublink[i])
-						continue;
-					slots[i] = BindExpression(raw_args[i]);
-					if (!slots[i])
-						throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
-					bool cn = false, cv = false;
-					if (TryEvalStaticBool3Val(slots[i].get(), cn, cv) && !cn && cv == is_or)
+					bool other_volatile = false;
+					for (size_t j = 0; j < raw_args.size(); ++j)
 					{
-						bool other_volatile = false;
-						for (size_t j = 0; j < raw_args.size(); ++j)
+						if (j == i)
+							continue;
+						if (InvokePgKernelCall([n = raw_args[j]]() {
+								return contain_volatile_functions(n);
+							}))
 						{
-							if (j != i &&
-								InvokePgKernelCall([n = raw_args[j]]() {
-									return contain_volatile_functions(n);
-								}))
-							{
-								other_volatile = true;
-								break;
-							}
+							other_volatile = true;
+							break;
 						}
-						if (!other_volatile)
-							return MakeTypedBoolConst(is_or);
 					}
+					if (!other_volatile)
+						return MakeTypedBoolConst(is_or);
 				}
 			}
 			bool_expr->children.reserve(raw_args.size());
@@ -2702,6 +3137,12 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		const char propar = proc->proparallel;
 		const bool is_strict = proc->proisstrict;
 		const int pronargs = proc->pronargs;
+		bool has_custom_proacl = false;
+		InvokePgKernelCall([&]() {
+			bool proacl_isnull = true;
+			(void) SysCacheGetAttr(PROCOID, proc_tup.get(), Anum_pg_proc_proacl, &proacl_isnull);
+			has_custom_proacl = !proacl_isnull;
+		});
 		proc_tup.Reset();
 
 		if (is_srf || provol == PROVOLATILE_VOLATILE || propar != PROPARALLEL_SAFE || pronargs != 2)
@@ -2728,7 +3169,16 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			env_deps |= yaap::core::kFuncEnvDepTimezone;
 		if (provol != PROVOLATILE_IMMUTABLE)
 			env_deps |= yaap::core::kFuncEnvDepSessionGuc;
+		if (has_custom_proacl ||
+			InvokePgKernelCall([opfuncid]() {
+				return object_aclcheck(
+					ProcedureRelationId, opfuncid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK;
+			}))
+		{
+			env_deps |= yaap::core::kFuncEnvDepNoExecAcl;
+		}
 
+		FunctionBinder::NoteHostAdapterBound();
 		const std::string fname = saop->useOr ? ("scalar_array_any:" + opname) : ("scalar_array_all:" + opname);
 		BoundFunction bf;
 		bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
@@ -2799,6 +3249,16 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				const bool want_not_null = (test->nulltesttype != IS_NULL);
 				return MakeTypedBoolConst(c->IsNull() ? !want_not_null : want_not_null);
 			}
+		}
+		if (test->arg != nullptr && IsA(test->arg, Var) &&
+			reinterpret_cast<const Var *>(test->arg)->varlevelsup == 0 &&
+			child_expr->type == yaap::ExpressionType::BOUND_COLUMN_REF &&
+			static_cast<const yaap::BoundColumnRefExpression *>(child_expr.get())->not_null)
+		{
+			auto c = MakeTypedBoolConst(test->nulltesttype != IS_NULL);
+			c->runtime_derived = true;
+			c->from_not_null_test = true;
+			return c;
 		}
 		return MakeNullCheckExpr(test->nulltesttype != IS_NULL, std::move(child_expr));
 	}
@@ -2941,6 +3401,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		hdr.typalign = typalign;
 		hdr.return_codec = ret_bind.codec;
 
+		FunctionBinder::NoteHostAdapterBound();
 		BoundFunction bf;
 		bf.provider = yaap::core::FunctionProviderKind::HOST_ADAPTER;
 		bf.native_kernel_id = NativeKernelId::kNone;

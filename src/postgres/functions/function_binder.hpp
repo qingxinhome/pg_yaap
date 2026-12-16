@@ -148,6 +148,9 @@ public:
 
 	static yaap::WindowFunctionKind ClassifyWindow(
 		const std::string &win_name) noexcept;
+
+	static uint64_t HostAdapterBindEpoch() noexcept;
+	static void NoteHostAdapterBound() noexcept;
 };
 
 }  // namespace yaap::postgres

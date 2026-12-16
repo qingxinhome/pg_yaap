@@ -19,12 +19,15 @@
 namespace pg_yaap {
 namespace pipeline {
 
+struct SharedChannelState;
+
 struct Pipeline : public PgMemoryContextObject {
 	PipelineId                              id               = INVALID_PIPELINE_ID;
 	uint32_t                                meta_pipeline_id = UINT32_MAX;
 	ExecOperator                           *source           = nullptr;
 	PgVector<ExecOperator *>                ops;
 	ExecOperator                           *sink             = nullptr;
+	PgVector<SharedChannelState *>          gate_channels;
 	PgVector<std::unique_ptr<ExecOperator>> owned_stages;
 
 	ExecOperator *OwnStage(std::unique_ptr<ExecOperator> op)

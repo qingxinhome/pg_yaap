@@ -1,9 +1,12 @@
 #include "optimizer_core.hpp"
 
+#include "expression/expression.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/logical/logical_utils.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <utility>
@@ -236,7 +239,8 @@ bool SubtreeHasExternalDelimGet(const LogicalOperator *op, const std::set<size_t
 
 void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                           const std::set<BindingKey> &required,
-                          bool all_outputs_required) {
+                          bool all_outputs_required,
+                          bool allow_unsafe_single_prune = false) {
     if (!op_ptr) {
         return;
     }
@@ -307,7 +311,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             std::set<BindingKey> child_required = required;
             auto &filter = static_cast<LogicalFilter &>(op);
             CollectExpressionListBindings(filter.expressions, child_required);
-            PruneRequiredColumns(op.children[0], child_required, all_outputs_required);
+            PruneRequiredColumns(op.children[0], child_required, all_outputs_required, allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_PROJECTION: {
@@ -336,7 +340,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                     }
                 }
             }
-            PruneRequiredColumns(op.children[0], child_required, false);
+            PruneRequiredColumns(op.children[0], child_required, false, allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
@@ -351,7 +355,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             for (size_t idx = 0; idx < aggregate.expressions.size(); ++idx) {
                 CollectExpressionBindings(aggregate.expressions[idx].get(), child_required);
             }
-            PruneRequiredColumns(op.children[0], child_required, false);
+            PruneRequiredColumns(op.children[0], child_required, false, allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -368,8 +372,8 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             const std::set<size_t> right_tables = OutputTablesOf(op.children[1].get());
 
             if (all_outputs_required) {
-                PruneRequiredColumns(op.children[0], left_required, true);
-                PruneRequiredColumns(op.children[1], right_required, true);
+                PruneRequiredColumns(op.children[0], left_required, true, allow_unsafe_single_prune);
+                PruneRequiredColumns(op.children[1], right_required, true, allow_unsafe_single_prune);
                 return;
             }
 
@@ -392,11 +396,144 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 if (join.join_type == JOIN_SINGLE && !join.has_mark_index && right_required.empty()) {
                     const bool is_delim = (op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN);
                     const std::set<size_t> owned_outer = is_delim ? left_tables : std::set<size_t>{};
-                    if (!SubtreeHasExternalDelimGet(op.children[1].get(), owned_outer)) {
+                    auto is_at_most_one_row = [](const LogicalOperator *sub) noexcept -> bool {
+                        while (sub != nullptr) {
+                            switch (sub->type) {
+                                case LogicalOperatorType::LOGICAL_PROJECTION:
+                                case LogicalOperatorType::LOGICAL_FILTER:
+                                case LogicalOperatorType::LOGICAL_ORDER:
+                                    if (sub->children.size() != 1 || !sub->children[0]) return false;
+                                    sub = sub->children[0].get();
+                                    continue;
+                                case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+                                    if (sub->children.size() != 2 || !sub->children[1]) return false;
+                                    sub = sub->children[1].get();
+                                    continue;
+                                case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+                                    return static_cast<const LogicalAggregate *>(sub)->groups.empty();
+                                case LogicalOperatorType::LOGICAL_DUMMY:
+                                    return true;
+                                case LogicalOperatorType::LOGICAL_VALUES:
+                                    return static_cast<const LogicalValues *>(sub)->rows.size() <= 1;
+                                case LogicalOperatorType::LOGICAL_LIMIT: {
+                                    const auto *lim = static_cast<const LogicalLimit *>(sub);
+                                    if (lim->limit_with_ties || !lim->limit_count) return false;
+                                    const Expression *lc = lim->limit_count.get();
+                                    while (lc && lc->type == ExpressionType::BOUND_CAST &&
+                                           lc->return_type.IsIntegral()) {
+                                        lc = static_cast<const BoundCastExpression *>(lc)->child.get();
+                                    }
+                                    if (!lc || lc->type != ExpressionType::BOUND_CONSTANT) return false;
+                                    const auto *c = static_cast<const BoundConstantExpression *>(lc);
+                                    if (c->IsNull() ||
+                                        (c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)) {
+                                        return false;
+                                    }
+                                    if (c->val.HasInt64()) {
+                                        return c->val.GetInt64() >= 0 && c->val.GetInt64() <= 1;
+                                    }
+                                    char *endp = nullptr;
+                                    errno = 0;
+                                    const long long lv = std::strtoll(c->Text().c_str(), &endp, 10);
+                                    return errno == 0 && endp != c->Text().c_str() &&
+                                           *endp == '\0' && lv >= 0 && lv <= 1;
+                                }
+                                default:
+                                    return false;
+                            }
+                        }
+                        return false;
+                    };
+                    auto is_non_throwing_subplan = [](auto &&self, const LogicalOperator *sub) noexcept -> bool {
+                        if (!sub) return true;
+                        auto expr_safe = [](const Expression *e) noexcept {
+                            return core::IsGuaranteedNonThrowingExpr(e, true, false);
+                        };
+                        auto vec_safe = [&](const std::vector<std::unique_ptr<Expression>> &v) noexcept {
+                            for (const auto &e : v) {
+                                if (!expr_safe(e.get())) return false;
+                            }
+                            return true;
+                        };
+                        switch (sub->type) {
+                            case LogicalOperatorType::LOGICAL_GET:
+                                if (!vec_safe(static_cast<const LogicalGet *>(sub)->filters)) return false;
+                                break;
+                            case LogicalOperatorType::LOGICAL_FILTER:
+                                if (!vec_safe(static_cast<const LogicalFilter *>(sub)->expressions)) return false;
+                                break;
+                            case LogicalOperatorType::LOGICAL_PROJECTION:
+                                if (!vec_safe(static_cast<const LogicalProjection *>(sub)->expressions)) return false;
+                                break;
+                            case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+                                const auto *agg = static_cast<const LogicalAggregate *>(sub);
+                                if (!vec_safe(agg->groups) || !vec_safe(agg->expressions)) return false;
+                                break;
+                            }
+                            case LogicalOperatorType::LOGICAL_ORDER:
+                                for (const auto &o : static_cast<const LogicalOrder *>(sub)->orders) {
+                                    if (!expr_safe(o.expression.get())) return false;
+                                }
+                                break;
+                            case LogicalOperatorType::LOGICAL_LIMIT: {
+                                const auto *lim = static_cast<const LogicalLimit *>(sub);
+                                if (!expr_safe(lim->limit_count.get()) || !expr_safe(lim->limit_offset.get())) {
+                                    return false;
+                                }
+                                break;
+                            }
+                            case LogicalOperatorType::LOGICAL_VALUES:
+                                for (const auto &r : static_cast<const LogicalValues *>(sub)->rows) {
+                                    if (!vec_safe(r)) return false;
+                                }
+                                break;
+                            case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+                            case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+                            case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+                                const auto *j = static_cast<const LogicalComparisonJoin *>(sub);
+                                if (j->join_type == JOIN_SINGLE || !vec_safe(j->conditions)) return false;
+                                break;
+                            }
+                            case LogicalOperatorType::LOGICAL_DUMMY:
+                            case LogicalOperatorType::LOGICAL_DELIM_GET:
+                            case LogicalOperatorType::LOGICAL_CTE_REF:
+                            case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+                            case LogicalOperatorType::LOGICAL_SET_OPERATION:
+                            case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+                                break;
+                            default:
+                                return false;
+                        }
+                        for (const auto &ch : sub->children) {
+                            if (!self(self, ch.get())) return false;
+                        }
+                        return true;
+                    };
+                    if (!SubtreeHasExternalDelimGet(op.children[1].get(), owned_outer) &&
+                        (allow_unsafe_single_prune ||
+                         (is_at_most_one_row(op.children[1].get()) &&
+                          is_non_throwing_subplan(is_non_throwing_subplan, op.children[1].get())))) {
                         auto kept_left = std::move(op.children[0]);
                         op_ptr = std::move(kept_left);
-                        PruneRequiredColumns(op_ptr, left_required, false);
+                        PruneRequiredColumns(op_ptr, left_required, false, allow_unsafe_single_prune);
                         return;
+                    }
+                    /* Surviving unreferenced JOIN_SINGLE must retain its scalar output
+                     * expression so any side-effect/error inside the scalar subquery's
+                     * SELECT list still executes just like PostgreSQL's SubPlan. */
+                    for (LogicalOperator *cur = op.children[1].get(); cur != nullptr; ) {
+                        if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+                            static_cast<LogicalProjection *>(cur)->preserve_throwing_expressions = true;
+                            break;
+                        }
+                        if ((cur->type == LogicalOperatorType::LOGICAL_LIMIT ||
+                             cur->type == LogicalOperatorType::LOGICAL_ORDER ||
+                             cur->type == LogicalOperatorType::LOGICAL_FILTER) &&
+                            cur->children.size() == 1) {
+                            cur = cur->children[0].get();
+                            continue;
+                        }
+                        break;
                     }
                 }
             }
@@ -422,7 +559,11 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             /* Prune the inner child first so any dead outer column references in
              * unused LATERAL/EXISTS targetList expressions are eliminated before
              * determining which outer columns are still required from children[0]. */
-            PruneRequiredColumns(op.children[1], right_required, false);
+            const bool preserve_single_rhs_outputs =
+                (op.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+                 static_cast<const LogicalComparisonJoin &>(op).join_type == JOIN_SINGLE &&
+                 right_required.empty());
+            PruneRequiredColumns(op.children[1], right_required, preserve_single_rhs_outputs, allow_unsafe_single_prune);
             if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
                 op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
                 (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
@@ -443,7 +584,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                         dependent.correlated_columns.end());
                 }
             }
-            PruneRequiredColumns(op.children[0], left_required, false);
+            PruneRequiredColumns(op.children[0], left_required, false, allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_ORDER: {
@@ -453,7 +594,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             std::set<BindingKey> child_required = required;
             auto &order = static_cast<LogicalOrder &>(op);
             CollectOrderBindings(order.orders, child_required);
-            PruneRequiredColumns(op.children[0], child_required, all_outputs_required);
+            PruneRequiredColumns(op.children[0], child_required, all_outputs_required, allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_DISTINCT: {
@@ -464,7 +605,8 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             auto &distinct = static_cast<LogicalDistinct &>(op);
             CollectExpressionListBindings(distinct.expressions, child_required);
             PruneRequiredColumns(op.children[0], child_required,
-                                 all_outputs_required || distinct.expressions.empty());
+                                 all_outputs_required || distinct.expressions.empty(),
+                                 allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_WINDOW: {
@@ -525,7 +667,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                     if (safe_to_drop) {
                         auto kept_child = std::move(op.children[0]);
                         op_ptr = std::move(kept_child);
-                        PruneRequiredColumns(op_ptr, required, false);
+                        PruneRequiredColumns(op_ptr, required, false, allow_unsafe_single_prune);
                         return;
                     }
                 }
@@ -539,7 +681,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 CollectExpressionListBindings(wexpr.args, child_required);
                 CollectExpressionBindings(wexpr.filter_expr.get(), child_required);
             }
-            PruneRequiredColumns(op.children[0], child_required, false);
+            PruneRequiredColumns(op.children[0], child_required, false, allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -550,7 +692,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             auto &limit = static_cast<LogicalLimit &>(op);
             CollectExpressionBindings(limit.limit_count.get(), child_required);
             CollectExpressionBindings(limit.limit_offset.get(), child_required);
-            PruneRequiredColumns(op.children[0], child_required, all_outputs_required);
+            PruneRequiredColumns(op.children[0], child_required, all_outputs_required, allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {
@@ -560,13 +702,13 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
             std::set<BindingKey> child_required = required;
             auto &expand = static_cast<LogicalExpandRows &>(op);
             CollectExpressionBindings(expand.repeat_count.get(), child_required);
-            PruneRequiredColumns(op.children[0], child_required, false);
+            PruneRequiredColumns(op.children[0], child_required, false, allow_unsafe_single_prune);
             return;
         }
         case LogicalOperatorType::LOGICAL_SET_OPERATION: {
             for (auto &child : op.children) {
                 if (child) {
-                    PruneRequiredColumns(child, {}, true);
+                    PruneRequiredColumns(child, {}, true, allow_unsafe_single_prune);
                 }
             }
             return;
@@ -576,7 +718,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
         default: {
             for (auto &child : op.children) {
                 if (child) {
-                    PruneRequiredColumns(child, {}, true);
+                    PruneRequiredColumns(child, {}, true, allow_unsafe_single_prune);
                 }
             }
             return;
@@ -719,7 +861,7 @@ std::unique_ptr<LogicalOperator> RemoveUnusedColumns::Optimize(std::unique_ptr<L
     if (!plan) {
         return nullptr;
     }
-    PruneRequiredColumns(plan, {}, true);
+    PruneRequiredColumns(plan, {}, true, allow_unsafe_single_prune_);
     std::set<BindingKey> all_refs;
     CollectSubtreeExpressionBindings(plan.get(), all_refs);
     std::map<BindingKey, ColumnBinding> remapped;

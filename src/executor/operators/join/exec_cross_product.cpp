@@ -736,6 +736,8 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		}
 	}
 	global.payload->finalized = true;
+	if (global.payload->combined_row_count == 0 && shared_channel() != nullptr)
+		pg_atomic_write_u32(&shared_channel()->short_circuited_empty, 1);
 	if (pg_yaap_trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap crossproduct finalize build_rows=%u payload_width=%u",
@@ -743,6 +745,16 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				global.right_layout != nullptr ? global.right_layout->row_width : 0)));
 	(void) ctx;
 	return SinkFinalizeType::READY;
+}
+
+bool
+ExecCrossProduct::IsZeroOutputShortCircuited(ExecCtx &ctx) const
+{
+	if (shared_channel() != nullptr &&
+	    pg_atomic_read_u32(&shared_channel()->short_circuited_empty) != 0)
+		return true;
+	const CrossProductSharedPayload *p = ResolvePayload(ctx.dsa, shared_payload_dp());
+	return p != nullptr && p->finalized && p->combined_row_count == 0;
 }
 
 std::unique_ptr<OperatorState>

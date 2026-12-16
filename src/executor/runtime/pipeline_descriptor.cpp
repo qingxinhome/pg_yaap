@@ -767,6 +767,7 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 			channels[c].last_consumer_stage_id = spec.last_consumer_stage_id;
 			channels[c].payload_borrowed = borrowed;
 			pg_atomic_init_u32(&channels[c].remaining_consumers, spec.consumer_count);
+			pg_atomic_init_u32(&channels[c].short_circuited_empty, 0);
 			pg_atomic_init_u64(&channels[c].payload_dp, static_cast<uint64>(payload_dp));
 		}
 	}
@@ -1005,6 +1006,19 @@ AttachOperatorKernels(const void *plan_image_base,
 		auto pipeline = std::make_unique<Pipeline>();
 		pipeline->id = static_cast<PipelineId>(ps.pipeline_id);
 		pipeline->meta_pipeline_id = ps.meta_pipeline_id;
+		if (!ps.gate_channels.empty() && channels != nullptr)
+		{
+			const uint32_t *gids = ps.gate_channels.Resolve(plan_image_base, plan_image_bytes);
+			if (gids != nullptr)
+			{
+				pipeline->gate_channels.reserve(ps.gate_channels.count);
+				for (uint32_t g = 0; g < ps.gate_channels.count; ++g)
+				{
+					if (gids[g] < num_channels)
+						pipeline->gate_channels.push_back(&channels[gids[g]]);
+				}
+			}
+		}
 		pipeline->source = attach_stage(*pipeline, stages[ps.stage_offset]);
 		for (uint32_t i = 1; i + 1 < ps.stage_count; ++i)
 			pipeline->ops.push_back(attach_stage(*pipeline, stages[ps.stage_offset + i]));

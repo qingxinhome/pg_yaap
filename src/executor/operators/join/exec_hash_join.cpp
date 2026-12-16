@@ -2417,6 +2417,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		FinalizeAllRuntimeFilters(global);
 		payload->finalized = true;
 		global.finalized = true;
+		MarkZeroRowBuildShortCircuit(combined_total_rows);
 	}
 	return SinkFinalizeType::READY;
 }
@@ -2448,6 +2449,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			FinalizeAllRuntimeFilters(global);
 			global.payload->finalized = true;
 			global.finalized = true;
+			MarkZeroRowBuildShortCircuit(rows);
 			return SinkFinalizeType::READY;
 		}
 		/* Partition directories were built by worker FINALIZE tasks. */
@@ -2506,10 +2508,14 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			if (rows != nullptr)
 				rows->finalized = true;
 		}
+		uint64_t part_total_rows = 0;
+		for (uint32_t partition_id = 0; partition_id < global.payload->build_partition_count; ++partition_id)
+			part_total_rows += partitions[partition_id].row_count;
 		global.payload->combined = true;
 		FinalizeAllRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;
+		MarkZeroRowBuildShortCircuit(part_total_rows);
 		return SinkFinalizeType::READY;
 	}
 	if (global.payload != nullptr && global.payload->direct_segmented_build)
@@ -2653,6 +2659,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		FinalizeAllRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;
+		MarkZeroRowBuildShortCircuit(row_count);
 		return SinkFinalizeType::READY;
 	}
 	if (global.payload != nullptr)
@@ -2754,7 +2761,30 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	FinalizeAllRuntimeFilters(global);
 	global.payload->finalized = true;
 	global.finalized = true;
+	MarkZeroRowBuildShortCircuit(row_count);
 	return SinkFinalizeType::READY;
+}
+
+void
+ExecHashJoin::MarkZeroRowBuildShortCircuit(uint64_t total_build_rows)
+{
+	if (total_build_rows == 0 &&
+	    (join_mode_ == HashJoinMatchMode::INNER ||
+	     join_mode_ == HashJoinMatchMode::SEMI) &&
+	    shared_channel() != nullptr)
+	{
+		pg_atomic_write_u32(&shared_channel()->short_circuited_empty, 1);
+	}
+}
+
+bool
+ExecHashJoin::IsZeroOutputShortCircuited(ExecCtx &ctx) const
+{
+	(void) ctx;
+	return (join_mode_ == HashJoinMatchMode::INNER ||
+	        join_mode_ == HashJoinMatchMode::SEMI) &&
+	       shared_channel() != nullptr &&
+	       pg_atomic_read_u32(&shared_channel()->short_circuited_empty) != 0;
 }
 
 }  /* namespace pipeline */
