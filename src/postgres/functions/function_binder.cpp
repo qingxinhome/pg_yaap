@@ -1499,6 +1499,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					const auto &cast = static_cast<const yaap::BoundCastExpression &>(*e);
 					if (cast.bound_fn.IsNative() &&
 						(cast.bound_fn.native_kernel_id == NativeKernelId::kCastReinterpret ||
+						 cast.bound_fn.native_kernel_id == NativeKernelId::kCastIntToDec ||
 						 (cast.bound_fn.native_kernel_id == NativeKernelId::kCastIntToInt &&
 						  cast.child &&
 						  cast.child->return_type.StoragePhysicalType() <= cast.return_type.StoragePhysicalType())))
@@ -1514,14 +1515,61 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					? static_cast<const yaap::BoundConstantExpression *>(e)
 					: nullptr;
 			};
-			for (const auto &ch : children)
-			{
-				const auto *cc = unwrap_lossless_const(ch.get());
+			auto is_small_nonneg_int_exp = [](const yaap::BoundConstantExpression *cc) -> bool {
 				if (!cc || IsParamPlaceholder(cc))
+					return false;
+				if (cc->IsNull())
+					return true;
+				if (cc->return_type.IsIntegral() && cc->val.HasInt64())
 				{
-					throw yaap::UnsupportedQueryException(
-						"Unsupported query shape: non-constant NUMERIC '" + fname + "' may exceed 128-bit precision/scale");
+					const int64_t v = cc->val.GetInt64();
+					return v >= 0 && v <= 4;
 				}
+				if (cc->return_type.id == LogicalTypeId::DECIMAL)
+				{
+					const int scale = cc->return_type.scale;
+					if (scale < 0 || scale > 18)
+						return false;
+					NumericWideInt raw = 0;
+					if (cc->val.HasInt128())
+					{
+						raw = cc->val.GetInt128();
+						if (IsDecimalSpecial(raw))
+							return false;
+					}
+					else if (cc->val.HasInt64())
+					{
+						const int64_t raw64 = cc->val.GetInt64();
+						if (IsDecimalSpecial(raw64))
+							return false;
+						raw = WideIntFromInt64(raw64);
+					}
+					else
+					{
+						return false;
+					}
+					const NumericWideInt factor = Pow10WideSmall(scale);
+					if (raw < 0 || (raw % factor) != 0)
+						return false;
+					const NumericWideInt iv = raw / factor;
+					return iv >= 0 && iv <= 4;
+				}
+				return false;
+			};
+			const yaap::BoundConstantExpression *base_const =
+				children.size() >= 1 ? unwrap_lossless_const(children[0].get()) : nullptr;
+			const yaap::BoundConstantExpression *exp_const =
+				children.size() >= 2 ? unwrap_lossless_const(children[1].get()) : nullptr;
+			const bool both_const =
+				children.size() == 2 &&
+				base_const != nullptr && !IsParamPlaceholder(base_const) &&
+				exp_const != nullptr && !IsParamPlaceholder(exp_const);
+			const bool small_int_exp =
+				children.size() == 2 && is_small_nonneg_int_exp(exp_const);
+			if (!both_const && !small_int_exp)
+			{
+				throw yaap::UnsupportedQueryException(
+					"Unsupported query shape: non-constant NUMERIC '" + fname + "' may exceed 128-bit precision/scale");
 			}
 		}
 		if (fname == "sign" ||
