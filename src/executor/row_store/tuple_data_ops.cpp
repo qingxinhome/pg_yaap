@@ -241,9 +241,8 @@ Scatter(const TupleDataLayout *layout,
 		if (agg.kind == TdcAggKind::SUM_INT64)
 		{
 			const int64_t v = is_null ? 0 : chunk.get_int64(agg_chunk_base + a, row_idx);
-			const int64_t cnt = is_null ? 0 : 1;
-			std::memcpy(row_ptr + agg.offset, &v, sizeof(v));
-			std::memcpy(row_ptr + agg.offset + 8, &cnt, sizeof(cnt));
+			yaap::core::agg_kernels::Int64SumStateOps::WriteSingle(
+				row_ptr + agg.offset, v, is_null);
 		}
 		else if (agg.kind == TdcAggKind::SUM_NUMERIC || agg.kind == TdcAggKind::AVG_NUMERIC)
 		{
@@ -441,9 +440,8 @@ GatherImpl(const TupleDataLayout *layout,
 		const uint16_t out_col = static_cast<uint16_t>(agg_chunk_base + a);
 		if (agg.kind == TdcAggKind::SUM_INT64)
 		{
-			const int64_t sum = ReadInt64At(row_ptr, agg.offset);
-			const int64_t count = ReadInt64At(row_ptr, agg.offset + 8);
-			if (count != 0)
+			int64_t sum = 0;
+			if (yaap::core::agg_kernels::Int64SumStateOps::Finalize(row_ptr + agg.offset, sum))
 			{
 				chunk.int64_col(out_col)[row_idx] = sum;
 				chunk.set_valid(out_col, row_idx);

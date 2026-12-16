@@ -9,7 +9,7 @@ extern "C" {
 #include <cstdint>
 #include <memory>
 
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "common/memory.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_collection.hpp"

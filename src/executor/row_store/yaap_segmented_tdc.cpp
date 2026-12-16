@@ -3,7 +3,7 @@ extern "C" {
 #include "utils/elog.h"
 }
 
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 
 #include <cstring>
 

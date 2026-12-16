@@ -10,7 +10,7 @@ extern "C" {
 #include <utility>
 #include <vector>
 
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline_descriptor.hpp"

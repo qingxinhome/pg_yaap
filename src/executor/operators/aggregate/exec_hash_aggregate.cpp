@@ -306,10 +306,7 @@ ReadPayloadSignedInt64(const ColumnVector &cv,
 static inline void
 AddInt64StateAt(uint8_t *row_ptr, uint32_t off, int64_t delta) noexcept
 {
-	uint64_t v = 0;
-	std::memcpy(&v, row_ptr + off, sizeof(v));
-	v += static_cast<uint64_t>(delta);
-	std::memcpy(row_ptr + off, &v, sizeof(v));
+	yaap::core::agg_kernels::CountStateOps::Add(row_ptr + off, delta);
 }
 
 static bool
@@ -1004,13 +1001,8 @@ SinkChunkSingleState(ExecCtx &ctx,
 	{
 		uint8_t *row_ptr = TupleDataCollectionGetRow(tdc, 0);
 		for (uint16_t a = 0; a < local.layout->aggregate_count; ++a)
-		{
-			int64_t v = 0;
-			const uint32_t off = aggs[a].offset;
-			std::memcpy(&v, row_ptr + off, sizeof(v));
-			v += static_cast<int64_t>(logical_n);
-			std::memcpy(row_ptr + off, &v, sizeof(v));
-		}
+			yaap::core::agg_kernels::CountStateOps::Add(
+				row_ptr + aggs[a].offset, static_cast<int64_t>(logical_n));
 		SyncSegmentUsed(ctx, part, tdc);
 		return;
 	}
@@ -2391,26 +2383,12 @@ ApplyPreAggDelta(const TdcAggregateDesc &agg,
 			yaap::core::agg_kernels::DecimalSumStateOps::AddFinite(row_ptr + agg.offset, sum128, cnt);
 			break;
 		case TdcAggKind::SUM_INT64:
-		{
-			int64_t s;
-			std::memcpy(&s, row_ptr + agg.offset, sizeof(s));
-			s += sum64;
-			std::memcpy(row_ptr + agg.offset, &s, sizeof(s));
-			int64_t c;
-			std::memcpy(&c, row_ptr + agg.offset + 8, sizeof(c));
-			c += cnt;
-			std::memcpy(row_ptr + agg.offset + 8, &c, sizeof(c));
+			yaap::core::agg_kernels::Int64SumStateOps::Add(row_ptr + agg.offset, sum64, cnt);
 			break;
-		}
 		case TdcAggKind::COUNT_STAR:
 		case TdcAggKind::COUNT_NONNULL:
-		{
-			int64_t c;
-			std::memcpy(&c, row_ptr + agg.offset, sizeof(c));
-			c += cnt;
-			std::memcpy(row_ptr + agg.offset, &c, sizeof(c));
+			yaap::core::agg_kernels::CountStateOps::Add(row_ptr + agg.offset, cnt);
 			break;
-		}
 		default:
 			Assert(false);
 			break;

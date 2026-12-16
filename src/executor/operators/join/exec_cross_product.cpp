@@ -20,7 +20,7 @@ extern "C" {
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
 
 namespace pg_yaap {
@@ -236,40 +236,14 @@ FreeDsaPointerIfValid(dsa_area *dsa, dsa_pointer *dp)
 }
 
 
-static void
+static inline void
 CopyBuildRow(const TupleDataLayout *layout,
 	         const TupleDataCollection *src_tdc,
 	         const uint8_t *src_row,
 	         TupleDataCollection *dst_tdc,
 	         uint8_t *dst_row)
 {
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
-		{
-			std::memset(dst_row + col.offset, 0, col.width);
-			continue;
-		}
-		if (col.kind != TdcColumnKind::STRING_REF)
-		{
-			std::memcpy(dst_row + col.offset, src_row + col.offset, col.width);
-			continue;
-		}
-
-		TdcStringRef src_ref;
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = TdcStringRefDataPtr(src_ref,
-			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		TdcStringRef dst_ref;
-		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			elog(ERROR, "pg_yaap: cross product build-row copy ran out of heap");
-		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-	}
-	if (layout->validity_width > 0)
-		std::memcpy(dst_row + TupleDataLayoutValidityOffset(layout),
-			src_row + TupleDataLayoutValidityOffset(layout),
-			layout->validity_width);
+	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row, "cross product build-row copy");
 }
 
 static bool

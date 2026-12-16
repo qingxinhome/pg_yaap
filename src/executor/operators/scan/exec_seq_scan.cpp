@@ -28,8 +28,8 @@ extern "C" {
 
 #include "runtime/cancel.hpp"
 #include "runtime/pipeline_descriptor.hpp"
+#include "operators/aggregate/hash_aggregate_shared_state.hpp"
 #include "operators/scan/exec_seq_scan_page_prepare.hpp"
-#include "row_store/aggregate_hash_table.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "operators/scan/exec_seq_scan_read_stream.hpp"
 #include "vector/llvmjit_deform_datachunk.h"

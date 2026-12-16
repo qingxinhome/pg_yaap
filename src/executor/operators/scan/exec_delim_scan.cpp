@@ -15,7 +15,7 @@ extern "C" {
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/dsm_control.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
 
 namespace pg_yaap {

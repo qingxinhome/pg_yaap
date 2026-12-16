@@ -156,42 +156,14 @@ CompareStoredRowToHeapEntry(uint64_t row_w0,
 		dst_tdc, TupleDataCollectionGetRowConst(dst_tdc, entry.slot_id));
 }
 
-static void
+static inline void
 CopyStoredRow(const TupleDataLayout *layout,
               const TupleDataCollection *src_tdc,
               const uint8_t *src_row,
               TupleDataCollection *dst_tdc,
               uint8_t *dst_row)
 {
-	if (layout->validity_width > 0)
-	{
-		const uint32_t validity_off = TupleDataLayoutValidityOffset(layout);
-		const uint32_t validity_bytes = TupleDataLayoutValidityStorageWidth(layout);
-		std::memcpy(dst_row + validity_off, src_row + validity_off, validity_bytes);
-	}
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
-		{
-			std::memset(dst_row + col.offset, 0, col.width);
-			continue;
-		}
-		if (col.kind != TdcColumnKind::STRING_REF)
-		{
-			std::memcpy(dst_row + col.offset, src_row + col.offset, col.width);
-			continue;
-		}
-
-		TdcStringRef src_ref;
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = TdcStringRefDataPtr(src_ref,
-			reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)));
-		TdcStringRef dst_ref;
-		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			YAAP_ERROR("pg_yaap: top-N TDC ran out of heap");
-		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-	}
+	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row, "top-N TDC copy");
 }
 
 static inline bool

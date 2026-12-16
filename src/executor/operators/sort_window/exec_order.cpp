@@ -285,61 +285,24 @@ AcquireOrderTdcAppendSlot(ExecCtx &ctx,
 	}
 }
 
-static void
+static inline void
 CopyTdcRowToTdc(const TupleDataLayout *layout,
                 const TupleDataCollection *src_tdc,
                 const uint8_t *src_row,
                 TupleDataCollection *dst_tdc,
                 uint8_t *dst_row)
 {
-	std::memcpy(dst_row, src_row, layout->row_width);
-	const char *src_heap = (src_tdc != nullptr)
-		? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc))
-		: nullptr;
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (col.kind != TdcColumnKind::STRING_REF ||
-		    TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
-			continue;
-		TdcStringRef src_ref{};
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		if (!TdcStringRefIsInline(src_ref))
-		{
-			const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
-			TdcStringRef dst_ref{};
-			if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-				YAAP_ERROR("pg_yaap: order TDC string copy ran out of heap");
-			std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-		}
-	}
+	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row, "order TDC copy");
 }
 
-static void
+static inline void
 CopyRawRowToTdc(const TupleDataLayout *layout,
                 const uint8_t *src_row,
                 const char *src_heap,
                 TupleDataCollection *dst_tdc,
                 uint8_t *dst_row)
 {
-	std::memcpy(dst_row, src_row, layout->row_width);
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (col.kind != TdcColumnKind::STRING_REF ||
-		    TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
-			continue;
-		TdcStringRef src_ref{};
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		if (!TdcStringRefIsInline(src_ref))
-		{
-			const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
-			TdcStringRef dst_ref{};
-			if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-				YAAP_ERROR("pg_yaap: order run reorder string copy ran out of heap");
-			std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-		}
-	}
+	CopyRowWithHeap(layout, src_row, src_heap, dst_tdc, dst_row, "order run reorder copy");
 }
 
 static void

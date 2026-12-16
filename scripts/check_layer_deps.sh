@@ -196,6 +196,24 @@ check_zero_matches \
   src/executor/common/ src/executor/vector/ src/executor/buffer_manager/ src/executor/row_store/
 
 check_zero_matches \
+  "src/executor/common/ must not depend on vector/, buffer_manager/, row_store/, runtime/, operators/, or compiler/" \
+  '#include\s+"(executor/)?(vector|buffer_manager|row_store|runtime|operators|compiler)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/common/
+
+check_zero_matches \
+  "src/executor/vector/ must not depend on buffer_manager/, row_store/, runtime/, operators/, or compiler/" \
+  '#include\s+"(executor/)?(buffer_manager|row_store|runtime|operators|compiler)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/vector/
+
+check_zero_matches \
+  "src/executor/buffer_manager/ must not depend on row_store/, vector/, runtime/, operators/, or compiler/" \
+  '#include\s+"(executor/)?(row_store|vector|runtime|operators|compiler)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/buffer_manager/
+
+check_zero_matches \
   "Lower src/postgres/ modules must not depend on src/executor/" \
   '#include\s+"(executor|common|vector|buffer_manager|row_store|runtime|compiler|operators)/' \
   --glob '*.{h,hpp,c,cpp}' \

@@ -56,6 +56,97 @@ WriteF64(uint8_t *p, double v) noexcept
 }  // namespace detail
 
 /*
+ * 8-byte integer COUNT state (`COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`).
+ * Uses wrapping unsigned addition to avoid signed overflow UB.
+ */
+struct CountStateOps {
+	static constexpr size_t kStateSize = 8;
+
+	static inline void
+	Init(uint8_t *state) noexcept
+	{
+		detail::WriteI64(state, 0);
+	}
+
+	static inline void
+	Add(uint8_t *state, int64_t delta = 1) noexcept
+	{
+		const uint64_t next =
+			static_cast<uint64_t>(detail::ReadI64(state)) + static_cast<uint64_t>(delta);
+		detail::WriteI64(state, static_cast<int64_t>(next));
+	}
+
+	static inline void
+	Combine(uint8_t *dst_state, const uint8_t *src_state) noexcept
+	{
+		Add(dst_state, detail::ReadI64(src_state));
+	}
+
+	static inline void
+	WriteSingle(uint8_t *state, int64_t val) noexcept
+	{
+		detail::WriteI64(state, val);
+	}
+
+	static inline int64_t
+	Finalize(const uint8_t *state) noexcept
+	{
+		return detail::ReadI64(state);
+	}
+};
+
+/*
+ * 16-byte INT64 SUM state (`{int64_t sum; int64_t count;}`).
+ * Uses wrapping unsigned addition so intermediate +/- accumulations never
+ * trigger signed integer overflow UB across fast paths or combine order.
+ */
+struct Int64SumStateOps {
+	static constexpr size_t kStateSize = 16;
+
+	static inline void
+	Init(uint8_t *state) noexcept
+	{
+		std::memset(state, 0, kStateSize);
+	}
+
+	static inline void
+	Add(uint8_t *state, int64_t sum_delta, int64_t count_delta = 1) noexcept
+	{
+		const uint64_t next_sum =
+			static_cast<uint64_t>(detail::ReadI64(state)) + static_cast<uint64_t>(sum_delta);
+		const uint64_t next_cnt =
+			static_cast<uint64_t>(detail::ReadI64(state + 8)) + static_cast<uint64_t>(count_delta);
+		detail::WriteI64(state, static_cast<int64_t>(next_sum));
+		detail::WriteI64(state + 8, static_cast<int64_t>(next_cnt));
+	}
+
+	static inline void
+	Combine(uint8_t *dst_state, const uint8_t *src_state) noexcept
+	{
+		const int64_t src_cnt = detail::ReadI64(src_state + 8);
+		if (src_cnt == 0)
+			return;
+		Add(dst_state, detail::ReadI64(src_state), src_cnt);
+	}
+
+	static inline void
+	WriteSingle(uint8_t *state, int64_t val, bool is_null) noexcept
+	{
+		detail::WriteI64(state, is_null ? 0 : val);
+		detail::WriteI64(state + 8, is_null ? 0 : 1);
+	}
+
+	static inline bool
+	Finalize(const uint8_t *state, int64_t &out_sum) noexcept
+	{
+		if (detail::ReadI64(state + 8) == 0)
+			return false;
+		out_sum = detail::ReadI64(state);
+		return true;
+	}
+};
+
+/*
  * 16-byte INT64 MIN/MAX state (`{int64_t val; int64_t has_val;}`) and
  * 8-byte sentinel INT64 MIN/MAX state (`MIN_NUMERIC`/`MAX_NUMERIC`, where
  * `INT64_MAX`/`INT64_MIN` marks uninitialized).

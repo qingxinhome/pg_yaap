@@ -9,7 +9,7 @@ extern "C" {
 #include <algorithm>
 #include <cstddef>
 
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
 #include "runtime/cancel.hpp"

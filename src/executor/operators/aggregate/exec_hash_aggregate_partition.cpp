@@ -1411,33 +1411,7 @@ CopyTdcGroupColumns(const TupleDataLayout *layout,
                     TupleDataCollection *dst_tdc,
                     uint8_t *dst_row)
 {
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
-		{
-			std::memset(dst_row + col.offset, 0, col.width);
-			continue;
-		}
-		if (col.kind != TdcColumnKind::STRING_REF)
-		{
-			std::memcpy(dst_row + col.offset, src_row + col.offset, col.width);
-			continue;
-		}
-
-		TdcStringRef src_ref;
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = TdcStringRefDataPtr(src_ref,
-			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		TdcStringRef dst_ref;
-		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			elog(ERROR, "pg_yaap: hash aggregate TDC copy ran out of heap");
-		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-	}
-	if (layout->validity_width > 0)
-		std::memcpy(dst_row + TupleDataLayoutValidityOffset(layout),
-			src_row + TupleDataLayoutValidityOffset(layout),
-			layout->validity_width);
+	CopyGroupColumns(layout, src_tdc, src_row, dst_tdc, dst_row, "hash aggregate TDC group copy");
 }
 
 void
@@ -1447,34 +1421,7 @@ CopyTdcRow(const TupleDataLayout *layout,
 	       TupleDataCollection *dst_tdc,
 	       uint8_t *dst_row)
 {
-	CopyTdcGroupColumns(layout, src_tdc, src_row, dst_tdc, dst_row);
-
-	const TdcAggregateDesc *aggs = layout->aggregates();
-	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-	{
-		const TdcAggregateDesc &agg = aggs[agg_idx];
-		if (agg.kind == TdcAggKind::MIN_STRING || agg.kind == TdcAggKind::MAX_STRING)
-		{
-			TdcStringRef src_ref;
-			std::memcpy(&src_ref, src_row + agg.offset, sizeof(src_ref));
-			if (IsUninitializedTdcStringAgg(src_ref))
-			{
-				std::memcpy(dst_row + agg.offset, &src_ref, sizeof(src_ref));
-				continue;
-			}
-			const char *src_ptr = TdcStringRefDataPtr(src_ref,
-				src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-			TdcStringRef dst_ref;
-			if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-				elog(ERROR, "pg_yaap: hash aggregate TDC copy ran out of heap (string agg)");
-			std::memcpy(dst_row + agg.offset, &dst_ref, sizeof(dst_ref));
-			continue;
-		}
-		const uint16_t width = (agg.width > 0)
-			? agg.width
-			: TupleDataLayoutAggregateWidth(agg.kind);
-		std::memcpy(dst_row + agg.offset, src_row + agg.offset, width);
-	}
+	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row, "hash aggregate TDC row copy");
 }
 
 }  /* namespace hash_agg_detail */

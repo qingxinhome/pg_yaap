@@ -22,43 +22,6 @@ namespace pipeline {
 
 namespace {
 
-static void
-CopyGroupColumns(const TupleDataLayout *layout,
-                 const TupleDataCollection *src_tdc,
-                 const uint8_t *src_row,
-                 TupleDataCollection *dst_tdc,
-                 uint8_t *dst_row)
-{
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
-		{
-			std::memset(dst_row + col.offset, 0, col.width);
-			continue;
-		}
-		if (col.kind != TdcColumnKind::STRING_REF)
-		{
-			std::memcpy(dst_row + col.offset, src_row + col.offset, col.width);
-			continue;
-		}
-
-		TdcStringRef src_ref;
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = TdcStringRefDataPtr(src_ref,
-			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		TdcStringRef dst_ref;
-		if ((src_ptr == nullptr && src_ref.len != 0) ||
-			!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			elog(ERROR, "pg_yaap: aggregate hash table string group copy failed");
-		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-	}
-	if (layout->validity_width > 0)
-		std::memcpy(dst_row + TupleDataLayoutValidityOffset(layout),
-			src_row + TupleDataLayoutValidityOffset(layout),
-			layout->validity_width);
-}
-
 static bool
 FindOrInsertLocked(AggregateHashTable *aht,
                    TupleDataCollection *tdc,
@@ -153,52 +116,6 @@ AggregateHashTableChooseCapacity(uint32_t max_groups)
 	while (pow2 < needed)
 		pow2 <<= 1;
 	return pow2;
-}
-
-uint32_t
-HashAggChoosePartitionCount(uint32_t worker_count, uint32_t row_width)
-{
-	uint32_t width_target;
-	if (row_width < 32u)
-		width_target = 1u << 8;
-	else if (row_width < 64u)
-		width_target = 1u << 7;
-	else
-		width_target = 1u << 6;
-
-	uint32_t target = worker_count < 1 ? 1u : worker_count * 4u;
-	if (target > width_target)
-		target = width_target;
-	if (target < 8u)
-		target = 8u;
-	if (target > 64u)
-		target = 64u;
-
-	uint32_t pow2 = 1;
-	while (pow2 < target)
-		pow2 <<= 1;
-	return pow2;
-}
-
-uint32_t
-HashAggPartitionIndex(uint64_t hash, uint32_t partition_mask)
-{
-	return static_cast<uint32_t>(hash >> HashAggPartitionShift(partition_mask)) & partition_mask;
-}
-
-uint32_t
-HashAggPartitionShift(uint32_t partition_mask)
-{
-	if (partition_mask == 0)
-		return 0;
-	uint32_t bits = 0;
-	uint32_t tmp = partition_mask;
-	while (tmp != 0)
-	{
-		bits++;
-		tmp >>= 1;
-	}
-	return 64u - bits;
 }
 
 void
@@ -1108,61 +1025,15 @@ LayoutHasStringCols(const TupleDataLayout *layout)
 
 static inline void
 CopyWholeAggregateRow(const TupleDataLayout *layout,
-                      bool has_strings,
+                      bool /*has_strings*/,
                       const TupleDataCollection *src_tdc,
                       const uint8_t *src_row,
                       TupleDataCollection *dst_tdc,
                       uint8_t *dst_row)
 {
-	std::memcpy(dst_row, src_row, layout->row_width);
-	const TdcAggregateDesc *aggs = layout->aggregates();
-	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-	{
-		const TdcAggregateDesc &agg = aggs[agg_idx];
-		if (agg.kind != TdcAggKind::LIST_AGG)
-			continue;
-		AggListState st{};
-		std::memcpy(&st, src_row + agg.offset, sizeof(st));
-		st.head_block_dp = InvalidDsaPointer;
-		st.tail_block_dp = InvalidDsaPointer;
-		st.count = 0;
-		std::memcpy(const_cast<uint8_t *>(src_row) + agg.offset, &st, sizeof(st));
-	}
-	if (!has_strings)
-		return;
-	const char *src_heap = src_tdc != nullptr
-		? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc))
-		: nullptr;
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (col.kind != TdcColumnKind::STRING_REF)
-			continue;
-		TdcStringRef src_ref;
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
-		TdcStringRef dst_ref;
-		if ((src_ptr == nullptr && src_ref.len != 0) ||
-			!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			elog(ERROR, "pg_yaap: aggregate hash table string group copy failed");
-		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-	}
-	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-	{
-		const TdcAggregateDesc &agg = aggs[agg_idx];
-		if (agg.kind != TdcAggKind::MIN_STRING && agg.kind != TdcAggKind::MAX_STRING)
-			continue;
-		TdcStringRef src_ref;
-		std::memcpy(&src_ref, src_row + agg.offset, sizeof(src_ref));
-		if (IsUninitializedTdcStringAgg(src_ref))
-			continue;
-		const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
-		TdcStringRef dst_ref;
-		if ((src_ptr == nullptr && src_ref.len != 0) ||
-			!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			elog(ERROR, "pg_yaap: aggregate hash table MIN/MAX string copy failed");
-		std::memcpy(dst_row + agg.offset, &dst_ref, sizeof(dst_ref));
-	}
+	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row,
+	                "aggregate hash table row copy",
+	                /*transfer_list_agg_ownership=*/true);
 }
 
 void

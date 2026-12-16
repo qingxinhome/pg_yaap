@@ -718,24 +718,7 @@ void CopyTdcRow(const TupleDataLayout *layout,
                 const uint8_t *src_row,
                 TupleDataCollection *dst_tdc,
                 uint8_t *dst_row) {
-	std::memcpy(dst_row, src_row, layout->row_width);
-	for (uint16_t i = 0; i < layout->column_count; ++i) {
-		const auto &col = layout->columns[i];
-		if (col.kind != TdcColumnKind::STRING_REF)
-			continue;
-		if (layout->validity_width > 0 && TupleDataLayoutColumnIsNull(layout, src_row, i))
-			continue;
-		TdcStringRef src_ref;
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		if (TdcStringRefIsInline(src_ref))
-			continue;
-		const char *src_ptr = TdcStringRefDataPtr(src_ref,
-			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		TdcStringRef dst_ref;
-		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			elog(ERROR, "pg_yaap: hash join repartition row copy ran out of heap");
-		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-	}
+	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row, "hash join repartition row copy");
 }
 
 void RetireSegmentChain(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer first_dp) {
