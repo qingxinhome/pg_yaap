@@ -26,7 +26,7 @@ extern "C" {
 #include "runtime/pipeline_leader.hpp"
 #include "common/query_state.hpp"
 #include "runtime/runtime_dsm.hpp"
-#include "compiler/yaap_recursive_executor.hpp"
+#include "compiler/lower_recursive_cte.hpp"
 #include <chrono>
 
 #include "compiler/pipeline_compiler.hpp"

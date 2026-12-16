@@ -111,35 +111,12 @@ ResolveEffectiveSortKeys(const TupleDataLayout *payload_layout,
 static void
 SpillOrderRunSegments(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer first_desc_dp, bool force)
 {
-	if (ctx.control == nullptr || !DsaPointerIsValid(arena_dp) || !DsaPointerIsValid(first_desc_dp))
+	if (ctx.control == nullptr)
 		return;
-	auto *budget = ResolveBufferState(ctx);
-	if (budget == nullptr || (!force && !buffer::YaapBufferOverSoftLimit(budget)))
-		return;
-	for (dsa_pointer dp = first_desc_dp; DsaPointerIsValid(dp);)
-	{
-		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-		if (segment == nullptr)
-			return;
-		const dsa_pointer next_dp = segment->chain_next_dp;
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
-		{
-			buffer::YaapSpillStore spill(ctx.mcxt);
-			char prefix[96];
-			std::snprintf(prefix, sizeof(prefix), "pg_yaap_ord_%u_%u",
-				segment->segment_id, segment->generation);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
-			const buffer::YaapSegmentHandle handle{
-				segment->arena_id, segment->segment_id, segment->generation};
-			buffer::YaapSpillExtent extent{};
-			if (!buffer::YaapSharedSegmentSpill(ctx.dsa, budget, handle, arena_dp, &spill, &extent))
-				return;
-			if (!force && !buffer::YaapBufferOverSoftLimit(budget))
-				return;
-		}
-		dp = next_dp;
-	}
+	(void) buffer::YaapSegmentSpillPublishedChain(
+		ctx.dsa, ResolveBufferState(ctx), arena_dp, first_desc_dp,
+		&ctx.control->spill_fileset, ctx.mcxt, "ord", force,
+		/*stop_when_under_soft_limit=*/true);
 }
 
 static void
@@ -149,55 +126,25 @@ AcquireOrderSegmentRead(ExecCtx &ctx,
                         const buffer::YaapSegmentHandle &handle,
                         buffer::YaapSharedSegmentReadLease *lease)
 {
-	if (segment == nullptr || !DsaPointerIsValid(arena_dp) || !handle.IsValid() || lease == nullptr)
-		YAAP_ERROR("pg_yaap: order segment descriptor missing");
-	auto *budget = ResolveBufferState(ctx);
-	for (uint32_t attempt = 0; attempt < 50000; ++attempt)
-	{
-		if (buffer::YaapSharedSegmentAcquireRead(ctx.dsa, arena_dp, handle, lease))
-			return;
-		if (segment->generation != handle.generation)
-			YAAP_ERROR("pg_yaap: order segment generation mismatch (stale segment handle)");
-		const uint32_t st = pg_atomic_read_u32(&segment->state);
-		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
-		{
-			if (ctx.control == nullptr)
-				YAAP_ERROR("pg_yaap: order spill control missing");
-			buffer::YaapSpillStore spill(ctx.mcxt);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, segment->spill_extent.file_name);
-			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle, arena_dp, &spill,
-				segment->spill_extent, lease))
-				return;
-			if (budget != nullptr && ctx.control != nullptr)
-			{
-				bool freed = false;
-				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
-					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->large_shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
-					freed = true;
-				if (!freed && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
-					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
-					freed = true;
-				if (freed)
-					continue;
-			}
-		}
-		else if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-		{
-			buffer::YaapSharedSegmentSeal(segment);
-			buffer::YaapSharedSegmentPublish(segment);
-			continue;
-		}
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-		if (PipelineCancelRequested(ctx))
-			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: order segment reload canceled");
-		ctx.PollLeaderWork();
-		pg_usleep(200L);
-	}
-	YAAP_ERROR("pg_yaap: order segment reload timed out");
+	buffer::YaapSegmentAcquireReadOrReload(
+		ctx.dsa,
+		ResolveBufferState(ctx),
+		arena_dp,
+		ctx.control != nullptr ? ctx.control->large_shared_segment_arena_root : InvalidDsaPointer,
+		ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer,
+		ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+		ctx.mcxt,
+		segment,
+		handle,
+		lease,
+		[&]() {
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			if (PipelineCancelRequested(ctx))
+				YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: order segment reload canceled");
+			ctx.PollLeaderWork();
+			pg_usleep(200L);
+		},
+		"order segment");
 }
 
 static void

@@ -1,4 +1,5 @@
 #include "operators/join/exec_hash_join_internal.hpp"
+#include "operators/join/hash_join_runtime_filter.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/runtime_dsm.hpp"
 #include "common/trace_probe.hpp"
@@ -82,104 +83,6 @@ HashJoinInitialRows(uint32_t estimated_rows)
 	return std::max<uint32_t>(1024u, std::min<uint32_t>(estimated_rows, HASH_JOIN_MAX_INITIAL_ROWS));
 }
 
-static void
-InitializeRuntimeFilterStorage(ExecCtx &ctx, HashJoinRuntimeFilter *rf)
-{
-	if (rf == nullptr || DsaPointerIsValid(rf->words_dp))
-		return;
-	const uint64_t est = std::max<uint64_t>(rf->estimated_rows, 1024u);
-	/* Target ~16 bits/key (est / 4 uint64 words), clamped to [2 KB, 8 MB]
-	 * and capped at hard_limit / 16 so tight-memory queries never OOM. */
-	uint64_t max_bytes = UINT64_C(8) * 1024 * 1024;
-	if (ctx.control != nullptr && DsaPointerIsValid(ctx.control->buffer_state_root))
-	{
-		const auto *budget = static_cast<const buffer::YaapBufferSharedState *>(
-			dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
-		if (budget != nullptr && budget->hard_limit > 0)
-			max_bytes = std::min(max_bytes, budget->hard_limit / 16u);
-	}
-	const uint64_t max_words = max_bytes / sizeof(uint64_t);
-	if (max_words < 256u)
-		return;
-	const uint64_t target_words = std::max<uint64_t>(256u, est / 4u);
-	uint32_t words = 256u;
-	while (words < target_words && static_cast<uint64_t>(words) * 2u <= max_words)
-		words <<= 1;
-	dsa_pointer words_dp = dsa_allocate_extended(
-		ctx.dsa,
-		static_cast<size_t>(words) * sizeof(uint64_t),
-		DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
-	if (!DsaPointerIsValid(words_dp))
-		return;
-	rf->words_dp = words_dp;
-	rf->num_words = words;
-	rf->word_mask = words - 1u;
-}
-
-static void
-PublishLocalRuntimeFilter(HashJoinGlobalSinkState &global, HashJoinLocalSinkState &local)
-{
-	for (uint8_t rfi = 0;
-	     rfi < global.n_runtime_filters && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS;
-	     ++rfi)
-	{
-		auto *rf = global.runtime_filters[rfi];
-		auto &lrfs = local.rf_states[rfi];
-		if (rf == nullptr || lrfs.published)
-			continue;
-		lrfs.published = true;
-		if (lrfs.rows == 0)
-			continue;
-		SpinLockAcquire(&rf->mutex);
-		if (lrfs.min_val < rf->min_val)
-			rf->min_val = lrfs.min_val;
-		if (lrfs.max_val > rf->max_val)
-			rf->max_val = lrfs.max_val;
-		rf->total_rows += lrfs.rows;
-		SpinLockRelease(&rf->mutex);
-	}
-}
-
-static void
-PublishLocalKeyRange(HashJoinGlobalSinkState &global, HashJoinLocalSinkState &local)
-{
-	if (global.payload == nullptr || global.payload->build_key_range_tracked == 0 || local.key_range_published)
-		return;
-	local.key_range_published = true;
-	if (local.local_non_null_key_rows == 0)
-		return;
-	LWLockAcquire(&global.payload->mutex, LW_EXCLUSIVE);
-	if (local.local_key_min < global.payload->build_key_min)
-		global.payload->build_key_min = local.local_key_min;
-	if (local.local_key_max > global.payload->build_key_max)
-		global.payload->build_key_max = local.local_key_max;
-	global.payload->build_non_null_key_rows += local.local_non_null_key_rows;
-	LWLockRelease(&global.payload->mutex);
-}
-
-static void
-FinalizeRuntimeFilter(HashJoinRuntimeFilter *rf)
-{
-	if (rf == nullptr || pg_atomic_read_u32(&rf->ready) != 0)
-		return;
-	rf->empty_build = (rf->total_rows == 0) ? 1 : 0;
-	rf->has_minmax = (rf->total_rows > 0) ? 1 : 0;
-	rf->bloom_usable = (rf->total_rows > 0 &&
-	                    DsaPointerIsValid(rf->words_dp) &&
-	                    rf->num_words > 0 &&
-	                    rf->total_rows <= static_cast<uint64_t>(rf->num_words) * 24u) ? 1 : 0;
-	pg_write_barrier();
-	pg_atomic_write_u32(&rf->ready, 1u);
-}
-
-static void
-FinalizeAllRuntimeFilters(HashJoinGlobalSinkState &global)
-{
-	for (uint8_t rfi = 0;
-	     rfi < global.n_runtime_filters && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS;
-	     ++rfi)
-		FinalizeRuntimeFilter(global.runtime_filters[rfi]);
-}
 
 static inline void
 CopyBuildRow(const TupleDataLayout *layout,
@@ -693,20 +596,16 @@ EvictOneHashJoinSegment(ExecCtx &ctx, const buffer::YaapSegmentHandle &exclude,
 {
 	if (ctx.control == nullptr)
 		return false;
-	auto *buffer_state = ResolveBufferState(ctx);
-	if (buffer_state == nullptr)
-		return false;
-	if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
-		buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
-			ctx.control->large_shared_segment_arena_root,
-			&ctx.control->spill_fileset, ctx.mcxt, 1u, exclude, owner_tag) > 0)
-		return true;
-	if (DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
-		buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, buffer_state,
-			ctx.control->shared_segment_arena_root,
-			&ctx.control->spill_fileset, ctx.mcxt, 1u, exclude, owner_tag) > 0)
-		return true;
-	return false;
+	return buffer::YaapSegmentEvictFromArenas(
+		ctx.dsa,
+		ResolveBufferState(ctx),
+		ctx.control->large_shared_segment_arena_root,
+		ctx.control->shared_segment_arena_root,
+		&ctx.control->spill_fileset,
+		ctx.mcxt,
+		1u,
+		exclude,
+		owner_tag) > 0;
 }
 
 
@@ -937,7 +836,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	{
 		const dsa_pointer rf_dp = runtime_filter_dp(rfi);
 		if (auto *rf = ResolveRuntimeFilter(ctx.dsa, rf_dp); rf != nullptr)
-			InitializeRuntimeFilterStorage(ctx, rf);
+			InitializeHashJoinRuntimeFilterStorage(ctx, rf);
 	}
 
 	const dsa_pointer probe_key_layout_dp = left_key_layout_dp_;
@@ -1390,127 +1289,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 	}
 	if (chunk_has_null_key)
 		(void) pg_atomic_fetch_or_u32(&global.payload->build_has_null_key, 1u);
-	if (global.n_runtime_filters > 0 && local.build_key_layout != nullptr)
-	{
-		for (uint8_t rfi = 0;
-		     rfi < global.n_runtime_filters && rfi < MAX_HASH_JOIN_RUNTIME_FILTERS;
-		     ++rfi)
-		{
-			auto *rf = global.runtime_filters[rfi];
-			const uint8_t kidx = global.runtime_filter_key_idx[rfi];
-			if (rf == nullptr || kidx >= local.build_key_layout->column_count)
-				continue;
-			const auto &kcol = local.build_key_layout->columns[kidx];
-			const uint16_t slot = kcol.src_col_idx;
-			if (slot >= kDataChunkMaxSlots)
-				continue;
-			const bool encoded = in.is_constant(slot) || in.has_any_dictionary_on_slot(slot);
-			const auto *vm = encoded ? nullptr : in.try_validity(slot);
-			const bool has_nulls = !encoded && (vm != nullptr && !vm->all_valid);
-			auto *words = DsaPointerIsValid(rf->words_dp)
-				? static_cast<pg_atomic_uint64 *>(dsa_get_address(ctx.dsa, rf->words_dp))
-				: nullptr;
-			const uint32_t wmask = rf->word_mask;
-			auto &lrfs = local.rf_states[rfi];
-			int64_t lmin = lrfs.min_val;
-			int64_t lmax = lrfs.max_val;
-			uint64_t lrows = lrfs.rows;
-			auto insert_rf = [&](int64_t v) {
-				if (v < lmin) lmin = v;
-				if (v > lmax) lmax = v;
-				++lrows;
-				if (words != nullptr)
-				{
-					const uint64_t h = RuntimeFilterHashKey(v);
-					const uint32_t idx = static_cast<uint32_t>(h >> 32) & wmask;
-					const uint64_t mask = RuntimeFilterWordMask(h);
-					if ((pg_atomic_read_u64(&words[idx]) & mask) != mask)
-						(void) pg_atomic_fetch_or_u64(&words[idx], mask);
-				}
-			};
-			auto insert_rf_col = [&](const auto *vals, auto &&getter) {
-				for (uint16_t s = 0; s < logical_n; ++s)
-				{
-					const uint16_t r = in.physical_row(s);
-					if (encoded ? in.is_null(slot, r) : (has_nulls && vm->row_is_null(r)))
-						continue;
-					insert_rf(static_cast<int64_t>(encoded ? getter(slot, r) : vals[r]));
-				}
-			};
-			switch (kcol.kind)
-			{
-				case TdcColumnKind::UINT8:
-					insert_rf_col(encoded ? nullptr : in.try_uint8_col(slot),
-						[&](uint16_t cs, uint16_t cr) { return in.get_uint8(cs, cr); });
-					break;
-				case TdcColumnKind::INT16:
-					insert_rf_col(encoded ? nullptr : in.try_int16_col(slot),
-						[&](uint16_t cs, uint16_t cr) { return in.get_int16(cs, cr); });
-					break;
-				case TdcColumnKind::INT32:
-					insert_rf_col(encoded ? nullptr : in.try_int32_col(slot),
-						[&](uint16_t cs, uint16_t cr) { return in.get_int32(cs, cr); });
-					break;
-				case TdcColumnKind::UINT32:
-					insert_rf_col(encoded ? nullptr : in.try_uint32_col(slot),
-						[&](uint16_t cs, uint16_t cr) { return in.get_uint32(cs, cr); });
-					break;
-				case TdcColumnKind::INT64:
-					insert_rf_col(encoded ? nullptr : in.try_int64_col(slot),
-						[&](uint16_t cs, uint16_t cr) { return in.get_int64(cs, cr); });
-					break;
-				default: break;
-			}
-			lrfs.min_val = lmin;
-			lrfs.max_val = lmax;
-			lrfs.rows = lrows;
-		}
-	}
-	if (global.payload->build_key_range_tracked != 0 && local.build_key_layout != nullptr &&
-		local.build_key_layout->column_count > 0)
-	{
-		const auto &kcol = local.build_key_layout->columns[0];
-		const uint16_t slot = kcol.src_col_idx;
-		if (slot < kDataChunkMaxSlots)
-		{
-			const auto *vm = in.try_validity(slot);
-			const bool has_nulls = (vm != nullptr && !vm->all_valid);
-			int64_t lmin = local.local_key_min;
-			int64_t lmax = local.local_key_max;
-			uint64_t lrows = local.local_non_null_key_rows;
-			if (kcol.kind == TdcColumnKind::INT32)
-			{
-				const int32_t *vals = in.try_int32_col(slot);
-				for (uint16_t s = 0; s < logical_n; ++s)
-				{
-					const uint16_t r = in.physical_row(s);
-					if (has_nulls && vm->row_is_null(r))
-						continue;
-					const int64_t v = vals != nullptr ? vals[r] : in.get_int32(slot, r);
-					if (v < lmin) lmin = v;
-					if (v > lmax) lmax = v;
-					++lrows;
-				}
-			}
-			else if (kcol.kind == TdcColumnKind::INT64)
-			{
-				const int64_t *vals = in.try_int64_col(slot);
-				for (uint16_t s = 0; s < logical_n; ++s)
-				{
-					const uint16_t r = in.physical_row(s);
-					if (has_nulls && vm->row_is_null(r))
-						continue;
-					const int64_t v = vals != nullptr ? vals[r] : in.get_int64(slot, r);
-					if (v < lmin) lmin = v;
-					if (v > lmax) lmax = v;
-					++lrows;
-				}
-			}
-			local.local_key_min = lmin;
-			local.local_key_max = lmax;
-			local.local_non_null_key_rows = lrows;
-		}
-	}
+	UpdateHashJoinBuildFiltersForChunk(ctx, global, local, in);
 	if (global.payload->direct_segmented_build)
 	{
 		if (global.payload->build_partition_count > 1)
@@ -1899,8 +1678,8 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	auto &global = static_cast<HashJoinGlobalSinkState &>(input.global_state);
 	if (input.local_state != nullptr)
 	{
-		PublishLocalRuntimeFilter(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
-		PublishLocalKeyRange(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
+		PublishHashJoinLocalRuntimeFilters(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
+		PublishHashJoinLocalKeyRange(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
 	}
 	if (global.payload != nullptr && global.payload->direct_segmented_build &&
 		global.payload->build_partition_count > 1)
@@ -2181,8 +1960,8 @@ ExecHashJoin::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	auto &global = static_cast<HashJoinGlobalSinkState &>(input.global_state);
 	if (input.local_state != nullptr)
 	{
-		PublishLocalRuntimeFilter(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
-		PublishLocalKeyRange(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
+		PublishHashJoinLocalRuntimeFilters(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
+		PublishHashJoinLocalKeyRange(global, static_cast<HashJoinLocalSinkState &>(*input.local_state));
 	}
 	if (global.payload != nullptr && global.payload->direct_segmented_build)
 		return Combine(ctx, input);
@@ -2388,7 +2167,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		payload->segmented_row_count = static_cast<uint32_t>(combined_total_rows);
 		payload->combined = true;
 		payload->segmented_build = true;
-		FinalizeAllRuntimeFilters(global);
+		FinalizeAllHashJoinRuntimeFilters(global);
 		payload->finalized = true;
 		global.finalized = true;
 		MarkZeroRowBuildShortCircuit(combined_total_rows);
@@ -2420,7 +2199,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			global.payload->segmented_row_count = static_cast<uint32_t>(rows);
 			global.payload->segmented_build = true;
 			global.payload->combined = true;
-			FinalizeAllRuntimeFilters(global);
+			FinalizeAllHashJoinRuntimeFilters(global);
 			global.payload->finalized = true;
 			global.finalized = true;
 			MarkZeroRowBuildShortCircuit(rows);
@@ -2429,7 +2208,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		/* Partition directories were built by worker FINALIZE tasks. */
 		if (!global.payload->finalized)
 			elog(ERROR, "pg_yaap: partitioned segmented hash join finalized on the leader before its workers");
-		FinalizeAllRuntimeFilters(global);
+		FinalizeAllHashJoinRuntimeFilters(global);
 		global.finalized = true;
 		return SinkFinalizeType::READY;
 	}
@@ -2486,7 +2265,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		for (uint32_t partition_id = 0; partition_id < global.payload->build_partition_count; ++partition_id)
 			part_total_rows += partitions[partition_id].row_count;
 		global.payload->combined = true;
-		FinalizeAllRuntimeFilters(global);
+		FinalizeAllHashJoinRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;
 		MarkZeroRowBuildShortCircuit(part_total_rows);
@@ -2630,7 +2409,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			window.Release();
 		}
 		global.payload->combined = true;
-		FinalizeAllRuntimeFilters(global);
+		FinalizeAllHashJoinRuntimeFilters(global);
 		global.payload->finalized = true;
 		global.finalized = true;
 		MarkZeroRowBuildShortCircuit(row_count);
@@ -2732,7 +2511,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.build_keys->finalized = true;
 	if (global.build_rows != nullptr)
 		global.build_rows->finalized = true;
-	FinalizeAllRuntimeFilters(global);
+	FinalizeAllHashJoinRuntimeFilters(global);
 	global.payload->finalized = true;
 	global.finalized = true;
 	MarkZeroRowBuildShortCircuit(row_count);

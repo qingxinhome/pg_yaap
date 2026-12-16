@@ -45,18 +45,11 @@ PrepareSegmentForRead(ExecCtx &ctx, HashAggPartition &part)
 {
 	if (!part.segment_backed)
 		return;
-	auto *state = ResolveBufferState(ctx);
 	buffer::YaapSegmentHandle handle{part.segment_arena_id, part.segment_id, part.segment_generation};
 	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, part.segment_arena_dp, handle);
 	if (segment == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: hash aggregate local segment missing")));
-	if (pg_atomic_read_u32(&segment->state) ==
-		static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-	{
-		buffer::YaapSharedSegmentSeal(segment);
-		buffer::YaapSharedSegmentPublish(segment);
-	}
-	(void) state;
+	buffer::YaapSegmentSealPublishIfWritable(segment);
 }
 
 /* Preserve the shared handle and its accounting while evicting immutable local

@@ -15,6 +15,7 @@ extern "C" {
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/dsm_control.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
+#include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
 
@@ -140,20 +141,15 @@ RetireDelimSegmentChain(ExecCtx &ctx, HashAggPartition &part)
 	auto *state = ResolveBufferState(ctx);
 	if (state == nullptr)
 		ereport(ERROR, (errmsg("pg_yaap: delim segment retire state missing")));
-	for (dsa_pointer desc_dp = part.segment_first_desc_dp;
-		 DsaPointerIsValid(desc_dp);)
-	{
-		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-			dsa_get_address(ctx.dsa, desc_dp));
-		if (segment == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: delim segment retire descriptor missing")));
-		const dsa_pointer next_dp = segment->chain_next_dp;
-		const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
-			segment->generation};
-		if (!buffer::YaapSharedSegmentRetire(ctx.dsa, state, part.segment_arena_dp, handle))
-			ereport(ERROR, (errmsg("pg_yaap: delim segment retire failed")));
-		desc_dp = next_dp;
-	}
+	buffer::YaapSegmentRetireChain(
+		ctx.dsa,
+		state,
+		part.segment_arena_dp,
+		part.segment_first_desc_dp,
+		/*discard_payload=*/false,
+		[]() { ereport(ERROR, (errmsg("pg_yaap: delim segment retire failed"))); },
+		/*max_attempts_per_segment=*/2,
+		"delim segment chain");
 	part.segment_backed = false;
 }
 
