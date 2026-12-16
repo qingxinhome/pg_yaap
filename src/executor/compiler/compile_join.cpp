@@ -660,10 +660,16 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		left_end_pid = lctx.builder->NumPipelines();
 		const bool need_delim_spool = join.delim_join &&
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		const bool need_outer_empty_gate_spool =
+			!need_delim_spool &&
+			!right_outer_join && !full_outer_join && !right_output_semi_or_anti &&
+			(semi_or_anti_join || mark_join || single_join) &&
+			!IsPhysicalSubtreeNonThrowing(*join.children[1]);
+		const bool need_left_spool = need_delim_spool || need_outer_empty_gate_spool;
 		uint32_t delim_producer_pid = kInvalidDraftPipeline;
 		yaap::core::RelOffset delim_layout_off{};
 		pipeline::SharedChannelId delim_channel_id = pipeline::kInvalidRuntimeId;
-		if (need_delim_spool)
+		if (need_left_spool)
 		{
 			TupleDataLayoutSpec layout{};
 			if (!BuildHashGroupLayout(left_out.cols, left_out.cols, left_out.schema, {}, {}, {}, layout))
@@ -693,7 +699,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			left_out.pipeline_id = lctx.builder->EmitSourcePrebuilt(mat_src);
 			lctx.builder->AddDependency(left_out.pipeline_id, delim_producer_pid);
 		}
-		has_delim_correlation = need_delim_spool || join.delim_join ||
+		has_delim_correlation = need_left_spool || join.delim_join ||
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
 		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
@@ -701,7 +707,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
 			return false;
 		right_end_pid = lctx.builder->NumPipelines();
-		if (need_delim_spool && !right_outer_join && !full_outer_join && !right_output_semi_or_anti)
+		if (need_left_spool && !right_outer_join && !full_outer_join && !right_output_semi_or_anti)
 		{
 			lctx.builder->AddGateChannel(left_out.pipeline_id, delim_channel_id);
 			for (uint32_t rpid = right_first_pid; rpid < right_end_pid; ++rpid)
