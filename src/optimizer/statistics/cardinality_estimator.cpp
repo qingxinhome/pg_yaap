@@ -44,6 +44,43 @@ private:
 	size_t prev_card_ = 0;
 };
 
+class ScopedCteStats {
+public:
+	ScopedCteStats(RelationStatisticsHelper::CteStatsMap &map,
+				   size_t idx,
+				   RelationStats stats,
+				   std::vector<ColumnBinding> output_bindings)
+		: map_(map), idx_(idx)
+	{
+		auto it = map_.find(idx_);
+		if (it != map_.end())
+		{
+			had_prev_ = true;
+			prev_entry_ = std::move(it->second);
+		}
+		stats_detail::CapColumnDistinctCounts(stats);
+		map_[idx_] = RelationStatisticsHelper::CteStatsEntry{
+			std::move(stats), std::move(output_bindings)};
+	}
+
+	~ScopedCteStats() noexcept
+	{
+		if (had_prev_)
+			map_[idx_] = std::move(prev_entry_);
+		else
+			map_.erase(idx_);
+	}
+
+	ScopedCteStats(const ScopedCteStats &) = delete;
+	ScopedCteStats &operator=(const ScopedCteStats &) = delete;
+
+private:
+	RelationStatisticsHelper::CteStatsMap &map_;
+	size_t idx_ = 0;
+	bool had_prev_ = false;
+	RelationStatisticsHelper::CteStatsEntry prev_entry_;
+};
+
 }  // namespace
 
 
@@ -59,8 +96,8 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 		prod_stats.cardinality = std::max<size_t>(1, plan.children[0]->estimated_cardinality);
 		ScopedCteCardinality card_guard(
 			cte_cardinalities_, cte.table_index.index, prod_stats.cardinality);
-		RelationStatisticsHelper::ScopedCTEStats stats_guard(
-			statistics_helper_, cte.table_index.index, std::move(prod_stats), cte.output_bindings);
+		ScopedCteStats stats_guard(
+			cte_stats_, cte.table_index.index, std::move(prod_stats), cte.output_bindings);
 		RelationStats cons_stats = Rewrite(*plan.children[1]);
 		plan.estimated_cardinality = plan.children[1]->estimated_cardinality;
 		return cons_stats;
@@ -76,8 +113,8 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 			RelationStats working_stats = non_rec_stats;
 			ScopedCteCardinality work_card_guard(
 				cte_cardinalities_, rec.working_table_index.index, working_stats.cardinality);
-			RelationStatisticsHelper::ScopedCTEStats work_stats_guard(
-				statistics_helper_,
+			ScopedCteStats work_stats_guard(
+				cte_stats_,
 				rec.working_table_index.index,
 				std::move(working_stats),
 				rec.output_bindings);
@@ -90,8 +127,8 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 		final_est.unique_keys.clear();
 		ScopedCteCardinality final_card_guard(
 			cte_cardinalities_, rec.table_index.index, final_est.cardinality);
-		RelationStatisticsHelper::ScopedCTEStats final_stats_guard(
-			statistics_helper_, rec.table_index.index, std::move(final_est), rec.output_bindings);
+		ScopedCteStats final_stats_guard(
+			cte_stats_, rec.table_index.index, std::move(final_est), rec.output_bindings);
 		RelationStats cons_stats = Rewrite(*plan.children[2]);
 		plan.estimated_cardinality = plan.children[2]->estimated_cardinality;
 		return cons_stats;
@@ -102,18 +139,18 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 		case LogicalOperatorType::LOGICAL_GET:
 		case LogicalOperatorType::LOGICAL_DUMMY:
 		case LogicalOperatorType::LOGICAL_VALUES: {
-			RelationStats stats = statistics_helper_.ExtractLeafStats(plan);
+			RelationStats stats = statistics_helper_.ExtractLeafStats(plan, &cte_stats_);
 			plan.estimated_cardinality = stats.cardinality;
 			return stats;
 		}
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
-			return statistics_helper_.ExtractLeafStats(plan);
+			return statistics_helper_.ExtractLeafStats(plan, &cte_stats_);
 		case LogicalOperatorType::LOGICAL_CTE_REF: {
 			auto &cte_ref = static_cast<LogicalCTERef &>(plan);
 			auto it = cte_cardinalities_.find(cte_ref.cte_index.index);
 			if (it != cte_cardinalities_.end())
 				plan.estimated_cardinality = it->second;
-			return statistics_helper_.ExtractLeafStats(plan);
+			return statistics_helper_.ExtractLeafStats(plan, &cte_stats_);
 		}
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
@@ -244,16 +281,8 @@ void
 CardinalityEstimator::Estimate(LogicalOperator &plan)
 {
 	cte_cardinalities_.clear();
+	cte_stats_.clear();
 	(void) Rewrite(plan);
-}
-
-std::unique_ptr<LogicalOperator>
-CardinalityEstimator::Optimize(std::unique_ptr<LogicalOperator> plan)
-{
-	if (!plan)
-		return nullptr;
-	Estimate(*plan);
-	return plan;
 }
 
 }  // namespace yaap

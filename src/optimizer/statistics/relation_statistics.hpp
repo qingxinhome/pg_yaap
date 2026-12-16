@@ -59,11 +59,18 @@ public:
 											   size_t left_fallback_card,
 											   size_t right_fallback_card);
 
+	struct CteStatsEntry {
+		RelationStats stats;
+		std::vector<ColumnBinding> output_bindings;
+	};
+	using CteStatsMap = std::map<size_t, CteStatsEntry>;
+
 	/* Pure read-only recursive extraction for ad-hoc subtree queries. */
 	RelationStats Extract(const LogicalOperator &op) const;
 
 	/* Pure read-only single-step bottom-up operators for O(N) CardinalityEstimator. */
-	RelationStats ExtractLeafStats(const LogicalOperator &op) const;
+	RelationStats ExtractLeafStats(const LogicalOperator &op,
+								   const CteStatsMap *cte_stats = nullptr) const;
 	RelationStats PropagateProjectionStats(const LogicalProjection &projection,
 										   const RelationStats &input_stats) const;
 	RelationStats PropagateAggregateStats(const LogicalAggregate &aggregate,
@@ -89,29 +96,7 @@ public:
 											bool cap_delim_rhs = true) const;
 	void RecomputeUnaryOperatorCardinality(LogicalOperator &op) const;
 
-	void RegisterCTEStats(size_t cte_index,
-						  RelationStats stats,
-						  std::vector<ColumnBinding> output_bindings) const;
-	void UnregisterCTEStats(size_t cte_index) const;
 
-	class ScopedCTEStats {
-	public:
-		ScopedCTEStats(const RelationStatisticsHelper &helper,
-					   size_t cte_index,
-					   RelationStats stats,
-					   std::vector<ColumnBinding> output_bindings);
-		~ScopedCTEStats() noexcept;
-
-		ScopedCTEStats(const ScopedCTEStats &) = delete;
-		ScopedCTEStats &operator=(const ScopedCTEStats &) = delete;
-
-	private:
-		const RelationStatisticsHelper &helper_;
-		size_t cte_index_ = 0;
-		bool had_prev_ = false;
-		RelationStats prev_stats_;
-		std::vector<ColumnBinding> prev_bindings_;
-	};
 
 	size_t EstimateFilterCardinality(const RelationStats &input_stats,
 									 const std::vector<std::unique_ptr<Expression>> &filters) const;
@@ -140,18 +125,13 @@ public:
 	ColumnStats LookupColumnStats(const RelationStats &stats, ColumnBinding binding) const;
 
 private:
+	RelationStats ExtractImpl(const LogicalOperator &op, CteStatsMap &cte_stats) const;
 	RelationStats ExtractGetStats(const LogicalGet &get) const;
 	RelationStats ExtractDelimGetStats(const LogicalDelimGet &delim_get) const;
-	RelationStats ExtractCTERefStats(const LogicalCTERef &cte_ref) const;
+	RelationStats ExtractCTERefStats(const LogicalCTERef &cte_ref,
+									 const CteStatsMap *cte_stats) const;
 
-	struct CteStatsEntry {
-		RelationStats stats;
-		std::vector<ColumnBinding> output_bindings;
-	};
-	mutable std::map<size_t, CteStatsEntry> cte_stats_;
 	const StatsProvider *provider_ = nullptr;
-
-	const StatsProvider * EffectiveProvider() const noexcept;
 
 	size_t EstimateSingleFilter(size_t input_cardinality,
 								const RelationStats &input_stats,

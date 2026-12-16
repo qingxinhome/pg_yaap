@@ -212,8 +212,7 @@ RelationStatisticsHelper::ApplyFilterColumnStats(
 		}
 	}
 
-	const StatsProvider *provider = EffectiveProvider();
-	if (provider != nullptr)
+	if (provider_ != nullptr)
 	{
 		for (const auto &rc : range_constraints)
 		{
@@ -224,14 +223,14 @@ RelationStatisticsHelper::ApplyFilterColumnStats(
 				continue;
 			double sel = -1.0;
 			if (rc.second.size() >= 2)
-				sel = provider->EstimateCombinedSelectivity(it->second, rc.second);
+				sel = provider_->EstimateCombinedSelectivity(it->second, rc.second);
 			if (sel < 0.0)
 			{
 				sel = 1.0;
 				bool any_valid = false;
 				for (const auto &c : rc.second)
 				{
-					const double s = provider->EstimateComparisonSelectivity(
+					const double s = provider_->EstimateComparisonSelectivity(
 						it->second, c.constant, c.op_name);
 					if (s >= 0.0)
 					{
@@ -285,7 +284,6 @@ RelationStatisticsHelper::EstimateFilterCardinality(
 	}
 
 	std::set<Expression *> handled_filters;
-	const StatsProvider *provider = EffectiveProvider();
 	for (const auto &entry : grouped_constraints)
 	{
 		if (entry.second.size() < 2)
@@ -295,8 +293,8 @@ RelationStatisticsHelper::EstimateFilterCardinality(
 		auto column_stats = LookupColumnStats(input_stats, binding);
 		if (!column_stats.has_stats)
 			continue;
-		double selectivity = (provider != nullptr && column_stats.has_catalog_stats)
-			? provider->EstimateCombinedSelectivity(column_stats, entry.second)
+		double selectivity = (provider_ != nullptr && column_stats.has_catalog_stats)
+			? provider_->EstimateCombinedSelectivity(column_stats, entry.second)
 			: -1.0;
 		if (selectivity < 0.0)
 			continue;
@@ -374,8 +372,8 @@ RelationStatisticsHelper::EstimateFilterCardinality(
 					for (const auto *oc : constants)
 					{
 						double sel = -1.0;
-						if (provider != nullptr && column_stats.has_stats && column_stats.has_catalog_stats)
-							sel = provider->EstimateComparisonSelectivity(column_stats, oc, "=");
+						if (provider_ != nullptr && column_stats.has_stats && column_stats.has_catalog_stats)
+							sel = provider_->EstimateComparisonSelectivity(column_stats, oc, "=");
 						if (sel < 0.0)
 						{
 							const size_t ref_ndv = column_stats.base_distinct_count > 0
@@ -516,10 +514,9 @@ RelationStatisticsHelper::EstimateSingleFilter(size_t input_cardinality,
 		}
 
 		auto column_stats = LookupColumnStats(input_stats, binding);
-		const StatsProvider *provider = EffectiveProvider();
-		if (provider != nullptr && column_stats.has_stats && column_stats.has_catalog_stats)
+		if (provider_ != nullptr && column_stats.has_stats && column_stats.has_catalog_stats)
 		{
-			double selectivity = provider->EstimateComparisonSelectivity(column_stats, constant, op_name);
+			double selectivity = provider_->EstimateComparisonSelectivity(column_stats, constant, op_name);
 			if (selectivity >= 0.0)
 			{
 				return stats_detail::ClampCardinality(

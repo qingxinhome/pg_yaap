@@ -23,6 +23,7 @@ extern "C" {
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/query_binder.hpp"
 #include "postgres/catalog/partition_pruner.hpp"
+#include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "optimizer/physical/physical_planner.hpp"
@@ -111,7 +112,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			return BuildPlanOutcome::FATAL_ERROR;
 		}
 
-		yaap::LogicalOptimizer logical_optimizer(&stats_provider);
+		yaap::postgres::PgPartitionPruner partition_pruner(bundle->type_registry);
+		yaap::LogicalOptimizer logical_optimizer(&stats_provider, &partition_pruner);
 		auto optimized_plan = logical_optimizer.Optimize(std::move(logical_plan));
 		if (!optimized_plan)
 		{
@@ -124,7 +126,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			std::chrono::duration_cast<std::chrono::nanoseconds>(t_phys_start - t_log_start).count());
 
 		yaap::PhysicalPlanner physical_planner;
-		auto physical_plan = physical_planner.CreatePlan(*optimized_plan);
+		auto physical_plan = physical_planner.CreatePlan(std::move(optimized_plan));
 		if (!physical_plan)
 		{
 			std::snprintf(error_buf, error_buf_len,
@@ -136,36 +138,12 @@ TryBuildOptimizerPlanCpp(Query *parse,
 			std::chrono::duration_cast<std::chrono::nanoseconds>(t_compile_start - t_phys_start).count());
 
 		bundle->physical_plan = std::move(physical_plan);
-		optimized_plan.reset();
 		for (uint32_t relid : binder.ReferencedRelids())
 			AppendUniquePlanOid(bundle->relation_oids, relid);
 
-		{
-			auto prune_tree = [&](auto &self, yaap::PhysicalOperator *op) -> void {
-				if (op == nullptr)
-					return;
-				if (op->type == yaap::PhysicalOperatorType::TABLE_SCAN)
-				{
-					auto &scan = static_cast<yaap::PhysicalTableScan &>(*op);
-					if (scan.is_partitioned)
-					{
-						scan.partitions = yaap::postgres::PrunePartitionedTableScan(
-							scan.relid,
-							scan.filters,
-							scan.table_index,
-							bundle->type_registry,
-							scan.partitions,
-							/*runtime_resolver=*/nullptr);
-					}
-				}
-				for (auto &ch : op->children)
-					self(self, ch.get());
-			};
-			prune_tree(prune_tree, bundle->physical_plan.get());
-		}
-
+		const auto &access_path_provider = yaap::postgres::PgAccessPathProvider::Instance();
 		physical_planner.SelectAccessPaths(
-			bundle->physical_plan, stats_provider, &bundle->type_registry);
+			bundle->physical_plan, access_path_provider, &bundle->type_registry);
 
 		CollectOptimizerPlanDeps(bundle->physical_plan.get(), *bundle);
 		if (binder.UsesTempTable())

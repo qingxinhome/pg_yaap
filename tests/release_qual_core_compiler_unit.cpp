@@ -47,7 +47,8 @@
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
-#include "optimizer/planner/planner_normalizer.hpp"
+#include "optimizer/partition_pruner.hpp"
+#include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rewrite/constant_null_folding.hpp"
 #include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/rules/aggregation/correlated_aggregate_reuse.hpp"
@@ -492,12 +493,10 @@ TestOptimizerRewriteInvariants()
 {
 	class MockStats final : public yaap::StatsProvider {
 	public:
-		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out) const override
 		{
 			const size_t card = (get.table_name == "big_fact") ? 1000000 : 100;
 			out.cardinality = card;
-			out.stats_initialized = true;
-			out.table_name = get.table_name;
 			for (size_t i = 0; i < get.output_names.size(); ++i)
 			{
 				yaap::ColumnStats cs{};
@@ -508,9 +507,9 @@ TestOptimizerRewriteInvariants()
 				cs.has_catalog_stats = true;
 				cs.distinct.distinct_count = std::min<size_t>(card, 100);
 				cs.base_distinct_count = cs.distinct.distinct_count;
-				out.column_distinct_count.push_back(cs.distinct);
-				out.column_names.push_back(get.output_names[i]);
-				out.column_stats[yaap::MakeColumnBindingKey(cs.binding)] = cs;
+				cs.table_name = get.table_name;
+				cs.column_name = get.output_names[i];
+				out.column_stats[i] = cs;
 			}
 			return true;
 		}
@@ -1500,7 +1499,7 @@ TestKernelReviewOptimizerFixes()
 
 	class AsymmetricStats final : public yaap::StatsProvider {
 	public:
-		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out) const override
 		{
 			size_t card = 1000;
 			if (get.table_name == "big_a")
@@ -1510,8 +1509,6 @@ TestKernelReviewOptimizerFixes()
 			else if (get.table_name == "mid_c")
 				card = 500;
 			out.cardinality = card;
-			out.stats_initialized = true;
-			out.table_name = get.table_name;
 			for (size_t i = 0; i < get.output_names.size(); ++i)
 			{
 				yaap::ColumnStats cs{};
@@ -1522,9 +1519,9 @@ TestKernelReviewOptimizerFixes()
 				cs.has_catalog_stats = true;
 				cs.distinct.distinct_count = std::min<size_t>(card, 80);
 				cs.base_distinct_count = cs.distinct.distinct_count;
-				out.column_distinct_count.push_back(cs.distinct);
-				out.column_names.push_back(get.output_names[i]);
-				out.column_stats[yaap::MakeColumnBindingKey(cs.binding)] = cs;
+				cs.table_name = get.table_name;
+				cs.column_name = get.output_names[i];
+				out.column_stats[i] = cs;
 			}
 			return true;
 		}
@@ -1603,7 +1600,8 @@ TestKernelReviewOptimizerFixes()
 
 		AsymmetricStats stats;
 		yaap::CardinalityEstimator ce(&stats);
-		auto plan = ce.Optimize(std::move(semi));
+		std::unique_ptr<yaap::LogicalOperator> plan = std::move(semi);
+		ce.Estimate(*plan);
 		yaap::JoinOrderOptimizer joo(&stats);
 		plan = joo.Optimize(std::move(plan));
 		assert(plan != nullptr && plan->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
@@ -1676,7 +1674,8 @@ TestKernelReviewOptimizerFixes()
 
 		AsymmetricStats stats;
 		yaap::CardinalityEstimator ce(&stats);
-		auto plan = ce.Optimize(std::move(semi));
+		std::unique_ptr<yaap::LogicalOperator> plan = std::move(semi);
+		ce.Estimate(*plan);
 		yaap::JoinOrderOptimizer joo(&stats);
 		plan = joo.Optimize(std::move(plan));
 		assert(plan != nullptr);
@@ -1704,7 +1703,7 @@ TestKernelReviewOptimizerFixes()
 		}
 		AsymmetricStats stats;
 		yaap::CardinalityEstimator ce(&stats);
-		cur = ce.Optimize(std::move(cur));
+		ce.Estimate(*cur);
 		yaap::JoinOrderOptimizer joo(&stats);
 		cur = joo.Optimize(std::move(cur));
 		assert(cur != nullptr);
@@ -1738,12 +1737,14 @@ TestKernelReviewOptimizerFixes()
 		yaap::CardinalityEstimator ce(&stats);
 		yaap::JoinOrderOptimizer joo(&stats);
 
-		auto semi_ce = ce.Optimize(build_sa(yaap::JOIN_SEMI));
+		std::unique_ptr<yaap::LogicalOperator> semi_ce = build_sa(yaap::JOIN_SEMI);
+		ce.Estimate(*semi_ce);
 		const size_t semi_ce_card = semi_ce->estimated_cardinality;
 		auto semi_joo = joo.Optimize(std::move(semi_ce));
 		assert(semi_joo->estimated_cardinality == semi_ce_card);
 
-		auto anti_ce = ce.Optimize(build_sa(yaap::JOIN_ANTI));
+		std::unique_ptr<yaap::LogicalOperator> anti_ce = build_sa(yaap::JOIN_ANTI);
+		ce.Estimate(*anti_ce);
 		const size_t anti_ce_card = anti_ce->estimated_cardinality;
 		auto anti_joo = joo.Optimize(std::move(anti_ce));
 		assert(anti_joo->estimated_cardinality == anti_ce_card);
@@ -2182,7 +2183,7 @@ TestSqlsmithBugfixRegressions()
 		}
 
 		yaap::PhysicalPlanGenerator ppg;
-		auto phys = ppg.Plan(*opt_plan);
+		auto phys = ppg.Plan(std::move(opt_plan));
 		assert(phys != nullptr && phys->type == yaap::PhysicalOperatorType::PROJECTION);
 		const auto *p_inner = static_cast<const yaap::PhysicalProjection *>(phys->children[0].get());
 		assert(p_inner->type == yaap::PhysicalOperatorType::PROJECTION);
@@ -2455,7 +2456,7 @@ TestSqlsmithBugfixRegressions()
 		assert(kept_inner->children[0]->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 
 		yaap::PhysicalPlanGenerator ppg;
-		auto phys = ppg.Plan(*opt);
+		auto phys = ppg.Plan(std::move(opt));
 		assert(phys != nullptr && phys->children[0]->type == yaap::PhysicalOperatorType::PROJECTION);
 		const auto *phys_inner = static_cast<const yaap::PhysicalProjection *>(phys->children[0].get());
 		assert(phys_inner->select_list.size() == 2);
@@ -2824,7 +2825,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 		top_proj->output_names = {"r0", "r1", "r2"};
 		top_proj->children.push_back(std::move(semi));
 
-		yaap::PlannerNormalizer normalizer;
+		yaap::LogicalPlanner normalizer;
 		auto norm = normalizer.Normalize(std::move(top_proj));
 		assert(norm != nullptr);
 
@@ -2897,7 +2898,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 				"semi_r", "c0", LogicalType::Integer())));
 		cond_semi->children.push_back(std::move(left_g));
 		cond_semi->children.push_back(std::move(right_lim));
-		yaap::PlannerNormalizer normalizer;
+		yaap::LogicalPlanner normalizer;
 		yaap::SemiJoinSimplification sjs;
 		auto norm = sjs.Optimize(normalizer.Normalize(std::move(cond_semi)));
 		assert(norm != nullptr && norm->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
@@ -2969,7 +2970,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 			dep->children.push_back(std::move(outer_g));
 			dep->children.push_back(std::move(inner_proj));
 
-			yaap::PlannerNormalizer normalizer;
+			yaap::LogicalPlanner normalizer;
 			auto norm = normalizer.Normalize(std::move(dep));
 			assert(norm != nullptr);
 			/* Find top join; scalar_u (JOIN_SINGLE) must remain inside children[1], never hoisted onto children[0]. */
@@ -2986,7 +2987,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 			auto semi = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SEMI);
 			semi->children.push_back(std::move(left_g));
 			semi->children.push_back(std::move(empty_rhs));
-			yaap::PlannerNormalizer normalizer;
+			yaap::LogicalPlanner normalizer;
 			yaap::SemiJoinSimplification sjs;
 			return sjs.Optimize(normalizer.Normalize(std::move(semi)));
 		};
@@ -3087,7 +3088,7 @@ TestSqlsmithRun49334757102Remediation()
 		root_proj->output_names = {"c0"};
 		root_proj->children.push_back(std::move(mark_j));
 
-		yaap::PlannerNormalizer normalizer;
+		yaap::LogicalPlanner normalizer;
 		auto out = normalizer.Normalize(std::move(root_proj));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION);
 		/* JOIN_MARK must be eliminated completely, leaving mark_left directly under root_proj */
@@ -3240,7 +3241,7 @@ TestSqlsmithRun49334757102Remediation()
 		dep_semi->children.push_back(std::move(outer_g));
 		dep_semi->children.push_back(std::move(dist));
 
-		yaap::PlannerNormalizer normalizer;
+		yaap::LogicalPlanner normalizer;
 		auto norm = normalizer.Normalize(std::move(dep_semi));
 		assert(norm != nullptr);
 
@@ -3359,7 +3360,7 @@ TestSqlsmithRun49334757102Remediation()
 		top_semi->children.push_back(std::move(outer_g));
 		top_semi->children.push_back(std::move(nested_dep));
 
-		yaap::PlannerNormalizer normalizer;
+		yaap::LogicalPlanner normalizer;
 		yaap::SemiJoinSimplification sjs;
 		auto norm = sjs.Optimize(normalizer.Normalize(std::move(top_semi)));
 		assert(norm != nullptr);
@@ -3505,7 +3506,7 @@ TestConstantOrderPruningAndDistinctProp()
 		return proj;
 	};
 
-	yaap::PlannerNormalizer normalizer;
+	yaap::LogicalPlanner normalizer;
 	yaap::FilterPushdown fp;
 
 	/* 1. q14b shape: ORDER BY const_col, non_const_col -> constant sort key pruned */
@@ -3809,12 +3810,10 @@ TestOptimizerArchitectureRefactorInvariants()
 		class CountingStats final : public yaap::StatsProvider {
 		public:
 			mutable size_t populate_calls = 0;
-			bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+			bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out) const override
 			{
 				++populate_calls;
 				out.cardinality = 10000;
-				out.stats_initialized = true;
-				out.table_name = get.table_name;
 				for (size_t i = 0; i < get.output_names.size(); ++i)
 				{
 					yaap::ColumnStats cs{};
@@ -3825,9 +3824,9 @@ TestOptimizerArchitectureRefactorInvariants()
 					cs.has_catalog_stats = true;
 					cs.distinct.distinct_count = 500;
 					cs.base_distinct_count = 500;
-					out.column_distinct_count.push_back(cs.distinct);
-					out.column_names.push_back(get.output_names[i]);
-					out.column_stats[yaap::MakeColumnBindingKey(cs.binding)] = cs;
+					cs.table_name = get.table_name;
+					cs.column_name = get.output_names[i];
+					out.column_stats[i] = cs;
 				}
 				return true;
 			}
@@ -3886,7 +3885,8 @@ TestOptimizerArchitectureRefactorInvariants()
 
 		CountingStats cstats;
 		yaap::CardinalityEstimator ce(&cstats);
-		auto est_plan = ce.Optimize(std::move(lim));
+		std::unique_ptr<yaap::LogicalOperator> est_plan = std::move(lim);
+		ce.Estimate(*est_plan);
 		assert(est_plan != nullptr);
 		assert(cstats.populate_calls == 1);
 		assert(est_plan->estimated_cardinality == 25);
@@ -3917,7 +3917,8 @@ TestOptimizerArchitectureRefactorInvariants()
 
 		PureAccessPathMock ap_mock;
 		yaap::PhysicalPlanner phys_planner;
-		auto phys = phys_planner.CreatePlan(*scan_get, &ap_mock);
+		auto phys = phys_planner.CreatePlan(std::move(scan_get), &ap_mock);
+		assert(scan_get == nullptr);
 		assert(phys != nullptr && phys->type == yaap::PhysicalOperatorType::TABLE_SCAN);
 		const auto *pscan = static_cast<const yaap::PhysicalTableScan *>(phys.get());
 		assert(pscan->access_path.method == yaap::TableAccessMethod::INDEX_SCAN);
@@ -3928,12 +3929,10 @@ TestOptimizerArchitectureRefactorInvariants()
 	{
 		class EmptyInnerStats final : public yaap::StatsProvider {
 		public:
-			bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+			bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out) const override
 			{
 				const size_t card = (get.table_name == "empty_inner") ? 0 : 1000;
 				out.cardinality = card;
-				out.stats_initialized = true;
-				out.table_name = get.table_name;
 				for (size_t i = 0; i < get.output_names.size(); ++i)
 				{
 					yaap::ColumnStats cs{};
@@ -3944,9 +3943,9 @@ TestOptimizerArchitectureRefactorInvariants()
 					cs.has_catalog_stats = true;
 					cs.distinct.distinct_count = (card == 0) ? 0 : 100;
 					cs.base_distinct_count = cs.distinct.distinct_count;
-					out.column_distinct_count.push_back(cs.distinct);
-					out.column_names.push_back(get.output_names[i]);
-					out.column_stats[yaap::MakeColumnBindingKey(cs.binding)] = cs;
+					cs.table_name = get.table_name;
+					cs.column_name = get.output_names[i];
+					out.column_stats[i] = cs;
 				}
 				return true;
 			}
@@ -4000,10 +3999,14 @@ TestOptimizerArchitectureRefactorInvariants()
 		yaap::CardinalityEstimator ce(&estats);
 		yaap::JoinOrderOptimizer joo(&estats);
 
-		auto anti_plan = joo.Optimize(ce.Optimize(build_empty_rhs_join(yaap::JOIN_ANTI)));
+		std::unique_ptr<yaap::LogicalOperator> anti_in = build_empty_rhs_join(yaap::JOIN_ANTI);
+		ce.Estimate(*anti_in);
+		auto anti_plan = joo.Optimize(std::move(anti_in));
 		assert(anti_plan != nullptr && anti_plan->estimated_cardinality == 1000);
 
-		auto semi_plan = joo.Optimize(ce.Optimize(build_empty_rhs_join(yaap::JOIN_SEMI)));
+		std::unique_ptr<yaap::LogicalOperator> semi_in = build_empty_rhs_join(yaap::JOIN_SEMI);
+		ce.Estimate(*semi_in);
+		auto semi_plan = joo.Optimize(std::move(semi_in));
 		assert(semi_plan != nullptr && semi_plan->estimated_cardinality == 0);
 	}
 
@@ -4198,7 +4201,8 @@ TestOptimizerArchitectureRefactorInvariants()
 			root_cp->children.push_back(std::move(sibling_cp));
 
 			yaap::CardinalityEstimator ce;
-			auto est = ce.Optimize(std::move(root_cp));
+			std::unique_ptr<yaap::LogicalOperator> est = std::move(root_cp);
+			ce.Estimate(*est);
 			assert(est != nullptr);
 			/* outer_cte consumer = inner_cte (2) * outer_ref_after (5, restored!) = 10 */
 			assert(est->children[0]->estimated_cardinality == 10);
@@ -4242,7 +4246,8 @@ TestOptimizerArchitectureRefactorInvariants()
 			delim_cte->children.push_back(std::move(agg));
 
 			yaap::CardinalityEstimator ce;
-			auto est = ce.Optimize(std::move(delim_cte));
+			std::unique_ptr<yaap::LogicalOperator> est = std::move(delim_cte);
+			ce.Estimate(*est);
 			assert(est != nullptr);
 			assert(est->estimated_cardinality <= 7);
 		}
@@ -4261,7 +4266,8 @@ TestOptimizerArchitectureRefactorInvariants()
 			setop->children.push_back(std::move(dg_r));
 
 			yaap::CardinalityEstimator ce;
-			auto est = ce.Optimize(std::move(setop));
+			std::unique_ptr<yaap::LogicalOperator> est = std::move(setop);
+			ce.Estimate(*est);
 			assert(est != nullptr);
 			assert(est->estimated_cardinality == kCap);
 		}
@@ -4359,7 +4365,7 @@ TestOptimizerArchitectureRefactorInvariants()
 				"agg", "cnt", LogicalType::Bigint()));
 			top_p->children.push_back(std::move(dep));
 
-			yaap::PlannerNormalizer normalizer;
+			yaap::LogicalPlanner normalizer;
 			auto norm = normalizer.Normalize(std::move(top_p));
 			assert(norm != nullptr);
 
@@ -4413,12 +4419,12 @@ TestOptimizerArchitectureRefactorInvariants()
 				std::make_unique<yaap::BoundConstantExpression>(Value::Integer(5, "5"))));
 			yaap::CardinalityEstimator ce_idem;
 			std::unique_ptr<yaap::LogicalOperator> idem_plan = std::move(sampled_g);
-			idem_plan = ce_idem.Optimize(std::move(idem_plan));
+			ce_idem.Estimate(*idem_plan);
 			const size_t first_pass_card = idem_plan->estimated_cardinality;
 			assert(first_pass_card > 0 && first_pass_card < 1000);
 			for (int pass = 0; pass < 4; ++pass)
 			{
-				idem_plan = ce_idem.Optimize(std::move(idem_plan));
+				ce_idem.Estimate(*idem_plan);
 				assert(idem_plan->estimated_cardinality == first_pass_card);
 			}
 
@@ -4488,7 +4494,7 @@ TestOptimizerArchitectureRefactorInvariants()
 			opt_gset = full_opt.Optimize(std::move(opt_gset));
 			assert(opt_gset != nullptr && opt_gset->estimated_cardinality == 401);
 			yaap::PhysicalPlanner phys_planner;
-			auto phys_gset = phys_planner.CreatePlan(*opt_gset, nullptr);
+			auto phys_gset = phys_planner.CreatePlan(std::move(opt_gset), nullptr);
 			assert(phys_gset != nullptr);
 		}
 	}
@@ -4592,7 +4598,8 @@ TestOptimizerArchitectureRefactorInvariants()
 		const auto *cleaned_cj = static_cast<const yaap::LogicalComparisonJoin *>(cleaned_plan.get());
 		assert(cleaned_cj->conditions.size() == 1);
 
-		/* 9d. PhysicalPlanGenerator::Plan does not mutate empty LogicalAggregate::expressions / aggregate_names. */
+		/* 9d. PhysicalPlanGenerator::Plan consumes ownership of std::unique_ptr<LogicalOperator> by value
+		 *     and still synthesizes COUNT(*) for an empty LogicalAggregate. */
 		auto empty_agg_child = make_scan(420, "agg_in", 1);
 		empty_agg_child->projected_columns = {yaap::ProjectionIndex{0}};
 		auto empty_agg = std::make_unique<yaap::LogicalAggregate>(
@@ -4602,11 +4609,75 @@ TestOptimizerArchitectureRefactorInvariants()
 		ce_direct.Estimate(*empty_agg);
 		assert(empty_agg->estimated_cardinality == 1);
 		yaap::PhysicalPlanGenerator ppg;
-		auto phys_empty_agg = ppg.Plan(*empty_agg);
+		auto phys_empty_agg = ppg.Plan(std::move(empty_agg));
+		assert(empty_agg == nullptr);
 		assert(phys_empty_agg != nullptr && phys_empty_agg->type == yaap::PhysicalOperatorType::HASH_GROUP_BY);
-		assert(empty_agg->expressions.empty() && empty_agg->aggregate_names.empty());
 		const auto *phys_ha = static_cast<const yaap::PhysicalHashAggregate *>(phys_empty_agg.get());
 		assert(phys_ha->expressions.size() == 1 && phys_ha->aggregate_names.size() == 1);
+
+		/* 9e. Static PartitionPruner runs inside LogicalOptimizer BEFORE CardinalityEstimator and JoinOrderOptimizer,
+		 *     updating LogicalGet::partitions and base_cardinality so downstream costing sees surviving leaves only. */
+		class MockPartitionPruner final : public yaap::PartitionPruner {
+		public:
+			mutable size_t calls = 0;
+			std::vector<yaap::PartitionLeafSpec> PruneLogicalGet(const yaap::LogicalGet &get) const override
+			{
+				++calls;
+				if (get.partitions.size() > 1 && !get.filters.empty())
+				{
+					return {get.partitions[0]};
+				}
+				return get.partitions;
+			}
+		};
+		auto part_get = make_scan(430, "part_tbl", 2);
+		part_get->is_partitioned = true;
+		part_get->SetBaseCardinality(1000000);
+		part_get->partitions = {
+			yaap::PartitionLeafSpec{5001u, {1, 2}, 100u},
+			yaap::PartitionLeafSpec{5002u, {1, 2}, 999900u},
+		};
+		auto part_flt = std::make_unique<yaap::LogicalFilter>();
+		part_flt->expressions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{430}, yaap::ProjectionIndex{0}},
+				"part_tbl", "c0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1"))));
+		part_flt->children.push_back(std::move(part_get));
+
+		MockPartitionPruner mock_pruner;
+		yaap::LogicalOptimizer part_opt(nullptr, &mock_pruner);
+		auto part_out = part_opt.Optimize(std::move(part_flt));
+		assert(mock_pruner.calls >= 1);
+		assert(part_out != nullptr && part_out->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		const auto *pruned_get = static_cast<const yaap::LogicalGet *>(part_out.get());
+		assert(pruned_get->partitions.size() == 1);
+		assert(pruned_get->base_cardinality == 100);
+		assert(pruned_get->estimated_cardinality <= 100);
+
+		/* 9f. PhysicalPlanGenerator / NormalizePhysicalPlan prunes unreferenced scan columns cleanly
+		 *     without fabricating passthrough columns in PhysicalProjection or re-inserting scan columns. */
+		auto raw_scan = make_scan(440, "prune_src", 2);
+		raw_scan->projected_columns = {yaap::ProjectionIndex{0}, yaap::ProjectionIndex{1}};
+		auto raw_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{441});
+		raw_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{440}, yaap::ProjectionIndex{0}},
+			"prune_src", "c0", LogicalType::Integer()));
+		raw_proj->output_names = {"c0"};
+		raw_proj->children.push_back(std::move(raw_scan));
+		auto raw_top = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{442});
+		raw_top->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{441}, yaap::ProjectionIndex{0}},
+			"", "c0", LogicalType::Integer()));
+		raw_top->output_names = {"c0"};
+		raw_top->children.push_back(std::move(raw_proj));
+		auto phys_pruned = ppg.Plan(std::move(raw_top));
+		assert(phys_pruned != nullptr && phys_pruned->type == yaap::PhysicalOperatorType::PROJECTION);
+		const auto *p_mid = static_cast<const yaap::PhysicalProjection *>(phys_pruned->children[0].get());
+		const auto *p_scan = static_cast<const yaap::PhysicalTableScan *>(p_mid->children[0].get());
+		assert(p_mid->select_list.size() == 1);
+		assert(p_scan->projected_columns.size() == 1 && p_scan->projected_columns[0].index == 0);
 	}
 }
 

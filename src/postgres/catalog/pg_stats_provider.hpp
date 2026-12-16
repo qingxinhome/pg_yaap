@@ -1,6 +1,5 @@
 #pragma once
 
-#include "optimizer/access_path_provider.hpp"
 #include "optimizer/stats_provider.hpp"
 
 #include <cstddef>
@@ -8,7 +7,7 @@
 
 namespace yaap::postgres {
 
-class PgStatsProvider final : public yaap::StatsProvider, public yaap::AccessPathProvider {
+class PgStatsProvider final : public yaap::StatsProvider {
 public:
 	static const PgStatsProvider &Instance() noexcept;
 
@@ -18,7 +17,7 @@ public:
 
 	static size_t EstimatePartitionLeafCardinality(uint32_t relid);
 
-	bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out_stats) const override;
+	bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out_stats) const override;
 
 	double EstimateComparisonSelectivity(
 		const yaap::ColumnStats &column,
@@ -28,10 +27,6 @@ public:
 	double EstimateCombinedSelectivity(
 		const yaap::ColumnStats &column,
 		const std::vector<yaap::ColumnFilterConstraint> &constraints) const override;
-
-	bool SelectTableAccessPath(
-		const yaap::TableAccessPathRequest &request,
-		yaap::TableAccessPath &out_path) const override;
 };
 
 }  // namespace yaap::postgres

@@ -598,43 +598,6 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 		}
 	}
 
-	if (all_outer_column_refs) {
-		for (size_t idx = 0; idx < delim_bindings.size(); ++idx) {
-			const auto outer_type = unique_outer_exprs[idx] ? unique_outer_exprs[idx]->return_type : core::LogicalType::Invalid();
-			auto delim_ref = std::make_unique<BoundColumnRefExpression>(
-				delim_bindings[idx],
-				"delim",
-				DerivedDecorrelatedOutputName(unique_outer_exprs[idx].get(), idx),
-				outer_type);
-			size_t group_idx = add_group_key(std::move(delim_ref));
-			std::string group_name = group_idx < aggregate->group_names.size()
-				? aggregate->group_names[group_idx]
-				: DerivedDecorrelatedOutputName(nullptr, group_idx);
-			auto group_ref = std::make_unique<BoundColumnRefExpression>(
-				ColumnBinding{aggregate->group_index, ProjectionIndex{group_idx}},
-				"agg",
-				group_name,
-				outer_type);
-			auto condition = MakeBoundComparison("=", std::move(unique_outer_exprs[idx]), std::move(group_ref));
-			AppendUniqueFilter(join->conditions, std::move(condition));
-		}
-	} else {
-		for (size_t idx = 0; idx < correlations.size(); ++idx) {
-			const auto inner_type = correlations[idx].inner ? correlations[idx].inner->return_type : core::LogicalType::Invalid();
-			size_t group_idx = add_group_key(std::move(correlations[idx].inner));
-			std::string group_name = group_idx < aggregate->group_names.size()
-				? aggregate->group_names[group_idx]
-				: DerivedDecorrelatedOutputName(nullptr, group_idx);
-			auto group_ref = std::make_unique<BoundColumnRefExpression>(
-				ColumnBinding{aggregate->group_index, ProjectionIndex{group_idx}},
-				"agg",
-				group_name,
-				inner_type);
-			auto condition = MakeBoundComparison("=", std::move(correlations[idx].outer), std::move(group_ref));
-			AppendUniqueFilter(join->conditions, std::move(condition));
-		}
-	}
-
 	if (originally_ungrouped) {
 		if (proj_chain.empty()) {
 			for (const auto &b : ungrouped_count_bindings) {
@@ -702,6 +665,81 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 					};
 				}
 			}
+		}
+	}
+
+	auto expose_group_through_proj_chain =
+		[&](ColumnBinding cur_binding,
+			const std::string &col_name,
+			const core::LogicalType &col_type) -> ColumnBinding {
+			for (auto it = proj_chain.rbegin(); it != proj_chain.rend(); ++it) {
+				LogicalProjection *proj = *it;
+				ssize_t existing_idx = -1;
+				for (size_t p = 0; p < proj->expressions.size(); ++p) {
+					if (proj->expressions[p] &&
+						proj->expressions[p]->type == ExpressionType::BOUND_COLUMN_REF) {
+						const auto *cr = static_cast<const BoundColumnRefExpression *>(proj->expressions[p].get());
+						if (cr->binding.table_index.index == cur_binding.table_index.index &&
+							cr->binding.column_index.index == cur_binding.column_index.index) {
+							existing_idx = static_cast<ssize_t>(p);
+							break;
+						}
+					}
+				}
+				if (existing_idx < 0) {
+					existing_idx = static_cast<ssize_t>(proj->expressions.size());
+					proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+						cur_binding, "agg", col_name, col_type));
+					proj->output_names.push_back(col_name);
+				}
+				cur_binding = ColumnBinding{
+					proj->table_index, ProjectionIndex{static_cast<size_t>(existing_idx)}};
+			}
+			return cur_binding;
+		};
+
+	if (all_outer_column_refs) {
+		for (size_t idx = 0; idx < delim_bindings.size(); ++idx) {
+			const auto outer_type = unique_outer_exprs[idx] ? unique_outer_exprs[idx]->return_type : core::LogicalType::Invalid();
+			auto delim_ref = std::make_unique<BoundColumnRefExpression>(
+				delim_bindings[idx],
+				"delim",
+				DerivedDecorrelatedOutputName(unique_outer_exprs[idx].get(), idx),
+				outer_type);
+			size_t group_idx = add_group_key(std::move(delim_ref));
+			std::string group_name = group_idx < aggregate->group_names.size()
+				? aggregate->group_names[group_idx]
+				: DerivedDecorrelatedOutputName(nullptr, group_idx);
+			ColumnBinding exposed_binding = expose_group_through_proj_chain(
+				ColumnBinding{aggregate->group_index, ProjectionIndex{group_idx}},
+				group_name,
+				outer_type);
+			auto group_ref = std::make_unique<BoundColumnRefExpression>(
+				exposed_binding,
+				"agg",
+				group_name,
+				outer_type);
+			auto condition = MakeBoundComparison("=", std::move(unique_outer_exprs[idx]), std::move(group_ref));
+			AppendUniqueFilter(join->conditions, std::move(condition));
+		}
+	} else {
+		for (size_t idx = 0; idx < correlations.size(); ++idx) {
+			const auto inner_type = correlations[idx].inner ? correlations[idx].inner->return_type : core::LogicalType::Invalid();
+			size_t group_idx = add_group_key(std::move(correlations[idx].inner));
+			std::string group_name = group_idx < aggregate->group_names.size()
+				? aggregate->group_names[group_idx]
+				: DerivedDecorrelatedOutputName(nullptr, group_idx);
+			ColumnBinding exposed_binding = expose_group_through_proj_chain(
+				ColumnBinding{aggregate->group_index, ProjectionIndex{group_idx}},
+				group_name,
+				inner_type);
+			auto group_ref = std::make_unique<BoundColumnRefExpression>(
+				exposed_binding,
+				"agg",
+				group_name,
+				inner_type);
+			auto condition = MakeBoundComparison("=", std::move(correlations[idx].outer), std::move(group_ref));
+			AppendUniqueFilter(join->conditions, std::move(condition));
 		}
 	}
 

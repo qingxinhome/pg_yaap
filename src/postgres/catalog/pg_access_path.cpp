@@ -20,11 +20,11 @@ extern "C" {
 #include "utils/syscache.h"
 }
 
+#include "postgres/catalog/pg_access_path.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
-#include "optimizer/statistics/relation_statistics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -686,8 +686,7 @@ TryBindAtomToIndexKey(const ParsedAtomPredicate &atom,
 
 double
 EstimateAtomListSelectivity(const PgStatsProvider &provider,
-							const yaap::RelationStats &rel_stats,
-							yaap::TableIndex table_index,
+							const yaap::BaseRelationStats &rel_stats,
 							uint16_t col_idx,
 							const std::vector<const ParsedAtomPredicate *> &atoms,
 							double heap_tuples)
@@ -695,8 +694,7 @@ EstimateAtomListSelectivity(const PgStatsProvider &provider,
 	if (atoms.empty())
 		return 1.0;
 
-	const yaap::ColumnBinding binding{table_index, yaap::ProjectionIndex{col_idx}};
-	const auto it = rel_stats.column_stats.find(yaap::MakeColumnBindingKey(binding));
+	const auto it = rel_stats.column_stats.find(static_cast<size_t>(col_idx));
 	const yaap::ColumnStats *col_stats = (it != rel_stats.column_stats.end()) ? &it->second : nullptr;
 	const double null_frac = (col_stats != nullptr) ? std::clamp(col_stats->null_fraction, 0.0, 1.0) : 0.0;
 	const size_t distinct = (col_stats != nullptr && col_stats->distinct.distinct_count > 0)
@@ -827,8 +825,7 @@ struct MatchedIndexPlan {
 
 bool
 MatchConjunctsToIndex(const PgStatsProvider &provider,
-					  const yaap::RelationStats &rel_stats,
-					  yaap::TableIndex table_index,
+					  const yaap::BaseRelationStats &rel_stats,
 					  double heap_tuples,
 					  const std::vector<ColumnPhysicalMeta> &col_metas,
 					  const PgIndexCandidate &cand,
@@ -938,8 +935,7 @@ MatchConjunctsToIndex(const PgStatsProvider &provider,
 			 * or when null_fraction is high enough to be selective. */
 			if (k == 0 && !allow_empty_keys)
 			{
-				const yaap::ColumnBinding b{table_index, yaap::ProjectionIndex{target_col}};
-				const auto it = rel_stats.column_stats.find(yaap::MakeColumnBindingKey(b));
+				const auto it = rel_stats.column_stats.find(static_cast<size_t>(target_col));
 				const double nf = (it != rel_stats.column_stats.end()) ? it->second.null_fraction : 0.0;
 				if (nf < 0.7)
 					return false;
@@ -962,7 +958,7 @@ MatchConjunctsToIndex(const PgStatsProvider &provider,
 		}
 
 		const double col_sel = EstimateAtomListSelectivity(
-			provider, rel_stats, table_index, target_col, chosen_atoms, heap_tuples);
+			provider, rel_stats, target_col, chosen_atoms, heap_tuples);
 		const double damped = (k == 0) ? col_sel : std::pow(std::clamp(col_sel, 1e-7, 1.0), 0.8);
 		tuple_sel *= damped;
 		if (prefix_continues)
@@ -1243,7 +1239,7 @@ struct BuiltDisjunctiveBitmap {
  * `(a = 1 AND b = 2) OR (a = 3 AND b = 4)`) into a BITMAP_OR subtree. */
 bool
 TrySynthesizeDisjunctiveBitmap(const PgStatsProvider &provider,
-							   const yaap::RelationStats &rel_stats,
+							   const yaap::BaseRelationStats &rel_stats,
 							   yaap::TableIndex table_index,
 							   size_t num_cols,
 							   double heap_tuples,
@@ -1279,7 +1275,7 @@ TrySynthesizeDisjunctiveBitmap(const PgStatsProvider &provider,
 					if (!candidates[c].am_has_getbitmap)
 						continue;
 					MatchedIndexPlan m{};
-					if (MatchConjunctsToIndex(provider, rel_stats, table_index, heap_tuples,
+					if (MatchConjunctsToIndex(provider, rel_stats, heap_tuples,
 											  col_metas, candidates[c], c, one_vec, false, m) &&
 						!m.keys.empty())
 					{
@@ -1391,7 +1387,7 @@ TrySynthesizeDisjunctiveBitmap(const PgStatsProvider &provider,
 		if (!candidates[c].am_has_getbitmap)
 			continue;
 		MatchedIndexPlan m{};
-		if (MatchConjunctsToIndex(provider, rel_stats, table_index, heap_tuples,
+		if (MatchConjunctsToIndex(provider, rel_stats, heap_tuples,
 								  col_metas, candidates[c], c, branch_atoms, false, m) &&
 			!m.keys.empty())
 		{
@@ -1424,8 +1420,15 @@ TrySynthesizeDisjunctiveBitmap(const PgStatsProvider &provider,
 
 }  // namespace
 
+const PgAccessPathProvider &
+PgAccessPathProvider::Instance() noexcept
+{
+	static const PgAccessPathProvider instance;
+	return instance;
+}
+
 bool
-PgStatsProvider::SelectTableAccessPath(
+PgAccessPathProvider::SelectTableAccessPath(
 	const yaap::TableAccessPathRequest &req,
 	yaap::TableAccessPath &out_path) const
 {
@@ -1629,14 +1632,15 @@ PgStatsProvider::SelectTableAccessPath(
 		: 0.0;
 
 	/* 2. Populate column MCV/histogram stats for selectivity estimation. */
+	const auto &stats_provider = PgStatsProvider::Instance();
 	yaap::LogicalGet stub_get(req.table_index, 0, req.relid, "");
 	stub_get.output_types = *req.column_types;
 	stub_get.is_partitioned = req.is_partitioned;
 	if (req.partitions != nullptr)
 		stub_get.partitions = *req.partitions;
 	stub_get.SetBaseCardinality(static_cast<size_t>(std::ceil(total_heap_tuples)));
-	yaap::RelationStats rel_stats{};
-	(void) PopulateGetStats(stub_get, rel_stats);
+	yaap::BaseRelationStats rel_stats{};
+	(void) stats_provider.PopulateGetStats(stub_get, rel_stats);
 
 	const std::vector<yaap::Expression *> empty_filters;
 	const std::vector<yaap::Expression *> &filters =
@@ -1699,7 +1703,7 @@ PgStatsProvider::SelectTableAccessPath(
 		const PgIndexCandidate &cand = candidates[c];
 		const bool allow_empty = (req.order_req != nullptr && (!req.is_partitioned || req.partitions->size() == 1));
 		MatchedIndexPlan match{};
-		if (!MatchConjunctsToIndex(*this, rel_stats, req.table_index, total_heap_tuples,
+		if (!MatchConjunctsToIndex(stats_provider, rel_stats, total_heap_tuples,
 								   col_metas, cand, c, atoms, allow_empty, match))
 			continue;
 
@@ -1923,7 +1927,7 @@ PgStatsProvider::SelectTableAccessPath(
 
 			std::vector<yaap::BitmapAccessNode> or_nodes;
 			BuiltDisjunctiveBitmap built{};
-			if (TrySynthesizeDisjunctiveBitmap(*this, rel_stats, req.table_index, num_cols,
+			if (TrySynthesizeDisjunctiveBitmap(stats_provider, rel_stats, req.table_index, num_cols,
 											   total_heap_tuples, col_metas, candidates,
 											   req.type_registry, filters[f], 0, or_nodes, built))
 			{

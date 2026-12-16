@@ -12,7 +12,7 @@ class LogicalOperator;
 class PhysicalPlanner {
 public:
 	std::unique_ptr<PhysicalOperator> CreatePlan(
-		LogicalOperator &op,
+		std::unique_ptr<LogicalOperator> op,
 		const AccessPathProvider *access_path_provider = nullptr,
 		const core::TypeRegistry *type_registry = nullptr);
 

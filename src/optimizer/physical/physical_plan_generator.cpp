@@ -1,7 +1,6 @@
 #include "optimizer/physical/physical_plan_generator.hpp"
 
 #include "functions/aggregate_function.hpp"
-#include "optimizer/physical/access_path_selection.hpp"
 #include "optimizer/physical/physical_plan_normalizer.hpp"
 #include "optimizer/physical/physical_plan_utils.hpp"
 #include "optimizer/physical/physical_plan_validator.hpp"
@@ -139,27 +138,17 @@ core::LogicalType UnifySetOpOutputType(const core::LogicalType &l,
 }  // namespace
 
 std::unique_ptr<PhysicalOperator>
-PhysicalPlanGenerator::Plan(LogicalOperator &op)
+PhysicalPlanGenerator::Plan(std::unique_ptr<LogicalOperator> op)
 {
-	auto plan = CreatePlan(op);
+	if (!op) {
+		return nullptr;
+	}
+	auto plan = CreatePlan(*op);
 	if (plan != nullptr) {
 		ValidatePhysicalPlan(*plan);
 		NormalizePhysicalPlan(*plan);
 	}
 	return plan;
-}
-
-void
-PhysicalPlanGenerator::SelectAccessPaths(
-	std::unique_ptr<PhysicalOperator> &root,
-	const AccessPathProvider &access_path_provider,
-	const core::TypeRegistry *type_registry)
-{
-	SelectPhysicalAccessPaths(root, access_path_provider, type_registry);
-}
-
-size_t PhysicalPlanGenerator::EstimateCardinality(LogicalOperator &op) {
-	return op.estimated_cardinality;
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOperator &op) {
@@ -210,7 +199,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOpera
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDummyScan &op) {
-	return std::make_unique<PhysicalDummyScan>(op.table_index, std::max<size_t>(1, EstimateCardinality(op)));
+	return std::make_unique<PhysicalDummyScan>(op.table_index, std::max<size_t>(1, op.estimated_cardinality));
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalValues &op) {
@@ -261,7 +250,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalGet &
 		op.output_types,
 		op.projected_columns,
 		std::vector<Expression *>{},
-		EstimateCardinality(op));
+		op.estimated_cardinality);
 	scan->filters = scan->OwnExpressions(op.filters);
 	scan->is_partitioned = op.is_partitioned;
 	scan->partitions = op.partitions;
@@ -303,7 +292,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalProje
 		op.table_index,
 		std::vector<Expression *>{},
 		op.output_names,
-		EstimateCardinality(op));
+		op.estimated_cardinality);
 	projection->preserve_throwing_expressions = op.preserve_throwing_expressions;
 	projection->pinned_expression_indices = op.pinned_expression_indices;
 	projection->select_list = projection->OwnExpressions(op.expressions);
@@ -328,7 +317,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalFilte
 		throw std::runtime_error("LogicalFilter expects one child");
 	}
 	auto child = CreatePlan(*op.children[0]);
-	auto filter = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, EstimateCardinality(op));
+	auto filter = std::make_unique<PhysicalFilter>(std::vector<Expression *>{}, op.estimated_cardinality);
 	filter->expressions = filter->OwnExpressions(op.expressions);
 	filter->children.push_back(std::move(child));
 	CopyPhysicalOutputs(*filter, *filter->children[0]);
@@ -340,7 +329,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDisti
 		throw std::runtime_error("LogicalDistinct expects one child");
 	}
 	auto child = CreatePlan(*op.children[0]);
-	auto distinct = std::make_unique<PhysicalDistinct>(std::vector<Expression *>{}, EstimateCardinality(op));
+	auto distinct = std::make_unique<PhysicalDistinct>(std::vector<Expression *>{}, op.estimated_cardinality);
 	distinct->expressions = distinct->OwnExpressions(op.expressions);
 	distinct->children.push_back(std::move(child));
 	CopyPhysicalOutputs(*distinct, *distinct->children[0]);
@@ -358,7 +347,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalSetOp
 		op.setop_type,
 		op.all,
 		op.output_names,
-		EstimateCardinality(op));
+		op.estimated_cardinality);
 	setop->outputs.reserve(op.output_names.size());
 	for (size_t idx = 0; idx < op.output_names.size(); ++idx) {
 		const core::LogicalType left_lt =
@@ -392,7 +381,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalLimit
 		throw std::runtime_error("LogicalLimit expects one child");
 	}
 	auto child = CreatePlan(*op.children[0]);
-	auto limit = std::make_unique<PhysicalLimit>(nullptr, nullptr, EstimateCardinality(op));
+	auto limit = std::make_unique<PhysicalLimit>(nullptr, nullptr, op.estimated_cardinality);
 	limit->limit_count = limit->OwnExpression(std::move(op.limit_count));
 	limit->limit_offset = limit->OwnExpression(std::move(op.limit_offset));
 	limit->with_ties = op.limit_with_ties;
@@ -406,7 +395,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalExpan
 		throw std::runtime_error("LogicalExpandRows expects one child");
 	}
 	auto child = CreatePlan(*op.children[0]);
-	auto expand = std::make_unique<PhysicalExpandRows>(nullptr, EstimateCardinality(op));
+	auto expand = std::make_unique<PhysicalExpandRows>(nullptr, op.estimated_cardinality);
 	expand->repeat_count = expand->OwnExpression(std::move(op.repeat_count));
 	expand->children.push_back(std::move(child));
 	CopyPhysicalOutputs(*expand, *expand->children[0]);
@@ -427,7 +416,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalWindo
 		std::vector<Expression *>{},
 		std::vector<bool>{},
 		std::vector<bool>{},
-		EstimateCardinality(op));
+		op.estimated_cardinality);
 	window->partitions = window->OwnExpressions(op.partitions);
 	window->orders.reserve(op.orders.size());
 	window->order_ascending.reserve(op.orders.size());
@@ -484,7 +473,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCompa
 	auto hash_join = std::make_unique<PhysicalHashJoin>(
 		op.join_type,
 		std::vector<Expression *>{},
-		EstimateCardinality(op));
+		op.estimated_cardinality);
 	hash_join->conditions = hash_join->OwnExpressions(op.conditions);
 	hash_join->dependent = op.dependent;
 	hash_join->mark_index = op.mark_index;
@@ -536,7 +525,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDepen
 }
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalDelimGet &op) {
-	auto physical = std::make_unique<PhysicalDelimScan>(op.table_index, EstimateCardinality(op));
+	auto physical = std::make_unique<PhysicalDelimScan>(op.table_index, op.estimated_cardinality);
 	physical->correlated_columns = op.correlated_columns;
 	physical->delim_outer_bindings = op.outer_bindings;
 	physical->output_names = op.output_names;
@@ -583,7 +572,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalMater
 	cte_outputs_.erase(op.table_index.index);
 
 	auto physical = std::make_unique<PhysicalMaterializedCTE>(
-		op.table_index, op.cte_name, op.output_bindings, EstimateCardinality(op));
+		op.table_index, op.cte_name, op.output_bindings, op.estimated_cardinality);
 	CopyPhysicalOutputs(*physical, *consumer);
 	physical->children.push_back(std::move(producer));
 	physical->children.push_back(std::move(consumer));
@@ -636,7 +625,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalRecur
 		op.recursive_output_bindings,
 		op.output_names,
 		op.output_types,
-		EstimateCardinality(op));
+		op.estimated_cardinality);
 	CopyPhysicalOutputs(*physical, *consumer);
 	physical->children.push_back(std::move(non_rec));
 	physical->children.push_back(std::move(rec));
@@ -646,7 +635,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalRecur
 
 std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCTERef &op) {
 	auto physical = std::make_unique<PhysicalCTEScan>(
-		op.table_index, op.cte_index, op.cte_name, EstimateCardinality(op));
+		op.table_index, op.cte_index, op.cte_name, op.estimated_cardinality);
 	physical->output_names = op.output_names;
 	auto it = cte_outputs_.find(op.cte_index.index);
 	if (it != cte_outputs_.end()) {
@@ -675,9 +664,9 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCross
 	auto left = CreatePlan(*op.children[0]);
 	auto right = CreatePlan(*op.children[1]);
 	if (IsScalarPhysicalNode(left.get()) || IsScalarPhysicalNode(right.get())) {
-		return MakeScalarBroadcastInnerJoin(std::move(left), std::move(right), EstimateCardinality(op));
+		return MakeScalarBroadcastInnerJoin(std::move(left), std::move(right), op.estimated_cardinality);
 	}
-	auto cross_product = std::make_unique<PhysicalCrossProduct>(EstimateCardinality(op));
+	auto cross_product = std::make_unique<PhysicalCrossProduct>(op.estimated_cardinality);
 	cross_product->children.push_back(std::move(left));
 	cross_product->children.push_back(std::move(right));
 	AppendPhysicalOutputs(*cross_product, *cross_product->children[0]);
@@ -697,7 +686,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalAggre
 		std::vector<Expression *>{},
 		op.group_names,
 		op.aggregate_names,
-		EstimateCardinality(op));
+		op.estimated_cardinality);
 	hash_aggregate->groups = hash_aggregate->OwnExpressions(op.groups);
 	hash_aggregate->expressions = hash_aggregate->OwnExpressions(op.expressions);
 	/*
@@ -755,7 +744,7 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalOrder
 	}
 	auto child = CreatePlan(*op.children[0]);
 	auto physical_order = std::make_unique<PhysicalOrderBy>(
-		std::vector<Expression *>{}, EstimateCardinality(op));
+		std::vector<Expression *>{}, op.estimated_cardinality);
 	physical_order->orders.reserve(op.orders.size());
 	physical_order->ascending.reserve(op.orders.size());
 	physical_order->nulls_first.reserve(op.orders.size());

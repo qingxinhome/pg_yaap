@@ -1164,4 +1164,29 @@ PrunePartitionedTableScan(uint32_t parent_relid,
 	return out;
 }
 
+std::vector<yaap::PartitionLeafSpec>
+PgPartitionPruner::PruneLogicalGet(const yaap::LogicalGet &get) const
+{
+	if (!get.is_partitioned || get.partitions.empty() || get.filters.empty())
+		return get.partitions;
+
+	std::vector<yaap::Expression *> filter_ptrs;
+	filter_ptrs.reserve(get.filters.size());
+	for (const auto &filter : get.filters)
+	{
+		if (filter != nullptr)
+			filter_ptrs.push_back(filter.get());
+	}
+	if (filter_ptrs.empty())
+		return get.partitions;
+
+	return PrunePartitionedTableScan(
+		get.relid,
+		filter_ptrs,
+		get.table_index,
+		type_registry_,
+		get.partitions,
+		/*runtime_resolver=*/nullptr);
+}
+
 }  // namespace yaap::postgres

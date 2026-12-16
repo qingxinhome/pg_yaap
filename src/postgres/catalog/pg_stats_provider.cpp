@@ -20,7 +20,6 @@ extern "C" {
 
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "optimizer/statistics/relation_statistics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -429,7 +428,7 @@ EstimateRangeSel(const yaap::ColumnStats &column,
 }  // namespace
 
 bool
-PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out_stats) const
+PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out_stats) const
 {
 	if (get.relid == 0)
 		return false;
@@ -438,7 +437,11 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 	if (rel == nullptr)
 		return false;
 
-	const size_t base_cardinality = EstimateBaseRelationCardinalityImpl(rel, get.base_cardinality);
+	/* For partitioned tables, preserve the (possibly pruned) sum of surviving
+	 * leaf cardinalities already seeded on LogicalGet::base_cardinality. */
+	const size_t base_cardinality = get.is_partitioned
+		? get.base_cardinality
+		: EstimateBaseRelationCardinalityImpl(rel, get.base_cardinality);
 	out_stats.cardinality = base_cardinality;
 
 	TupleDesc tupdesc = RelationGetDescr(rel);
@@ -553,9 +556,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 		column.filtered_distinct_count = column.base_distinct_count;
 
 		column.host_column_stats = pg;
-		out_stats.column_distinct_count.push_back(column.distinct);
-		out_stats.column_names.push_back(column.column_name);
-		out_stats.column_stats[yaap::MakeColumnBindingKey(binding)] = std::move(column);
+		out_stats.column_stats[static_cast<size_t>(attno - 1)] = std::move(column);
 	}
 
 	/* Extract non-partial, non-expression unique/primary keys for multi-column
@@ -581,7 +582,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 		if (!no_pred_or_expr)
 			continue;
 
-		yaap::UniqueKeyInfo uk;
+		yaap::CatalogUniqueKey uk;
 		uk.domain_cardinality = std::max<size_t>(1, base_cardinality);
 		uk.columns.reserve(static_cast<size_t>(idx_form->indnkeyatts));
 		bool valid_cols = true;
@@ -599,13 +600,13 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 				valid_cols = false;
 				break;
 			}
-			uk.columns.push_back(yaap::ColumnBindingKey{
-				get.table_index.index,
-				static_cast<size_t>(raw_attno - 1)});
+			uk.columns.push_back(yaap::ProjectionIndex{static_cast<size_t>(raw_attno - 1)});
 		}
 		if (!valid_cols || uk.columns.empty())
 			continue;
-		std::sort(uk.columns.begin(), uk.columns.end());
+		std::sort(uk.columns.begin(), uk.columns.end(), [](const auto &a, const auto &b) {
+			return a.index < b.index;
+		});
 		uk.columns.erase(std::unique(uk.columns.begin(), uk.columns.end()), uk.columns.end());
 		bool dup = false;
 		for (auto &existing : out_stats.unique_keys)

@@ -3,16 +3,21 @@
 #include "optimizer/physical/access_path_selection.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
 
+#include <utility>
+
 namespace yaap {
 
 std::unique_ptr<PhysicalOperator>
 PhysicalPlanner::CreatePlan(
-	LogicalOperator &op,
+	std::unique_ptr<LogicalOperator> op,
 	const AccessPathProvider *access_path_provider,
 	const core::TypeRegistry *type_registry)
 {
+	if (!op) {
+		return nullptr;
+	}
 	PhysicalPlanGenerator generator;
-	auto plan = generator.Plan(op);
+	auto plan = generator.Plan(std::move(op));
 	if (plan != nullptr && access_path_provider != nullptr) {
 		SelectPhysicalAccessPaths(plan, *access_path_provider, type_registry);
 	}

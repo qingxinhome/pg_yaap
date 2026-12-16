@@ -313,7 +313,6 @@ struct FusedRelationKey {
 	unsigned int relid = 0;
 	bool is_partitioned = false;
 	size_t num_cols = 0;
-	std::vector<unsigned int> partition_relids;
 
 	bool operator<(const FusedRelationKey &o) const
 	{
@@ -321,9 +320,7 @@ struct FusedRelationKey {
 			return relid < o.relid;
 		if (is_partitioned != o.is_partitioned)
 			return is_partitioned < o.is_partitioned;
-		if (num_cols != o.num_cols)
-			return num_cols < o.num_cols;
-		return partition_relids < o.partition_relids;
+		return num_cols < o.num_cols;
 	}
 };
 
@@ -334,12 +331,6 @@ MakeFusedRelationKey(const LogicalGet &get)
 	k.relid = get.relid;
 	k.is_partitioned = get.is_partitioned;
 	k.num_cols = get.output_types.size();
-	if (get.is_partitioned)
-	{
-		k.partition_relids.reserve(get.partitions.size());
-		for (const auto &p : get.partitions)
-			k.partition_relids.push_back(p.relid);
-	}
 	return k;
 }
 
@@ -561,12 +552,38 @@ BuildFusedScalarAggBranch(std::vector<FuseableScalarAggBranch *> &group,
 	fused_get->output_names = tmpl.output_names;
 	fused_get->output_types = tmpl.output_types;
 	fused_get->is_partitioned = tmpl.is_partitioned;
-	fused_get->partitions = tmpl.partitions;
 	fused_get->tablesample = tmpl.tablesample;
-	size_t max_base_card = tmpl.base_cardinality;
-	for (auto *br : group)
-		max_base_card = std::max(max_base_card, br->orig_get->base_cardinality);
-	fused_get->SetBaseCardinality(std::max<size_t>(1, max_base_card));
+	if (tmpl.is_partitioned)
+	{
+		/*
+		 * Static partition pruning may have already narrowed each branch's
+		 * LogicalGet::partitions independently. Union the surviving leaf
+		 * partitions across all fused branches (deduplicated by relid) so the
+		 * fused scan covers exactly the union of surviving partitions.
+		 */
+		std::set<unsigned int> seen_part_relids;
+		size_t total_rows = 0;
+		for (auto *br : group)
+		{
+			for (const auto &p : br->orig_get->partitions)
+			{
+				if (seen_part_relids.insert(p.relid).second)
+				{
+					fused_get->partitions.push_back(p);
+					total_rows += p.estimated_cardinality;
+				}
+			}
+		}
+		fused_get->SetBaseCardinality(
+			fused_get->partitions.empty() ? 0 : std::max<size_t>(1, total_rows));
+	}
+	else
+	{
+		size_t max_base_card = tmpl.base_cardinality;
+		for (auto *br : group)
+			max_base_card = std::max(max_base_card, br->orig_get->base_cardinality);
+		fused_get->SetBaseCardinality(std::max<size_t>(1, max_base_card));
+	}
 
 	std::vector<std::vector<std::pair<std::string, std::unique_ptr<Expression>>>>
 		branch_keyed_conjuncts(group.size());

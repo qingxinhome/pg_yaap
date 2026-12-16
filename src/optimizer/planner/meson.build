@@ -1,6 +1,5 @@
 yaap_optimizer_sources += files(
   'logical_planner.cpp',
-  'planner_normalizer.cpp',
   'decorrelation/decorrelate_dependent_join.cpp',
   'decorrelation/decorrelate_flatten_delim.cpp',
   'decorrelation/decorrelate_pushdown.cpp',

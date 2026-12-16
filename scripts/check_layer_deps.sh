@@ -264,10 +264,16 @@ check_zero_matches \
   src/optimizer/physical/
 
 check_zero_matches \
-  "src/optimizer/ must remain strictly host-neutral (no pg_* identifiers)" \
-  '\bpg_[A-Za-z0-9_]*' \
+  "src/optimizer/ must remain strictly host-neutral (no pg_* or Pg* identifiers)" \
+  '\b(pg_[A-Za-z0-9_]*|Pg[A-Z][A-Za-z0-9_]*)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/
+
+check_zero_matches \
+  "src/postgres/ must not include internal optimizer/statistics/ headers (use Layer-0 optimizer/stats_provider.hpp DTOs)" \
+  '#include\s+[<"](\.\./)*optimizer/statistics/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/
 
 check_zero_matches \
   "optimizer_rule.hpp and subtree_rewrite.hpp belong strictly to src/optimizer/rules/" \
@@ -342,7 +348,7 @@ check_peer_rule_isolation
 
 check_zero_matches \
   "Removed optimizer compatibility forwarding headers, physical workarounds, and rules/expression/ paths must not be included anywhere" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(planner/decorrelate_dependent_join\.hpp|planner/lowering/mark_join_cleanup\.hpp|physical/aggregate_canonicalizer\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/)' \
+  '#include\s+[<"](\.\./)*(optimizer/)?(planner/planner_normalizer\.hpp|planner/decorrelate_dependent_join\.hpp|planner/lowering/mark_join_cleanup\.hpp|physical/aggregate_canonicalizer\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/ tests/
 

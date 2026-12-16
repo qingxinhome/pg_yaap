@@ -18,10 +18,40 @@
 #include "optimizer/rules/predicate/semi_join_simplification.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <utility>
 
 namespace yaap {
+
+namespace {
+
+void
+PrunePartitionsInPlan(LogicalOperator *op, const PartitionPruner *partition_pruner)
+{
+	if (op == nullptr || partition_pruner == nullptr) {
+		return;
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = static_cast<LogicalGet &>(*op);
+		if (get.is_partitioned && !get.partitions.empty() && !get.filters.empty()) {
+			auto pruned = partition_pruner->PruneLogicalGet(get);
+			if (pruned.size() < get.partitions.size()) {
+				size_t total_rows = 0;
+				for (const auto &leaf : pruned) {
+					total_rows += leaf.estimated_cardinality;
+				}
+				get.partitions = std::move(pruned);
+				get.SetBaseCardinality(get.partitions.empty() ? 0 : std::max<size_t>(1, total_rows));
+			}
+		}
+	}
+	for (auto &child : op->children) {
+		PrunePartitionsInPlan(child.get(), partition_pruner);
+	}
+}
+
+}  // namespace
 
 void
 LogicalOptimizer::RunOptimizer(OptimizerPass pass,
@@ -73,6 +103,13 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	SemiJoinSimplification semi_join_simplification;
 	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
 
+	/*
+	 * Prune static partitions on LogicalGet right after scan-filter folding so
+	 * CardinalityEstimator and JoinOrderOptimizer observe surviving-partition
+	 * cardinalities rather than whole-table cardinalities.
+	 */
+	PrunePartitionsInPlan(plan.get(), partition_pruner_);
+
 	CardinalityEstimator cardinality_estimator(stats_provider_);
 	if (plan) {
 		cardinality_estimator.Estimate(*plan);
@@ -88,6 +125,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
 	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
 	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
+	PrunePartitionsInPlan(plan.get(), partition_pruner_);
 
 	if (plan) {
 		cardinality_estimator.Estimate(*plan);
@@ -121,7 +159,7 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	/*
 	 * JoinOrderOptimizer, EagerAggregation, aggregate rewrites, and
 	 * CommonSubplanElimination can introduce or expose new Filter/Order ->
-	 * constant-Projection shapes after PlannerNormalizer finishes. Re-run
+	 * constant-Projection shapes after LogicalPlanner finishes. Re-run
 	 * constant propagation + folding, final column pruning, and residual
 	 * inner-join filter folding here so PhysicalPlanGenerator and
 	 * PhysicalPlanNormalizer remain purely physical.

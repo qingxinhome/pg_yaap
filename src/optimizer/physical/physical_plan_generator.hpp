@@ -1,6 +1,5 @@
 #pragma once
 
-#include "optimizer/access_path_provider.hpp"
 #include "optimizer/physical/physical_plan.hpp"
 
 #include <cstddef>
@@ -12,12 +11,7 @@ namespace yaap {
 
 class PhysicalPlanGenerator {
 public:
-	std::unique_ptr<PhysicalOperator> Plan(LogicalOperator &op);
-
-	void SelectAccessPaths(
-		std::unique_ptr<PhysicalOperator> &root,
-		const AccessPathProvider &access_path_provider,
-		const core::TypeRegistry *type_registry = nullptr);
+	std::unique_ptr<PhysicalOperator> Plan(std::unique_ptr<LogicalOperator> op);
 
 private:
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalOperator &op);
@@ -40,8 +34,6 @@ private:
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalCrossProduct &op);
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalAggregate &op);
 	std::unique_ptr<PhysicalOperator> CreatePlan(LogicalOrder &op);
-
-	size_t EstimateCardinality(LogicalOperator &op);
 
 	std::map<size_t, std::vector<PhysicalOperator::OutputColumn>> cte_outputs_;
 };

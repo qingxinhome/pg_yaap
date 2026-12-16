@@ -10,7 +10,7 @@ namespace yaap {
 /*
  * Algebraic constant-NULL, three-valued boolean, CASE/COALESCE, and strict-NULL
  * expression folding shared between pre-decorrelation normalization
- * (PlannerNormalizer) and post-decorrelation FilterPushdown.
+ * (LogicalPlanner) and post-decorrelation FilterPushdown.
  */
 void FoldConstantNullExpr(std::unique_ptr<Expression> &expr,
 						  bool in_filter_truth_context = false);

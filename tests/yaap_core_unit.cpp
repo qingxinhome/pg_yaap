@@ -4231,12 +4231,10 @@ TestOptimizerExplicitStatsProvider()
 		mutable int populate_calls = 0;
 		mutable int sel_calls = 0;
 
-		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out_stats) const override
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out_stats) const override
 		{
 			++populate_calls;
 			out_stats.cardinality = 4200;
-			out_stats.stats_initialized = true;
-			out_stats.table_name = get.table_name;
 			for (size_t i = 0; i < get.output_names.size(); ++i)
 			{
 				yaap::ColumnStats col{};
@@ -4247,9 +4245,9 @@ TestOptimizerExplicitStatsProvider()
 				col.has_catalog_stats = true;
 				col.distinct.distinct_count = 100;
 				col.base_distinct_count = 100;
-				out_stats.column_distinct_count.push_back(col.distinct);
-				out_stats.column_names.push_back(get.output_names[i]);
-				out_stats.column_stats[yaap::MakeColumnBindingKey(col.binding)] = col;
+				col.table_name = get.table_name;
+				col.column_name = get.output_names[i];
+				out_stats.column_stats[i] = col;
 			}
 			return true;
 		}
@@ -5483,10 +5481,8 @@ TestCrossTableOrEnvelopeAndUniqueKeyJoinStats()
 	/* 2. UniqueKeyInfo propagation, one-sided expr(L)=col_R cardinality & fresh LogicalProjection stats */
 	class UniqueKeyStatsProvider final : public yaap::StatsProvider {
 	public:
-		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+		bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out) const override
 		{
-			out.stats_initialized = true;
-			out.table_name = get.table_name;
 			auto add_col = [&](size_t idx, const std::string &nm, size_t base_card, size_t ndv) {
 				yaap::ColumnStats c{};
 				c.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{idx}};
@@ -5497,9 +5493,9 @@ TestCrossTableOrEnvelopeAndUniqueKeyJoinStats()
 				c.distinct.distinct_count = ndv;
 				c.base_distinct_count = ndv;
 				c.filtered_distinct_count = ndv;
-				out.column_distinct_count.push_back(c.distinct);
-				out.column_names.push_back(nm);
-				out.column_stats[yaap::MakeColumnBindingKey(c.binding)] = c;
+				c.table_name = get.table_name;
+				c.column_name = nm;
+				out.column_stats[idx] = c;
 			};
 
 			if (get.table_index.index == 1) /* su: 10,000 rows, PK(su_suppkey) */
@@ -5507,9 +5503,8 @@ TestCrossTableOrEnvelopeAndUniqueKeyJoinStats()
 				out.cardinality = 10000;
 				add_col(0, "su_suppkey", 10000, 10000);
 				add_col(1, "su_nationkey", 10000, 5);
-				yaap::UniqueKeyInfo uk;
-				uk.columns.push_back(yaap::MakeColumnBindingKey(
-					yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{0}}));
+				yaap::CatalogUniqueKey uk;
+				uk.columns.push_back(yaap::ProjectionIndex{0});
 				uk.domain_cardinality = 10000;
 				out.unique_keys.push_back(std::move(uk));
 			}
@@ -5518,11 +5513,9 @@ TestCrossTableOrEnvelopeAndUniqueKeyJoinStats()
 				out.cardinality = 10000000;
 				add_col(0, "s_w_id", 10000000, 100);
 				add_col(1, "s_i_id", 10000000, 100000);
-				yaap::UniqueKeyInfo uk;
-				uk.columns.push_back(yaap::MakeColumnBindingKey(
-					yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{0}}));
-				uk.columns.push_back(yaap::MakeColumnBindingKey(
-					yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{1}}));
+				yaap::CatalogUniqueKey uk;
+				uk.columns.push_back(yaap::ProjectionIndex{0});
+				uk.columns.push_back(yaap::ProjectionIndex{1});
 				uk.domain_cardinality = 10000000;
 				out.unique_keys.push_back(std::move(uk));
 			}

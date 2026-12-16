@@ -806,84 +806,6 @@ void NormalizePhysicalPreProjectionsTree(PhysicalOperator& op, size_t& next_synt
 	}
 }
 
-bool SubtreeFindBindingInfo(const PhysicalOperator& node,
-                            const ColumnBinding& target,
-                            OutputColumn& out_info) {
-	for (const auto& oc : node.outputs) {
-		if (BindingEquals(oc.binding, target)) {
-			out_info = oc;
-			return true;
-		}
-	}
-	if (node.type == PhysicalOperatorType::TABLE_SCAN) {
-		const auto& scan = static_cast<const PhysicalTableScan&>(node);
-		if (target.table_index == scan.table_index &&
-		    target.column_index.index < scan.column_types.size() &&
-		    scan.column_types[target.column_index.index].logical_type.IsValid()) {
-			out_info = OutputColumn{
-			    target,
-			    scan.table_name,
-			    "col" + std::to_string(target.column_index.index + 1),
-			    scan.column_types[target.column_index.index].logical_type};
-			return true;
-		}
-		return false;
-	}
-	if (node.type == PhysicalOperatorType::VALUES_SCAN) {
-		const auto& scan = static_cast<const PhysicalValuesScan&>(node);
-		if (target.table_index == scan.table_index &&
-		    target.column_index.index < scan.column_types.size()) {
-			out_info = OutputColumn{
-			    target,
-			    "values",
-			    "column" + std::to_string(target.column_index.index + 1),
-			    scan.column_types[target.column_index.index].logical_type};
-			return true;
-		}
-		return false;
-	}
-	switch (node.type) {
-		case PhysicalOperatorType::PROJECTION:
-		case PhysicalOperatorType::FILTER:
-		case PhysicalOperatorType::ORDER_BY:
-		case PhysicalOperatorType::LIMIT:
-		case PhysicalOperatorType::EXPAND_ROWS:
-		case PhysicalOperatorType::WINDOW:
-			return !node.children.empty() && node.children[0] != nullptr &&
-			       SubtreeFindBindingInfo(*node.children[0], target, out_info);
-		case PhysicalOperatorType::CROSS_PRODUCT:
-			for (const auto& ch : node.children) {
-				if (ch != nullptr && SubtreeFindBindingInfo(*ch, target, out_info)) {
-					return true;
-				}
-			}
-			return false;
-		case PhysicalOperatorType::HASH_JOIN: {
-			const auto& hj = static_cast<const PhysicalHashJoin&>(node);
-			if (hj.children.size() != 2 || hj.children[0] == nullptr || hj.children[1] == nullptr) {
-				return false;
-			}
-			if (hj.join_type == JOIN_MARK) {
-				return SubtreeFindBindingInfo(*hj.children[0], target, out_info);
-			}
-			if (hj.join_type == JOIN_SEMI || hj.join_type == JOIN_ANTI) {
-				const bool right_out = OutputBindingListsMatch(hj.outputs, hj.children[1]->outputs);
-				return SubtreeFindBindingInfo(*(right_out ? hj.children[1] : hj.children[0]), target, out_info);
-			}
-			return SubtreeFindBindingInfo(*hj.children[0], target, out_info) ||
-			       SubtreeFindBindingInfo(*hj.children[1], target, out_info);
-		}
-		case PhysicalOperatorType::MATERIALIZED_CTE:
-			return node.children.size() == 2 && node.children[1] != nullptr &&
-			       SubtreeFindBindingInfo(*node.children[1], target, out_info);
-		case PhysicalOperatorType::RECURSIVE_CTE:
-			return node.children.size() == 3 && node.children[2] != nullptr &&
-			       SubtreeFindBindingInfo(*node.children[2], target, out_info);
-		default:
-			return false;
-	}
-}
-
 void CollectDelimOuterBindingsForTarget(const PhysicalOperator* sub,
                                         const PhysicalOperator* outer_target,
                                         std::vector<ColumnBinding>& out) {
@@ -923,28 +845,6 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 					if (i < scan.outputs.size()) {
 						kept_outputs.push_back(scan.outputs[i]);
 					}
-				}
-			}
-			for (const auto& req : *required_from_parent) {
-				if (req.table_index != scan.table_index) {
-					continue;
-				}
-				bool already = false;
-				for (const auto& p : kept_proj) {
-					if (p == req.column_index) {
-						already = true;
-						break;
-					}
-				}
-				if (!already &&
-				    req.column_index.index < scan.column_types.size() &&
-				    scan.column_types[req.column_index.index].logical_type.IsValid()) {
-					kept_proj.push_back(req.column_index);
-					kept_outputs.push_back(OutputColumn{
-					    req,
-					    scan.table_name,
-					    "col" + std::to_string(req.column_index.index + 1),
-					    scan.column_types[req.column_index.index].logical_type});
 				}
 			}
 			if (kept_proj.empty()) {
@@ -992,7 +892,6 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			}
 			std::vector<Expression*> kept_selects;
 			std::vector<OutputColumn> kept_outputs;
-			std::vector<ColumnBinding> passthrough_candidates;
 			std::set<size_t> remapped_pinned;
 			bool preserve_existing_pinned = false;
 			auto keep_for_side_effect = [&](size_t idx, const Expression* e) -> bool {
@@ -1038,23 +937,7 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 						push_kept_index(i);
 					}
 				}
-				for (const auto& req : *required_from_parent) {
-					bool produced_here = false;
-					for (const auto& oc : proj.outputs) {
-						if (BindingEquals(oc.binding, req)) {
-							produced_here = true;
-							break;
-						}
-					}
-					if (produced_here) {
-						continue;
-					}
-					OutputColumn info{};
-					if (SubtreeFindBindingInfo(*proj.children[0], req, info)) {
-						AppendUniqueBinding(req, passthrough_candidates);
-					}
-				}
-				if (kept_selects.empty() && passthrough_candidates.empty() && !proj.select_list.empty()) {
+				if (kept_selects.empty() && !proj.select_list.empty()) {
 					push_kept_index(0);
 				}
 			}
@@ -1065,22 +948,7 @@ void PrunePhysicalPlanColumns(PhysicalOperator& op,
 			for (const Expression* e : kept_selects) {
 				CollectExprColumnBindings(e, child_required);
 			}
-			for (const auto& pt : passthrough_candidates) {
-				AppendUniqueBinding(pt, child_required);
-			}
 			PrunePhysicalPlanColumns(*proj.children[0], &child_required);
-			for (const auto& pt : passthrough_candidates) {
-				for (const auto& child_oc : proj.children[0]->outputs) {
-					if (BindingEquals(child_oc.binding, pt)) {
-						Expression* col_ref = proj.OwnExpression(
-						    std::make_unique<BoundColumnRefExpression>(
-						        child_oc.binding, child_oc.table_name, child_oc.column_name, child_oc.logical_type));
-						kept_selects.push_back(col_ref);
-						kept_outputs.push_back(child_oc);
-						break;
-					}
-				}
-			}
 			proj.select_list = std::move(kept_selects);
 			proj.outputs = std::move(kept_outputs);
 			return;

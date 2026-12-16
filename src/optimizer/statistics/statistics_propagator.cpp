@@ -209,56 +209,46 @@ IsEqualityConditionExpr(const Expression *expression) noexcept
 
 }  // namespace stats_detail
 
-const StatsProvider *
-RelationStatisticsHelper::EffectiveProvider() const noexcept
-{
-	return provider_;
-}
+namespace {
 
-void
-RelationStatisticsHelper::RegisterCTEStats(size_t cte_index,
-										   RelationStats stats,
-										   std::vector<ColumnBinding> output_bindings) const
-{
-	stats_detail::CapColumnDistinctCounts(stats);
-	cte_stats_[cte_index] = CteStatsEntry{std::move(stats), std::move(output_bindings)};
-}
-
-void
-RelationStatisticsHelper::UnregisterCTEStats(size_t cte_index) const
-{
-	cte_stats_.erase(cte_index);
-}
-
-RelationStatisticsHelper::ScopedCTEStats::ScopedCTEStats(
-	const RelationStatisticsHelper &helper,
-	size_t cte_index,
-	RelationStats stats,
-	std::vector<ColumnBinding> output_bindings)
-	: helper_(helper), cte_index_(cte_index)
-{
-	auto it = helper_.cte_stats_.find(cte_index_);
-	if (it != helper_.cte_stats_.end())
+class ScopedCteStatsEntry {
+public:
+	ScopedCteStatsEntry(RelationStatisticsHelper::CteStatsMap &map,
+						size_t cte_index,
+						RelationStats stats,
+						std::vector<ColumnBinding> output_bindings)
+		: map_(map), cte_index_(cte_index)
 	{
-		had_prev_ = true;
-		prev_stats_ = std::move(it->second.stats);
-		prev_bindings_ = std::move(it->second.output_bindings);
+		auto it = map_.find(cte_index_);
+		if (it != map_.end())
+		{
+			had_prev_ = true;
+			prev_entry_ = std::move(it->second);
+		}
+		stats_detail::CapColumnDistinctCounts(stats);
+		map_[cte_index_] = RelationStatisticsHelper::CteStatsEntry{
+			std::move(stats), std::move(output_bindings)};
 	}
-	helper_.RegisterCTEStats(cte_index_, std::move(stats), std::move(output_bindings));
-}
 
-RelationStatisticsHelper::ScopedCTEStats::~ScopedCTEStats() noexcept
-{
-	if (had_prev_)
+	~ScopedCteStatsEntry() noexcept
 	{
-		helper_.cte_stats_[cte_index_] =
-			CteStatsEntry{std::move(prev_stats_), std::move(prev_bindings_)};
+		if (had_prev_)
+			map_[cte_index_] = std::move(prev_entry_);
+		else
+			map_.erase(cte_index_);
 	}
-	else
-	{
-		helper_.cte_stats_.erase(cte_index_);
-	}
-}
+
+	ScopedCteStatsEntry(const ScopedCteStatsEntry &) = delete;
+	ScopedCteStatsEntry &operator=(const ScopedCteStatsEntry &) = delete;
+
+private:
+	RelationStatisticsHelper::CteStatsMap &map_;
+	size_t cte_index_ = 0;
+	bool had_prev_ = false;
+	RelationStatisticsHelper::CteStatsEntry prev_entry_;
+};
+
+}  // namespace
 
 ColumnStats
 RelationStatisticsHelper::LookupColumnStats(const RelationStats &stats, ColumnBinding binding) const
@@ -270,7 +260,8 @@ RelationStatisticsHelper::LookupColumnStats(const RelationStats &stats, ColumnBi
 }
 
 RelationStats
-RelationStatisticsHelper::ExtractLeafStats(const LogicalOperator &op) const
+RelationStatisticsHelper::ExtractLeafStats(const LogicalOperator &op,
+										   const CteStatsMap *cte_stats) const
 {
 	switch (op.type)
 	{
@@ -294,7 +285,7 @@ RelationStatisticsHelper::ExtractLeafStats(const LogicalOperator &op) const
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 			return ExtractDelimGetStats(static_cast<const LogicalDelimGet &>(op));
 		case LogicalOperatorType::LOGICAL_CTE_REF:
-			return ExtractCTERefStats(static_cast<const LogicalCTERef &>(op));
+			return ExtractCTERefStats(static_cast<const LogicalCTERef &>(op), cte_stats);
 		default: {
 			RelationStats stats;
 			stats.cardinality = op.estimated_cardinality;
@@ -304,12 +295,15 @@ RelationStatisticsHelper::ExtractLeafStats(const LogicalOperator &op) const
 }
 
 RelationStats
-RelationStatisticsHelper::ExtractCTERefStats(const LogicalCTERef &cte_ref) const
+RelationStatisticsHelper::ExtractCTERefStats(const LogicalCTERef &cte_ref,
+											 const CteStatsMap *cte_stats) const
 {
 	RelationStats stats;
 	stats.cardinality = cte_ref.estimated_cardinality;
-	auto it = cte_stats_.find(cte_ref.cte_index.index);
-	if (it == cte_stats_.end())
+	if (cte_stats == nullptr)
+		return stats;
+	auto it = cte_stats->find(cte_ref.cte_index.index);
+	if (it == cte_stats->end())
 		return stats;
 
 	const CteStatsEntry &entry = it->second;
@@ -375,9 +369,26 @@ RelationStatisticsHelper::ExtractGetStats(const LogicalGet &get) const
 		}
 	};
 
-	const StatsProvider *provider = EffectiveProvider();
-	if (provider != nullptr && provider->PopulateGetStats(get, stats))
+	BaseRelationStats base_stats;
+	if (provider_ != nullptr && provider_->PopulateGetStats(get, base_stats))
 	{
+		stats.cardinality = base_stats.cardinality;
+		for (auto &[col_idx, col] : base_stats.column_stats)
+		{
+			(void) col_idx;
+			stats.column_distinct_count.push_back(col.distinct);
+			stats.column_names.push_back(col.column_name);
+			stats.column_stats[MakeColumnBindingKey(col.binding)] = std::move(col);
+		}
+		for (const auto &cuk : base_stats.unique_keys)
+		{
+			UniqueKeyInfo uk;
+			uk.domain_cardinality = cuk.domain_cardinality;
+			uk.columns.reserve(cuk.columns.size());
+			for (const auto &col_idx : cuk.columns)
+				uk.columns.push_back(ColumnBindingKey{get.table_index.index, col_idx.index});
+			stats_detail::AppendUniqueKeyDedup(stats.unique_keys, std::move(uk));
+		}
 		apply_tablesample_stats(stats);
 		const size_t base_cardinality = stats.cardinality;
 		if (!get.filters.empty())
@@ -959,6 +970,13 @@ RelationStatisticsHelper::PropagateJoinStats(const LogicalOperator &op,
 RelationStats
 RelationStatisticsHelper::Extract(const LogicalOperator &op) const
 {
+	CteStatsMap cte_stats;
+	return ExtractImpl(op, cte_stats);
+}
+
+RelationStats
+RelationStatisticsHelper::ExtractImpl(const LogicalOperator &op, CteStatsMap &cte_stats) const
+{
 	switch (op.type)
 	{
 		case LogicalOperatorType::LOGICAL_GET:
@@ -966,19 +984,19 @@ RelationStatisticsHelper::Extract(const LogicalOperator &op) const
 		case LogicalOperatorType::LOGICAL_VALUES:
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 		case LogicalOperatorType::LOGICAL_CTE_REF:
-			return ExtractLeafStats(op);
+			return ExtractLeafStats(op, &cte_stats);
 		case LogicalOperatorType::LOGICAL_PROJECTION: {
 			const auto &proj = static_cast<const LogicalProjection &>(op);
 			RelationStats input = proj.children.empty() || !proj.children[0]
 				? RelationStats{}
-				: Extract(*proj.children[0]);
+				: ExtractImpl(*proj.children[0], cte_stats);
 			return PropagateProjectionStats(proj, input);
 		}
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const auto &agg = static_cast<const LogicalAggregate &>(op);
 			RelationStats input = agg.children.empty() || !agg.children[0]
 				? RelationStats{}
-				: Extract(*agg.children[0]);
+				: ExtractImpl(*agg.children[0], cte_stats);
 			const size_t delim_cap = input.min_delim_get_cardinality > 0
 				? input.min_delim_get_cardinality
 				: (agg.children.empty() ? 0 : FindMinDelimGetCardFallback(agg.children[0].get()));
@@ -988,34 +1006,34 @@ RelationStatisticsHelper::Extract(const LogicalOperator &op) const
 			const auto &flt = static_cast<const LogicalFilter &>(op);
 			RelationStats input = flt.children.empty() || !flt.children[0]
 				? RelationStats{}
-				: Extract(*flt.children[0]);
+				: ExtractImpl(*flt.children[0], cte_stats);
 			return PropagateFilterStats(flt, input);
 		}
 		case LogicalOperatorType::LOGICAL_DISTINCT: {
 			const auto &dist = static_cast<const LogicalDistinct &>(op);
 			RelationStats input = dist.children.empty() || !dist.children[0]
 				? RelationStats{}
-				: Extract(*dist.children[0]);
+				: ExtractImpl(*dist.children[0], cte_stats);
 			return PropagateDistinctStats(dist, input);
 		}
 		case LogicalOperatorType::LOGICAL_LIMIT: {
 			const auto &lim = static_cast<const LogicalLimit &>(op);
 			RelationStats input = lim.children.empty() || !lim.children[0]
 				? RelationStats{}
-				: Extract(*lim.children[0]);
+				: ExtractImpl(*lim.children[0], cte_stats);
 			return PropagateLimitStats(lim, input);
 		}
 		case LogicalOperatorType::LOGICAL_SET_OPERATION: {
 			const auto &setop = static_cast<const LogicalSetOperation &>(op);
 			RelationStats stats = op.children.empty() || !op.children[0]
 				? RelationStats{}
-				: Extract(*op.children[0]);
+				: ExtractImpl(*op.children[0], cte_stats);
 			size_t total_card = stats.cardinality;
 			for (size_t i = 1; i < op.children.size(); ++i)
 			{
 				if (op.children[i])
 				{
-					RelationStats branch_stats = Extract(*op.children[i]);
+					RelationStats branch_stats = ExtractImpl(*op.children[i], cte_stats);
 					stats.min_delim_get_cardinality = stats_detail::MergeMinDelimCard(
 						stats.min_delim_get_cardinality,
 						branch_stats.min_delim_get_cardinality > 0
@@ -1035,13 +1053,13 @@ RelationStatisticsHelper::Extract(const LogicalOperator &op) const
 			if (op.children.size() == 2 && op.children[0] && op.children[1])
 			{
 				const auto &cte = static_cast<const LogicalMaterializedCTE &>(op);
-				RelationStats producer_stats = Extract(*op.children[0]);
-				ScopedCTEStats cte_guard(
-					*this, cte.table_index.index, std::move(producer_stats), cte.output_bindings);
-				return Extract(*op.children[1]);
+				RelationStats producer_stats = ExtractImpl(*op.children[0], cte_stats);
+				ScopedCteStatsEntry cte_guard(
+					cte_stats, cte.table_index.index, std::move(producer_stats), cte.output_bindings);
+				return ExtractImpl(*op.children[1], cte_stats);
 			}
 			if (op.children.size() == 2 && op.children[1])
-				return Extract(*op.children[1]);
+				return ExtractImpl(*op.children[1], cte_stats);
 			RelationStats stats;
 			stats.cardinality = op.estimated_cardinality;
 			return stats;
@@ -1050,17 +1068,17 @@ RelationStatisticsHelper::Extract(const LogicalOperator &op) const
 			if (op.children.size() == 3 && op.children[0] && op.children[2])
 			{
 				const auto &rec = static_cast<const LogicalRecursiveCTE &>(op);
-				RelationStats producer_stats = Extract(*op.children[0]);
+				RelationStats producer_stats = ExtractImpl(*op.children[0], cte_stats);
 				producer_stats.cardinality = std::max<size_t>(
 					1,
 					SaturatingCardinalityMul(std::max<size_t>(1, producer_stats.cardinality), 4));
 				producer_stats.unique_keys.clear();
-				ScopedCTEStats cte_guard(
-					*this, rec.table_index.index, std::move(producer_stats), rec.output_bindings);
-				return Extract(*op.children[2]);
+				ScopedCteStatsEntry cte_guard(
+					cte_stats, rec.table_index.index, std::move(producer_stats), rec.output_bindings);
+				return ExtractImpl(*op.children[2], cte_stats);
 			}
 			if (op.children.size() == 3 && op.children[2])
-				return Extract(*op.children[2]);
+				return ExtractImpl(*op.children[2], cte_stats);
 			RelationStats stats;
 			stats.cardinality = op.estimated_cardinality;
 			return stats;
@@ -1075,8 +1093,8 @@ RelationStatisticsHelper::Extract(const LogicalOperator &op) const
 				stats.cardinality = op.estimated_cardinality;
 				return stats;
 			}
-			auto left_stats = Extract(*op.children[0]);
-			auto right_stats = Extract(*op.children[1]);
+			auto left_stats = ExtractImpl(*op.children[0], cte_stats);
+			auto right_stats = ExtractImpl(*op.children[1], cte_stats);
 			return PropagateJoinStats(op, left_stats, right_stats);
 		}
 		default: {
@@ -1086,7 +1104,7 @@ RelationStatisticsHelper::Extract(const LogicalOperator &op) const
 				stats.cardinality = op.estimated_cardinality;
 				return stats;
 			}
-			return PropagateUnaryStats(op, Extract(*op.children[0]));
+			return PropagateUnaryStats(op, ExtractImpl(*op.children[0], cte_stats));
 		}
 	}
 }

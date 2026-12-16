@@ -1,38 +1,12 @@
 #pragma once
 
 #include "optimizer/analysis/binding_analysis.hpp"
-#include "optimizer/logical_operator.hpp"
+#include "optimizer/stats_provider.hpp"
 
 #include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <string>
 #include <vector>
 
 namespace yaap {
-
-struct DistinctCount {
-	size_t distinct_count = 0;
-	bool from_hll = false;
-};
-
-struct ColumnStats {
-	ColumnBinding binding{};
-	DistinctCount distinct{};
-	size_t base_distinct_count = 0;
-	size_t filtered_distinct_count = 0;
-	size_t base_cardinality = 0;
-	size_t base_table_index = SIZE_MAX;
-	double null_fraction = 0.0;
-	bool has_stats = false;
-	bool has_catalog_stats = false;
-	bool has_scalar_bounds = false;
-	double scalar_min = 0.0;
-	double scalar_max = 0.0;
-	std::string table_name;
-	std::string column_name;
-	std::shared_ptr<const void> host_column_stats;
-};
 
 struct UniqueKeyInfo {
 	std::vector<ColumnBindingKey> columns;
