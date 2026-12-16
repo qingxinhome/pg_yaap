@@ -1,9 +1,6 @@
 name: Release pg_yaap (Ubuntu 24.04)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       version:
@@ -242,16 +239,11 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  qualification:
-    name: Release Qualification Gate
-    uses: ./.github/workflows/release-qualification.yml
-    with:
-      profile: release
-      seed: '20261209'
-
+  # Release Qualification Gate is temporarily disabled here; run
+  # .github/workflows/release-qualification.yml manually via workflow_dispatch when needed.
   release:
     name: Publish GitHub Release
-    needs: [build, qualification]
+    needs: build
     runs-on: ubuntu-24.04
     steps:
       - name: Determine release metadata

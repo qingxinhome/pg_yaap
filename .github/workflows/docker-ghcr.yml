@@ -1,13 +1,10 @@
 name: Docker Image (Ubuntu 24.04 + PG18 + pg_yaap)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional extra tag to publish (e.g. dev or test)'
+        description: 'Optional extra tag to publish (e.g. latest, dev, or test)'
         required: false
         default: ''
       push_image:
