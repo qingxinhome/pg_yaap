@@ -480,9 +480,6 @@ BuildDependentJoin(QueryBinder &binder,
 		join->has_mark_index = true;
 	}
 
-	if (!join->children.empty() && join->children[0] != nullptr)
-		join->estimated_cardinality = join->children[0]->estimated_cardinality;
-
 	std::set<size_t> left_tables;
 	CollectOutputTables(join->children[0].get(), left_tables);
 	join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
@@ -1314,7 +1311,6 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 			for (auto &f : get->filters)
 				f = WrapFilterWithGuardCase(guard_expr, std::move(f));
 			auto flt = std::make_unique<yaap::LogicalFilter>();
-			flt->estimated_cardinality = op->estimated_cardinality;
 			flt->expressions.push_back(guard_expr.Copy());
 			flt->children.push_back(std::move(op));
 			op = std::move(flt);
@@ -1326,7 +1322,6 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 		case yaap::LogicalOperatorType::LOGICAL_DELIM_GET:
 		{
 			auto flt = std::make_unique<yaap::LogicalFilter>();
-			flt->estimated_cardinality = op->estimated_cardinality;
 			flt->expressions.push_back(guard_expr.Copy());
 			flt->children.push_back(std::move(op));
 			op = std::move(flt);
@@ -1735,7 +1730,6 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			join->has_branch_guard = need_branch_guard;
 			join->children.push_back(std::move(plan));
 			join->children.push_back(std::move(subquery_plan));
-			join->estimated_cardinality = join->children[0]->estimated_cardinality;
 			std::set<size_t> left_tables;
 			CollectOutputTables(join->children[0].get(), left_tables);
 			join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
@@ -1922,8 +1916,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 				filter->expressions = std::move(rem);
 				rem.clear();
 				filter->children.push_back(std::move(target_plan));
-				if (filter->children.size() == 1 && filter->children[0] != nullptr)
-					filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
 				target_plan = std::move(filter);
 			}
 			PromoteScalarSubqueryExpression(ce, target_plan, binder);
@@ -1934,8 +1926,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			auto filter = std::make_unique<yaap::LogicalFilter>();
 			filter->expressions = std::move(rem);
 			filter->children.push_back(std::move(target_plan));
-			if (filter->children.size() == 1 && filter->children[0] != nullptr)
-				filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
 			target_plan = std::move(filter);
 		}
 		return target_plan;
@@ -1986,8 +1976,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		auto filter = std::make_unique<yaap::LogicalFilter>();
 		filter->expressions = std::move(pure_filters);
 		filter->children.push_back(std::move(plan));
-		if (filter->children.size() == 1 && filter->children[0] != nullptr)
-			filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
 		plan = std::move(filter);
 	}
 
@@ -2000,14 +1988,12 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		if (!onetime_pure_filters.empty())
 		{
 			auto gflt = std::make_unique<yaap::LogicalFilter>();
-			gflt->estimated_cardinality = 1;
 			gflt->expressions = std::move(onetime_pure_filters);
 			gflt->children.push_back(std::move(gate_plan));
 			gate_plan = std::move(gflt);
 		}
 		gate_plan = apply_subq_conjuncts(std::move(gate_plan), onetime_subq_conjuncts);
 		auto gproj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-		gproj->estimated_cardinality = 1;
 		gproj->expressions.push_back(MakeTypedBoolConst(true));
 		gproj->output_names.push_back("__yaap_onetime_gate");
 		gproj->children.push_back(std::move(gate_plan));
@@ -2025,7 +2011,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		}
 
 		auto cp = std::make_unique<yaap::LogicalCrossProduct>();
-		cp->estimated_cardinality = (*gate_slot != nullptr) ? (*gate_slot)->estimated_cardinality : 1;
 		cp->children.push_back(std::move(*gate_slot));
 		cp->children.push_back(std::move(gproj));
 		*gate_slot = std::move(cp);
@@ -2896,7 +2881,6 @@ WrapArraySublinkPlan(QueryBinder &binder,
 
 	auto agg_op = std::make_unique<yaap::LogicalAggregate>(
 		binder.GenerateTableIndex(), binder.GenerateTableIndex());
-	agg_op->estimated_cardinality = 1;
 	agg_op->aggregate_names.push_back("array_agg");
 	agg_op->expressions.push_back(std::move(agg_fn));
 	agg_op->children.push_back(std::move(agg_input));
@@ -2915,7 +2899,6 @@ WrapArraySublinkPlan(QueryBinder &binder,
 	coal_fn->children.push_back(std::move(empty_arr_const));
 
 	auto out_proj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-	out_proj->estimated_cardinality = 1;
 	out_proj->output_names.push_back("array");
 	out_proj->expressions.push_back(std::move(coal_fn));
 	out_proj->children.push_back(std::move(agg_op));

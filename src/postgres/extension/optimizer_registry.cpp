@@ -20,9 +20,9 @@ extern "C" {
 #include <unordered_set>
 
 #include "postgres/binding/optimizer_plan_bundle.hpp"
-#include "postgres/binding/partition_pruner.hpp"
 #include "postgres/binding/plan_capability_validator.hpp"
 #include "postgres/binding/query_binder.hpp"
+#include "postgres/catalog/partition_pruner.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "optimizer/physical/physical_planner.hpp"

@@ -1,4 +1,4 @@
-#include "postgres/binding/partition_pruner.hpp"
+#include "postgres/catalog/partition_pruner.hpp"
 
 extern "C" {
 #include "postgres.h"
