@@ -152,6 +152,33 @@ HashChunkPartitionKeys(const TupleDataLayout *layout,
 }
 
 static void
+SpillSingleWindowSegment(ExecCtx &ctx,
+                         dsa_pointer arena_dp,
+                         const buffer::YaapSegmentHandle &handle,
+                         bool force)
+{
+	if (ctx.control == nullptr || !DsaPointerIsValid(arena_dp) || !handle.IsValid())
+		return;
+	auto *budget = ResolveBufferState(ctx);
+	if (budget == nullptr || (!force && !buffer::YaapBufferOverSoftLimit(budget)))
+		return;
+	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, handle);
+	if (segment == nullptr)
+		return;
+	if (pg_atomic_read_u32(&segment->state) ==
+		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
+	{
+		buffer::YaapSpillStore spill(ctx.mcxt);
+		char prefix[96];
+		std::snprintf(prefix, sizeof(prefix), "pg_yaap_win_%u_%u",
+			segment->segment_id, segment->generation);
+		spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
+		buffer::YaapSpillExtent extent{};
+		(void) buffer::YaapSharedSegmentSpill(ctx.dsa, budget, handle, arena_dp, &spill, &extent);
+	}
+}
+
+static void
 SpillWindowSegments(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer first_desc_dp, bool force)
 {
 	if (ctx.control == nullptr || !DsaPointerIsValid(arena_dp) || !DsaPointerIsValid(first_desc_dp))
@@ -3046,16 +3073,18 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 			buffer::YaapSegmentedRowHandle{writer.active, 0}, writer.arena_dp);
 		if (active_store != nullptr && !TupleDataCollectionHasSpaceForAppend(active_store, heap))
 		{
+			const buffer::YaapSegmentHandle prev_active = writer.active;
 			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
-			auto *first_seg = buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first);
-			if (first_seg != nullptr)
-				SpillWindowSegments(ctx, writer.arena_dp, first_seg->self_dp, false);
+			SpillSingleWindowSegment(ctx, writer.arena_dp, prev_active, false);
 		}
 	}
 	buffer::YaapSegmentedRowHandle handle{};
 	if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
 	{
+		const buffer::YaapSegmentHandle prev_active = writer.active;
 		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &writer);
+		if (prev_active.IsValid())
+			SpillSingleWindowSegment(ctx, writer.arena_dp, prev_active, true);
 		auto *first_seg = writer.first.IsValid()
 			? buffer::YaapSharedSegmentResolve(ctx.dsa, writer.arena_dp, writer.first) : nullptr;
 		if (first_seg != nullptr)
@@ -3233,9 +3262,25 @@ ExecWindow::InitializeSharedSinkState(ExecCtx &ctx)
 	if (n_part_keys > 0)
 	{
 		const uint32_t workers = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
+		const uint32_t target_parts = std::min<uint32_t>(
+			64u, std::max<uint32_t>(32u, workers * 4u));
 		parts = 1;
-		while (parts < workers * 2u && parts < 32u)
+		while (parts < target_parts && parts < 64u)
 			parts <<= 1;
+		auto *budget = ResolveBufferState(ctx);
+		const auto *small_arena = (ctx.control != nullptr &&
+			DsaPointerIsValid(ctx.control->shared_segment_arena_root))
+				? buffer::YaapSharedSegmentArenaResolve(ctx.dsa,
+					ctx.control->shared_segment_arena_root)
+				: nullptr;
+		if (budget != nullptr && small_arena != nullptr && small_arena->segment_size > 0)
+		{
+			const uint64_t per_part_tail =
+				static_cast<uint64_t>(workers) * small_arena->segment_size;
+			while (parts > 8u &&
+			       static_cast<uint64_t>(parts) * per_part_tail > budget->hard_limit / 2u)
+				parts >>= 1;
+		}
 	}
 	payload_dp = dsa_allocate0(ctx.dsa, sizeof(WindowSharedPayload));
 	auto *payload = static_cast<WindowSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
@@ -3503,6 +3548,9 @@ ExecWindow::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &input
 				local.finished = true;
 				break;
 			}
+			if (!DsaPointerIsValid(static_cast<dsa_pointer>(
+					pg_atomic_read_u64(&global.partitions[part].chains_head))))
+				continue;
 			local.ReleaseCurrentPartition(false, nullptr);
 
 			/* Pre-compute total segment bytes in this partition so concurrent

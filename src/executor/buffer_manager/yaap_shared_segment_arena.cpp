@@ -1017,8 +1017,6 @@ YaapSharedSegmentArenaReleaseFreePayloads(dsa_area *dsa,
 		YaapBufferReleaseExternalBytes(buffer_state, cap_bytes);
 		released += cap_bytes;
 	}
-	if (released > 0)
-		dsa_trim(dsa);
 	return released;
 }
 
@@ -1132,8 +1130,6 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 
 	if (spill_attached)
 		spill_storage.Close();
-	if (freed > 0)
-		dsa_trim(dsa);
 	pipeline::YaapTraceWaitEnd(&evict_wait, freed);
 	return freed;
 }

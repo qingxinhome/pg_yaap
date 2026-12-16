@@ -612,7 +612,6 @@ TaskScheduler::FinishEvent(EventId id)
 		ReleaseRunInputs(ctx_, *pipelines_.Resolve(static_cast<PipelineId>(event.pipeline_id)));
 		if (ctx_.control->active_exclusive_run == id)
 			ctx_.control->active_exclusive_run = INVALID_EVENT_ID;
-		dsa_trim(ctx_.dsa);
 	}
 
 	if (Stopping(ctx_.control))

@@ -1236,6 +1236,31 @@ size_t RelationStatisticsHelper::EstimateSingleFilter(size_t input_cardinality,
     if (input_cardinality == 0) {
         return 0;
     }
+    if (filter == nullptr) {
+        return input_cardinality;
+    }
+    if (filter->type == ExpressionType::BOUND_CONSTANT) {
+        const auto* c = static_cast<const BoundConstantExpression*>(filter);
+        const bool is_param = !c->IsNull() && c->Text().size() >= 6 &&
+                              c->Text().compare(0, 6, "param$") == 0;
+        if (!is_param) {
+            if (c->IsNull()) {
+                return 0;
+            }
+            if (c->return_type.id == core::LogicalTypeId::BOOLEAN) {
+                if (c->val.HasInt64()) {
+                    return c->val.GetInt64() != 0 ? input_cardinality : 0;
+                }
+                const std::string& t = c->Text();
+                if (t == "false" || t == "FALSE" || t == "f" || t == "0") {
+                    return 0;
+                }
+                if (t == "true" || t == "TRUE" || t == "t" || t == "1") {
+                    return input_cardinality;
+                }
+            }
+        }
+    }
 
     ColumnBinding binding;
     BoundConstantExpression* constant = nullptr;

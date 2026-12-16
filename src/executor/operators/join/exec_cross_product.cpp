@@ -735,6 +735,7 @@ ExecCrossProduct::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			desc_dp = next_dp;
 		}
 	}
+	pg_write_barrier();
 	global.payload->finalized = true;
 	if (global.payload->combined_row_count == 0 && shared_channel() != nullptr)
 		pg_atomic_write_u32(&shared_channel()->short_circuited_empty, 1);
@@ -754,7 +755,10 @@ ExecCrossProduct::IsZeroOutputShortCircuited(ExecCtx &ctx) const
 	    pg_atomic_read_u32(&shared_channel()->short_circuited_empty) != 0)
 		return true;
 	const CrossProductSharedPayload *p = ResolvePayload(ctx.dsa, shared_payload_dp());
-	return p != nullptr && p->finalized && p->combined_row_count == 0;
+	if (p == nullptr || !p->finalized)
+		return false;
+	pg_read_barrier();
+	return p->segment_backed ? (p->segment_row_count == 0) : (p->combined_row_count == 0);
 }
 
 std::unique_ptr<OperatorState>

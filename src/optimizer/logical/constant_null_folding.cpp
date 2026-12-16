@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "optimizer/logical/logical_utils.hpp"
 
 namespace yaap {
 
@@ -202,7 +205,7 @@ bool IsStrictFoldableFunction(const BoundFunctionExpression* fn) {
         return false;
     }
     if (IsStrictComparisonName(fn->function_name)) {
-        return IsNonVolatileFunction(fn);
+        return IsNonVolatileFunction(fn) && !MayTriggerProsupportOnConstArg(fn);
     }
     if (!fn->return_type.IsValid()) {
         return false;
@@ -276,7 +279,78 @@ void AdoptFoldedReturnType(std::unique_ptr<Expression>& e, const core::LogicalTy
     }
 }
 
-void FoldNotIntoExpr(std::unique_ptr<Expression>& out_expr, std::unique_ptr<Expression> child) {
+bool ExprReferencesTableSet(const Expression* expr,
+                            const std::set<size_t>& tables) {
+    if (!expr || tables.empty()) {
+        return false;
+    }
+    std::set<size_t> refs;
+    CollectReferencedTables(const_cast<Expression*>(expr), refs);
+    for (size_t t : refs) {
+        if (tables.count(t) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsProvablySafeSingleSubplan(const LogicalOperator* op) {
+    if (!op) {
+        return false;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_DUMMY) {
+        return true;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_PROJECTION && op->children.size() == 1) {
+        const auto* proj = static_cast<const LogicalProjection*>(op);
+        for (const auto& e : proj->expressions) {
+            if (!IsPureFoldableExpr(e.get()) || !IsGuaranteedNonThrowingFoldExpr(e.get())) {
+                return false;
+            }
+        }
+        return IsProvablySafeSingleSubplan(proj->children[0].get());
+    }
+    return false;
+}
+
+void CollectSubplanTableIndices(const LogicalOperator* op,
+                                std::set<size_t>& out) {
+    if (!op) {
+        return;
+    }
+    CollectOutputTables(const_cast<LogicalOperator*>(op), out);
+    for (const auto& ch : op->children) {
+        CollectSubplanTableIndices(ch.get(), out);
+    }
+}
+
+void CollectUnsafeSingleJoinTables(const LogicalOperator* op,
+                                   std::set<size_t>& out) {
+    if (!op) {
+        return;
+    }
+    if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+         op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+         op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+        op->children.size() >= 2) {
+        const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+        if (j->join_type == JOIN_SINGLE && !IsProvablySafeSingleSubplan(j->children[1].get())) {
+            CollectSubplanTableIndices(j->children[1].get(), out);
+        }
+    }
+    for (const auto& ch : op->children) {
+        CollectUnsafeSingleJoinTables(ch.get(), out);
+    }
+}
+
+void FoldConstantNullExprImpl(std::unique_ptr<Expression>& expr,
+                              bool in_filter_truth_context,
+                              const std::set<size_t>& unsafe_single_tables);
+
+void FoldNotIntoExpr(std::unique_ptr<Expression>& out_expr,
+                     std::unique_ptr<Expression> child,
+                     bool in_filter_truth_context,
+                     const std::set<size_t>& unsafe_single_tables) {
     if (!child) {
         return;
     }
@@ -314,7 +388,7 @@ void FoldNotIntoExpr(std::unique_ptr<Expression>& out_expr, std::unique_ptr<Expr
                 rebuilt->children.push_back(std::move(neg));
             }
             out_expr = std::move(rebuilt);
-            FoldConstantNullExpr(out_expr, /*in_filter_truth_context=*/false);
+            FoldConstantNullExprImpl(out_expr, in_filter_truth_context, unsafe_single_tables);
             return;
         }
     } else if (child->type == ExpressionType::BOUND_FUNCTION) {
@@ -335,9 +409,9 @@ void FoldNotIntoExpr(std::unique_ptr<Expression>& out_expr, std::unique_ptr<Expr
     }
 }
 
-} // namespace
-
-void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_truth_context) {
+void FoldConstantNullExprImpl(std::unique_ptr<Expression>& expr,
+                              bool in_filter_truth_context,
+                              const std::set<size_t>& unsafe_single_tables) {
     if (!expr) {
         return;
     }
@@ -354,7 +428,7 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
     switch (expr->type) {
         case ExpressionType::BOUND_CAST: {
             auto* cast = static_cast<BoundCastExpression*>(expr.get());
-            FoldConstantNullExpr(cast->child, /*in_filter_truth_context=*/false);
+            FoldConstantNullExprImpl(cast->child, /*in_filter_truth_context=*/false, unsafe_single_tables);
             if (IsNullConstantExpr(cast->child.get()) && cast->return_type.IsValid()) {
                 expr = MakeFoldedConst(
                     core::Value::Null(cast->return_type),
@@ -365,10 +439,10 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
         case ExpressionType::BOUND_CASE: {
             auto* c = static_cast<BoundCaseExpression*>(expr.get());
             for (auto& chk : c->case_checks) {
-                FoldConstantNullExpr(chk.when_expr, /*in_filter_truth_context=*/true);
-                FoldConstantNullExpr(chk.then_expr, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(chk.when_expr, /*in_filter_truth_context=*/true, unsafe_single_tables);
+                FoldConstantNullExprImpl(chk.then_expr, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
-            FoldConstantNullExpr(c->else_expr, /*in_filter_truth_context=*/false);
+            FoldConstantNullExprImpl(c->else_expr, /*in_filter_truth_context=*/false, unsafe_single_tables);
             std::vector<CaseCheck> kept_checks;
             kept_checks.reserve(c->case_checks.size());
             bool saw_runtime_when = false;
@@ -395,7 +469,8 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
                 for (const auto& chk : kept_checks) {
                     if (!IsNullConstantExpr(chk.then_expr.get()) ||
                         !IsPureFoldableExpr(chk.when_expr.get()) ||
-                        !IsGuaranteedNonThrowingFoldExpr(chk.when_expr.get())) {
+                        !IsGuaranteedNonThrowingFoldExpr(chk.when_expr.get()) ||
+                        ExprReferencesTableSet(chk.when_expr.get(), unsafe_single_tables)) {
                         all_null_non_throwing = false;
                         break;
                     }
@@ -437,9 +512,9 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
         case ExpressionType::BOUND_AGGREGATE: {
             auto* agg = static_cast<BoundAggregateExpression*>(expr.get());
             for (auto& ch : agg->children) {
-                FoldConstantNullExpr(ch, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(ch, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
-            FoldConstantNullExpr(agg->filter_expr, /*in_filter_truth_context=*/true);
+            FoldConstantNullExprImpl(agg->filter_expr, /*in_filter_truth_context=*/true, unsafe_single_tables);
             return;
         }
         case ExpressionType::BOUND_FUNCTION: {
@@ -448,7 +523,7 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
                 return;
             }
             for (auto& ch : fn->children) {
-                FoldConstantNullExpr(ch, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(ch, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
             const bool is_coalesce =
                 (fn->function_name == "coalesce") ||
@@ -504,7 +579,7 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
             if (fn->children.size() == 1 && fn->children[0]) {
                 if (IsBoolNotFunction(fn)) {
                     auto child = std::move(fn->children[0]);
-                    FoldNotIntoExpr(expr, std::move(child));
+                    FoldNotIntoExpr(expr, std::move(child), in_filter_truth_context, unsafe_single_tables);
                     return;
                 }
                 if (fn->children[0]->type == ExpressionType::BOUND_CONSTANT) {
@@ -548,6 +623,25 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
                     }
                 }
             }
+            if (in_filter_truth_context &&
+                (fn->function_name == "<" || fn->function_name == ">") &&
+                fn->children.size() == 2 &&
+                (!fn->bound_fn.IsValid() ||
+                 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE) &&
+                fn->children[0] && fn->children[1] &&
+                fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
+                fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF &&
+                fn->children[0]->return_type.ExactEquals(fn->children[1]->return_type)) {
+                const auto* lhs_col =
+                    static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
+                const auto* rhs_col =
+                    static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
+                if (lhs_col->binding == rhs_col->binding &&
+                    !ExprReferencesTableSet(fn, unsafe_single_tables)) {
+                    expr = MakeFoldedConst(core::Value::Boolean(false), /*runtime_derived=*/true);
+                    return;
+                }
+            }
             if (IsStrictFoldableFunction(fn) &&
                 (!fn->bound_fn.IsValid() ||
                  (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) == 0)) {
@@ -566,7 +660,8 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
                             has_plan_null_arg = true;
                         }
                     }
-                    if (!IsGuaranteedNonThrowingFoldExpr(ch.get())) {
+                    if (!IsGuaranteedNonThrowingFoldExpr(ch.get()) ||
+                        ExprReferencesTableSet(ch.get(), unsafe_single_tables)) {
                         all_non_throwing = false;
                     }
                     if (!ch || ch->type != ExpressionType::BOUND_CONSTANT ||
@@ -595,16 +690,16 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
             auto* conj = static_cast<BoundConjunctionExpression*>(expr.get());
             if (conj->conjunction_kind == ConjunctionKind::NOT) {
                 for (auto& ch : conj->children) {
-                    FoldConstantNullExpr(ch, /*in_filter_truth_context=*/false);
+                    FoldConstantNullExprImpl(ch, /*in_filter_truth_context=*/false, unsafe_single_tables);
                 }
                 if (conj->children.size() == 1) {
                     auto child = std::move(conj->children[0]);
-                    FoldNotIntoExpr(expr, std::move(child));
+                    FoldNotIntoExpr(expr, std::move(child), in_filter_truth_context, unsafe_single_tables);
                 }
                 return;
             }
             for (auto& ch : conj->children) {
-                FoldConstantNullExpr(ch, in_filter_truth_context);
+                FoldConstantNullExprImpl(ch, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
             const bool is_and = (conj->conjunction_kind == ConjunctionKind::AND);
             const bool short_circuit_val = !is_and; /* false for AND, true for OR */
@@ -620,15 +715,6 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
                     }
                 } else {
                     flattened.push_back(std::move(ch));
-                }
-            }
-            if (in_filter_truth_context) {
-                for (auto& ch : flattened) {
-                    if (IsNullConstantExpr(ch.get())) {
-                        ch = MakeFoldedConst(
-                            core::Value::Boolean(false),
-                            IsRuntimeDerivedConst(ch.get()));
-                    }
                 }
             }
             bool saw_plan_short_circuit = false;
@@ -647,7 +733,11 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
                 if (!IsPureFoldableExpr(ch.get())) {
                     all_pure = false;
                 }
-                if (!IsGuaranteedNonThrowingFoldExpr(ch.get())) {
+                if (!IsGuaranteedNonThrowingFoldExpr(ch.get()) &&
+                    !IsNullConstantExpr(ch.get())) {
+                    all_non_throwing = false;
+                }
+                if (ExprReferencesTableSet(ch.get(), unsafe_single_tables)) {
                     all_non_throwing = false;
                 }
             }
@@ -658,6 +748,32 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
             if (saw_runtime_short_circuit && all_pure && all_non_throwing) {
                 expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val), true);
                 return;
+            }
+            /* PostgreSQL EEOP_BOOL_AND_STEP does NOT short-circuit on NULL: a
+             * leading NULL conjunct still evaluates sibling conjuncts and raises
+             * any runtime data error or scalar-subquery cardinality error. */
+            if (in_filter_truth_context && (!is_and || (all_pure && all_non_throwing))) {
+                for (auto& ch : flattened) {
+                    if (IsNullConstantExpr(ch.get())) {
+                        const bool rd = IsRuntimeDerivedConst(ch.get());
+                        ch = MakeFoldedConst(core::Value::Boolean(false), rd);
+                        if (is_and) {
+                            if (rd) {
+                                saw_runtime_short_circuit = true;
+                            } else {
+                                saw_plan_short_circuit = true;
+                            }
+                        }
+                    }
+                }
+                if (saw_plan_short_circuit && all_pure) {
+                    expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val), false);
+                    return;
+                }
+                if (saw_runtime_short_circuit && all_pure && all_non_throwing) {
+                    expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val), true);
+                    return;
+                }
             }
             std::vector<std::unique_ptr<Expression>> kept;
             kept.reserve(flattened.size());
@@ -696,7 +812,9 @@ void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_trut
     }
 }
 
-void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
+void FoldConstantNullExpressionsInSubtree(
+    LogicalOperator* op,
+    const std::set<size_t>& unsafe_single_tables) {
     if (!op) {
         return;
     }
@@ -704,21 +822,21 @@ void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_FILTER: {
             auto* f = static_cast<LogicalFilter*>(op);
             for (auto& e : f->expressions) {
-                FoldConstantNullExpr(e, /*in_filter_truth_context=*/true);
+                FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/true, unsafe_single_tables);
             }
             break;
         }
         case LogicalOperatorType::LOGICAL_GET: {
             auto* get = static_cast<LogicalGet*>(op);
             for (auto& e : get->filters) {
-                FoldConstantNullExpr(e, /*in_filter_truth_context=*/true);
+                FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/true, unsafe_single_tables);
             }
             break;
         }
         case LogicalOperatorType::LOGICAL_PROJECTION: {
             auto* proj = static_cast<LogicalProjection*>(op);
             for (auto& e : proj->expressions) {
-                FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
             break;
         }
@@ -732,7 +850,7 @@ void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
              * must preserve their RHS table references and null-aware semantics. */
             if (j->join_type == JOIN_INNER && !j->null_aware_mark) {
                 for (auto& e : j->conditions) {
-                    FoldConstantNullExpr(e, /*in_filter_truth_context=*/true);
+                    FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/true, unsafe_single_tables);
                 }
             }
             break;
@@ -740,33 +858,33 @@ void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
         case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
             auto* agg = static_cast<LogicalAggregate*>(op);
             for (auto& e : agg->groups) {
-                FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
             for (auto& e : agg->expressions) {
-                FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
             break;
         }
         case LogicalOperatorType::LOGICAL_ORDER: {
             auto* ord = static_cast<LogicalOrder*>(op);
             for (auto& node : ord->orders) {
-                FoldConstantNullExpr(node.expression, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(node.expression, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
             break;
         }
         case LogicalOperatorType::LOGICAL_WINDOW: {
             auto* win = static_cast<LogicalWindow*>(op);
             for (auto& e : win->partitions) {
-                FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(e, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
             for (auto& node : win->orders) {
-                FoldConstantNullExpr(node.expression, /*in_filter_truth_context=*/false);
+                FoldConstantNullExprImpl(node.expression, /*in_filter_truth_context=*/false, unsafe_single_tables);
             }
             for (auto& wexpr : win->window_exprs) {
                 for (auto& arg : wexpr.args) {
-                    FoldConstantNullExpr(arg, /*in_filter_truth_context=*/false);
+                    FoldConstantNullExprImpl(arg, /*in_filter_truth_context=*/false, unsafe_single_tables);
                 }
-                FoldConstantNullExpr(wexpr.filter_expr, /*in_filter_truth_context=*/true);
+                FoldConstantNullExprImpl(wexpr.filter_expr, /*in_filter_truth_context=*/true, unsafe_single_tables);
             }
             break;
         }
@@ -774,8 +892,24 @@ void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
             break;
     }
     for (auto& ch : op->children) {
-        FoldConstantNullExpressionsInPlan(ch.get());
+        FoldConstantNullExpressionsInSubtree(ch.get(), unsafe_single_tables);
     }
+}
+
+} // namespace
+
+void FoldConstantNullExpr(std::unique_ptr<Expression>& expr, bool in_filter_truth_context) {
+    static const std::set<size_t> kEmptyTables;
+    FoldConstantNullExprImpl(expr, in_filter_truth_context, kEmptyTables);
+}
+
+void FoldConstantNullExpressionsInPlan(LogicalOperator* op) {
+    if (!op) {
+        return;
+    }
+    std::set<size_t> unsafe_single_tables;
+    CollectUnsafeSingleJoinTables(op, unsafe_single_tables);
+    FoldConstantNullExpressionsInSubtree(op, unsafe_single_tables);
 }
 
 void PruneConstantOrderKeysInPlan(std::unique_ptr<LogicalOperator>& plan,

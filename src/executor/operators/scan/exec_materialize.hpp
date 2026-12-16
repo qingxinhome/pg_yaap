@@ -58,6 +58,7 @@ public:
 	std::unique_ptr<LocalSinkState>    GetLocalSinkState(ExecCtx &, GlobalSinkState &) override;
 	SinkResultType                     SinkChunk(ExecCtx &, PipelineChunk &, OperatorSinkInput &) override;
 	SinkCombineResultType              FinishLocalSink(ExecCtx &, OperatorSinkCombineInput &) override;
+	SinkFinalizeType                   Finalize(ExecCtx &, GlobalSinkState &) override;
 	std::unique_ptr<GlobalSourceState> GetGlobalSourceState(ExecCtx &) override;
 	std::unique_ptr<LocalSourceState>  GetLocalSourceState(ExecCtx &, GlobalSourceState &) override;
 	SourceResultType                   GetData(ExecCtx &, PipelineChunk &, OperatorSourceInput &) override;

@@ -420,6 +420,8 @@ bool SubtreeIsPullUpEmptyNorm(const LogicalOperator* op) {
     };
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_WINDOW:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
             return false;
         case LogicalOperatorType::LOGICAL_FILTER: {
             const auto* f = static_cast<const LogicalFilter*>(op);
@@ -439,7 +441,6 @@ bool SubtreeIsPullUpEmptyNorm(const LogicalOperator* op) {
             return static_cast<const LogicalValues*>(op)->rows.empty();
         case LogicalOperatorType::LOGICAL_PROJECTION:
         case LogicalOperatorType::LOGICAL_ORDER:
-        case LogicalOperatorType::LOGICAL_DISTINCT:
             return !op->children.empty() && SubtreeIsPullUpEmptyNorm(op->children[0].get());
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
             return op->children.size() == 2 &&

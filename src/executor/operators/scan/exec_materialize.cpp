@@ -17,6 +17,7 @@ extern "C" {
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
+#include "runtime/pipeline_descriptor.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -467,6 +468,22 @@ ExecMaterialize::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	if (local.row_count > 0)
 		(void) pg_atomic_add_fetch_u64(&shared->total_rows, local.row_count);
 	return SinkCombineResultType::FINISHED;
+}
+
+SinkFinalizeType
+ExecMaterialize::Finalize(ExecCtx &ctx, GlobalSinkState &)
+{
+	if (DsaPointerIsValid(payload_dp) && shared_channel() != nullptr)
+	{
+		auto *shared =
+			static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
+		if (shared != nullptr && pg_atomic_read_u64(&shared->total_rows) == 0)
+		{
+			pg_write_barrier();
+			pg_atomic_write_u32(&shared_channel()->short_circuited_empty, 1);
+		}
+	}
+	return SinkFinalizeType::READY;
 }
 
 std::unique_ptr<GlobalSourceState>

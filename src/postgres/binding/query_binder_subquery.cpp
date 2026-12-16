@@ -497,6 +497,20 @@ BuildDependentJoin(QueryBinder &binder,
 		join->perform_delim = false;
 		join->any_join = false;
 		join->type = yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
+		if (subquery->sublink_name == "EXISTS" &&
+			join->conditions.empty() &&
+			join->children.size() == 2 &&
+			join->children[1] != nullptr &&
+			!IsSubqueryProvablyAtMostOneRow(join->children[1].get()))
+		{
+			auto lim = std::make_unique<yaap::LogicalLimit>();
+			lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(
+				yaap::core::Value::Bigint(1));
+			lim->estimated_cardinality =
+				std::min<size_t>(1, join->children[1]->estimated_cardinality);
+			lim->children.push_back(std::move(join->children[1]));
+			join->children[1] = std::move(lim);
+		}
 	}
 	return join;
 }
@@ -1984,11 +1998,13 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		}
 	}
 
-	auto is_static_false_or_null_const = [](const yaap::Expression *e) noexcept -> bool {
+	auto is_static_false_or_null_const = [&](const yaap::Expression *e) noexcept -> bool {
 		if (!e || e->type != yaap::ExpressionType::BOUND_CONSTANT)
 			return false;
 		const auto *c = static_cast<const yaap::BoundConstantExpression *>(e);
 		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+			return false;
+		if (c->runtime_derived && !(allow_onetime_gate && c->from_not_null_test))
 			return false;
 		if (c->IsNull())
 			return true;
@@ -1999,26 +2015,153 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		const std::string &t = c->Text();
 		return t == "false" || t == "FALSE" || t == "f" || t == "0";
 	};
-	for (const auto &ce : onetime_pure_filters)
-	{
-		if (is_static_false_or_null_const(ce.get()))
+
+	std::function<bool(const yaap::LogicalOperator *)> plan_has_prosupport_const;
+	std::function<bool(const yaap::Expression *)> expr_has_prosupport_const = [&](const yaap::Expression *e) -> bool {
+		if (!e)
+			return false;
+		switch (e->type)
 		{
-			auto filter = std::make_unique<yaap::LogicalFilter>();
-			filter->expressions.push_back(MakeTypedBoolConst(false));
-			filter->estimated_cardinality = 0;
-			filter->children.push_back(std::move(plan));
-			return filter;
+			case yaap::ExpressionType::BOUND_FUNCTION:
+			{
+				const auto *fn = static_cast<const yaap::BoundFunctionExpression *>(e);
+				if (fn->bound_fn.IsValid() && fn->bound_fn.properties.has_support_fn)
+				{
+					for (const auto &ch : fn->children)
+					{
+						const yaap::Expression *inner = ch.get();
+						while (inner && inner->type == yaap::ExpressionType::BOUND_CAST)
+							inner = static_cast<const yaap::BoundCastExpression *>(inner)->child.get();
+						if (inner && inner->type == yaap::ExpressionType::BOUND_CONSTANT)
+						{
+							const auto *cc = static_cast<const yaap::BoundConstantExpression *>(inner);
+							if (!cc->IsNull() &&
+								!(cc->Text().size() >= 6 && cc->Text().compare(0, 6, "param$") == 0) &&
+								(cc->return_type.IsIntegral() || cc->return_type.id == LogicalTypeId::BOOLEAN))
+								return true;
+						}
+					}
+				}
+				for (const auto &ch : fn->children)
+					if (expr_has_prosupport_const(ch.get()))
+						return true;
+				return expr_has_prosupport_const(fn->filter_expr.get());
+			}
+			case yaap::ExpressionType::BOUND_AGGREGATE:
+			{
+				const auto *agg = static_cast<const yaap::BoundAggregateExpression *>(e);
+				for (const auto &ch : agg->children)
+					if (expr_has_prosupport_const(ch.get()))
+						return true;
+				if (expr_has_prosupport_const(agg->filter_expr.get()))
+					return true;
+				for (const auto &ok : agg->order_by)
+					if (expr_has_prosupport_const(ok.expr.get()))
+						return true;
+				for (const auto &da : agg->direct_args)
+					if (expr_has_prosupport_const(da.get()))
+						return true;
+				return false;
+			}
+			case yaap::ExpressionType::BOUND_SUBQUERY:
+			{
+				const auto *sq = static_cast<const yaap::BoundSubqueryExpression *>(e);
+				for (const auto &ch : sq->children)
+					if (expr_has_prosupport_const(ch.get()))
+						return true;
+				return plan_has_prosupport_const(sq->subquery_plan.get());
+			}
+			case yaap::ExpressionType::BOUND_CONJUNCTION:
+				for (const auto &ch : static_cast<const yaap::BoundConjunctionExpression *>(e)->children)
+					if (expr_has_prosupport_const(ch.get()))
+						return true;
+				return false;
+			case yaap::ExpressionType::BOUND_CASE:
+			{
+				const auto *c = static_cast<const yaap::BoundCaseExpression *>(e);
+				for (const auto &chk : c->case_checks)
+					if (expr_has_prosupport_const(chk.when_expr.get()) ||
+						expr_has_prosupport_const(chk.then_expr.get()))
+						return true;
+				return expr_has_prosupport_const(c->else_expr.get());
+			}
+			case yaap::ExpressionType::BOUND_CAST:
+				return expr_has_prosupport_const(static_cast<const yaap::BoundCastExpression *>(e)->child.get());
+			default:
+				return false;
 		}
-	}
-	for (const auto &ce : pure_filters)
-	{
-		if (is_static_false_or_null_const(ce.get()))
+	};
+	plan_has_prosupport_const = [&](const yaap::LogicalOperator *op) -> bool {
+		if (!op)
+			return false;
+		auto check_list = [&](const std::vector<std::unique_ptr<yaap::Expression>> &list) {
+			for (const auto &item : list)
+				if (expr_has_prosupport_const(item.get()))
+					return true;
+			return false;
+		};
+		switch (op->type)
 		{
-			auto filter = std::make_unique<yaap::LogicalFilter>();
-			filter->expressions.push_back(MakeTypedBoolConst(false));
-			filter->estimated_cardinality = 0;
-			filter->children.push_back(std::move(plan));
-			return filter;
+			case yaap::LogicalOperatorType::LOGICAL_FILTER:
+				if (check_list(static_cast<const yaap::LogicalFilter *>(op)->expressions))
+					return true;
+				break;
+			case yaap::LogicalOperatorType::LOGICAL_GET:
+				if (check_list(static_cast<const yaap::LogicalGet *>(op)->filters))
+					return true;
+				break;
+			case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
+				if (check_list(static_cast<const yaap::LogicalProjection *>(op)->expressions))
+					return true;
+				break;
+			case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+			case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+			case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
+				if (check_list(static_cast<const yaap::LogicalComparisonJoin *>(op)->conditions))
+					return true;
+				break;
+			case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+			{
+				const auto *agg = static_cast<const yaap::LogicalAggregate *>(op);
+				if (check_list(agg->groups) || check_list(agg->expressions))
+					return true;
+				break;
+			}
+			default:
+				break;
+		}
+		for (const auto &ch : op->children)
+			if (plan_has_prosupport_const(ch.get()))
+				return true;
+		return false;
+	};
+
+	if (allow_onetime_gate)
+	{
+		bool has_static_false = false;
+		for (const auto &ce : onetime_pure_filters)
+			if (is_static_false_or_null_const(ce.get()))
+				has_static_false = true;
+		for (const auto &ce : pure_filters)
+			if (is_static_false_or_null_const(ce.get()))
+				has_static_false = true;
+		if (has_static_false)
+		{
+			bool any_prosupport = false;
+			for (const auto *vec : {&onetime_pure_filters, &pure_filters, &onetime_subq_conjuncts, &subq_conjuncts})
+			{
+				for (const auto &e : *vec)
+					if (expr_has_prosupport_const(e.get()))
+						any_prosupport = true;
+			}
+			if (!any_prosupport)
+			{
+				auto filter = std::make_unique<yaap::LogicalFilter>();
+				filter->expressions.push_back(MakeTypedBoolConst(false));
+				filter->estimated_cardinality = 0;
+				filter->children.push_back(std::move(plan));
+				return filter;
+			}
 		}
 	}
 
@@ -2039,6 +2182,20 @@ BindFilterWithSubqueries(QueryBinder &binder,
 				pure_filters.push_back(std::move(op));
 			onetime_pure_filters.clear();
 		}
+	}
+
+	if (!subq_conjuncts.empty() && !pure_filters.empty())
+	{
+		std::vector<std::unique_ptr<yaap::Expression>> early_pure;
+		early_pure.reserve(pure_filters.size());
+		for (auto &pf : pure_filters)
+		{
+			if (IsGuaranteedNonThrowingExpr(pf.get()))
+				early_pure.push_back(std::move(pf));
+			else
+				subq_conjuncts.push_back(std::move(pf));
+		}
+		pure_filters = std::move(early_pure);
 	}
 
 	if (!pure_filters.empty())
@@ -2065,10 +2222,48 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			gflt->children.push_back(std::move(gate_plan));
 			gate_plan = std::move(gflt);
 		}
+		auto plan_blocks_pg_pullup = [](auto &&self, const yaap::LogicalOperator *op) -> bool {
+			if (!op)
+				return false;
+			switch (op->type)
+			{
+				case yaap::LogicalOperatorType::LOGICAL_WINDOW:
+				case yaap::LogicalOperatorType::LOGICAL_LIMIT:
+				case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+				case yaap::LogicalOperatorType::LOGICAL_DISTINCT:
+				case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
+				case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+				case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+				case yaap::LogicalOperatorType::LOGICAL_VALUES:
+					return true;
+				case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+				case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+				case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
+				{
+					const auto *j = static_cast<const yaap::LogicalComparisonJoin *>(op);
+					if (j->join_type == yaap::JOIN_SINGLE ||
+						j->join_type == yaap::JOIN_MARK ||
+						j->join_type == yaap::JOIN_SEMI ||
+						j->join_type == yaap::JOIN_ANTI)
+					{
+						return !j->children.empty() && self(self, j->children[0].get());
+					}
+					break;
+				}
+				default:
+					break;
+			}
+			for (const auto &ch : op->children)
+				if (self(self, ch.get()))
+					return true;
+			return false;
+		};
+
 		if (!onetime_subq_conjuncts.empty())
 			gate_plan = apply_subq_conjuncts(std::move(gate_plan), onetime_subq_conjuncts);
 		auto gproj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
 		gproj->estimated_cardinality = 1;
+		gproj->preserve_throwing_expressions = plan_blocks_pg_pullup(plan_blocks_pg_pullup, plan.get());
 		gproj->expressions.push_back(MakeTypedBoolConst(true));
 		gproj->output_names.push_back("__yaap_onetime_gate");
 		gproj->children.push_back(std::move(gate_plan));

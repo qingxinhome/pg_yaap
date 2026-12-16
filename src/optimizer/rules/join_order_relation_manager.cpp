@@ -18,11 +18,74 @@ OptimizerPass JoinOrderOptimizer::Pass() const {
 
 namespace {
 
+bool IsOnetimeGateChild(const LogicalOperator* op) {
+    if (!op || op->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+        return false;
+    }
+    const auto* proj = static_cast<const LogicalProjection*>(op);
+    return proj->output_names.size() == 1 && proj->output_names[0] == "__yaap_onetime_gate";
+}
+
+bool SubtreeMayThrowInCrossProduct(const LogicalOperator* op) {
+    if (!op) {
+        return false;
+    }
+    auto list_may_throw = [](const std::vector<std::unique_ptr<Expression>>& exprs) {
+        for (const auto& e : exprs) {
+            if (e && !core::IsGuaranteedNonThrowingExpr(e.get(), true, false)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            if (list_may_throw(static_cast<const LogicalGet*>(op)->filters)) return true;
+            break;
+        case LogicalOperatorType::LOGICAL_FILTER:
+            if (list_may_throw(static_cast<const LogicalFilter*>(op)->expressions)) return true;
+            break;
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            if (list_may_throw(static_cast<const LogicalProjection*>(op)->expressions)) return true;
+            break;
+        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+            const auto* agg = static_cast<const LogicalAggregate*>(op);
+            if (list_may_throw(agg->groups) || list_may_throw(agg->expressions)) return true;
+            break;
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (j->join_type == JOIN_SINGLE || list_may_throw(j->conditions)) return true;
+            break;
+        }
+        default:
+            break;
+    }
+    for (const auto& ch : op->children) {
+        if (SubtreeMayThrowInCrossProduct(ch.get())) return true;
+    }
+    return false;
+}
+
 bool IsReorderableJoinNode(LogicalOperator* op) {
     if (!op) {
         return false;
     }
     if (op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+        if (op->children.size() == 2 && op->children[0] && op->children[1]) {
+            if (IsOnetimeGateChild(op->children[0].get()) ||
+                IsOnetimeGateChild(op->children[1].get())) {
+                return false;
+            }
+            const bool c0_empty = (op->children[0]->estimated_cardinality == 0);
+            const bool c1_empty = (op->children[1]->estimated_cardinality == 0);
+            if ((c0_empty && SubtreeMayThrowInCrossProduct(op->children[1].get())) ||
+                (c1_empty && SubtreeMayThrowInCrossProduct(op->children[0].get()))) {
+                return false;
+            }
+        }
         return true;
     }
     if (op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {

@@ -805,5 +805,53 @@ class TestIssueReporter(unittest.TestCase):
             self.assertIn("SELECT 1 FROM rq.chunk_2048", by_fp["aaaa1111bbbb"]["body"])
 
 
+class TestNonUtf8AndBoundedLogTail(unittest.TestCase):
+    def test_bounded_read_log_tail_handles_large_and_non_utf8_logs(self) -> None:
+        from tests.release_qualification.common import DisposablePGCluster
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "postgres.log"
+            prefix = (b"line_prefix_0123456789\n" * 20000) + b"bad_bytes:\xff\xfe\x80\n"
+            tail_lines = "\n".join(f"tail_line_{i}" for i in range(10)).encode("utf-8") + b"\n"
+            log_path.write_bytes(prefix + tail_lines)
+
+            cluster = DisposablePGCluster.__new__(DisposablePGCluster)
+            cluster.log_file = log_path
+            tail = cluster.read_log_tail(lines=12, max_bytes=8192)
+            self.assertIn("tail_line_0", tail)
+            self.assertIn("tail_line_9", tail)
+            self.assertIn("bad_bytes:", tail)
+
+    def test_psql_session_decodes_non_utf8_stdout_without_crashing(self) -> None:
+        from unittest import mock
+        from tests.release_qualification.common import FIELD_SEP, ROW_SEP
+        from tests.release_qualification.sqlsmith_diff import PsqlSession
+
+        class DummyCluster:
+            shared_preload = True
+            yaap_lib = Path("/tmp/fake_yaap.dylib")
+
+            @staticmethod
+            def psql_base_cmd(user: str = "yaap_fuzz") -> list[str]:
+                return ["psql", "-U", user]
+
+        raw_stdout = (
+            b"__YAAP_SQLSMITH_BEGIN__\n"
+            + b"ascii"
+            + FIELD_SEP.encode("utf-8")
+            + b"\x80\xffraw_bytea"
+            + ROW_SEP.encode("utf-8")
+            + b"\n__YAAP_SQLSMITH_END__\n"
+        )
+        completed = mock.Mock(returncode=0, stdout=raw_stdout, stderr=b"")
+        sess = PsqlSession(DummyCluster(), {"pg_yaap.enabled": "off"})  # type: ignore[arg-type]
+        with mock.patch("subprocess.run", return_value=completed):
+            res = sess.execute("SELECT 'x'::bytea")
+        self.assertTrue(res.ok)
+        self.assertEqual(len(res.rows), 1)
+        self.assertEqual(res.rows[0][0], "ascii")
+        self.assertIn("\\x80\\xffraw_bytea", res.rows[0][1] or "")
+
+
 if __name__ == "__main__":
     unittest.main()

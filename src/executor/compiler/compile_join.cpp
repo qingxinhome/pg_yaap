@@ -326,6 +326,10 @@ TryCompileRangeJoinNode(const std::vector<Expression *> &residuals,
                         std::vector<yaap::PhysicalOperator::OutputColumn> &output_bindings,
                         uint32_t probe_pid,
                         uint32_t build_pid,
+                        bool gate_probe_on_empty_build,
+                        bool gate_probe_subpipelines,
+                        uint32_t probe_first_pid,
+                        uint32_t probe_end_pid,
                         uint32_t max_rows,
                         LoweringContext &lctx,
                         CompiledStream &out)
@@ -540,6 +544,24 @@ TryCompileRangeJoinNode(const std::vector<Expression *> &residuals,
 
 	lctx.builder->SetSinkPrebuilt(build_pid, rj_desc);
 	lctx.builder->AddDependency(probe_pid, build_pid);
+	if (gate_probe_on_empty_build)
+	{
+		for (uint32_t mpid : lctx.builder->MetaPipelineMembers(probe_pid))
+		{
+			if (mpid != build_pid)
+				lctx.builder->AddGateChannel(mpid, rj_ch_id);
+		}
+		if (gate_probe_subpipelines)
+		{
+			for (uint32_t gpid = probe_first_pid; gpid < probe_end_pid; ++gpid)
+			{
+				if (gpid == build_pid || lctx.builder->DependsOnMeta(build_pid, gpid))
+					continue;
+				lctx.builder->AddDependency(gpid, build_pid);
+				lctx.builder->AddGateChannel(gpid, rj_ch_id);
+			}
+		}
+	}
 	lctx.builder->AppendMidOpPrebuilt(probe_pid, rj_desc);
 
 	if (pg_yaap_trace_hooks)
@@ -638,10 +660,16 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		left_end_pid = lctx.builder->NumPipelines();
 		const bool need_delim_spool = join.delim_join &&
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
+		const bool need_outer_empty_gate_spool =
+			!need_delim_spool &&
+			!right_outer_join && !full_outer_join && !right_output_semi_or_anti &&
+			(semi_or_anti_join || mark_join || single_join) &&
+			!IsPhysicalSubtreeNonThrowing(*join.children[1]);
+		const bool need_left_spool = need_delim_spool || need_outer_empty_gate_spool;
 		uint32_t delim_producer_pid = kInvalidDraftPipeline;
 		yaap::core::RelOffset delim_layout_off{};
 		pipeline::SharedChannelId delim_channel_id = pipeline::kInvalidRuntimeId;
-		if (need_delim_spool)
+		if (need_left_spool)
 		{
 			TupleDataLayoutSpec layout{};
 			if (!BuildHashGroupLayout(left_out.cols, left_out.cols, left_out.schema, {}, {}, {}, layout))
@@ -671,7 +699,7 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			left_out.pipeline_id = lctx.builder->EmitSourcePrebuilt(mat_src);
 			lctx.builder->AddDependency(left_out.pipeline_id, delim_producer_pid);
 		}
-		has_delim_correlation = need_delim_spool || join.delim_join ||
+		has_delim_correlation = need_left_spool || join.delim_join ||
 			HasDelimScanForOuter(join.children[1].get(), join.children[0].get());
 		ScopedDelimScope context(lctx, need_delim_spool ? join.children[0].get() : nullptr,
 								 &left_out, delim_producer_pid, delim_layout_off, delim_channel_id);
@@ -679,6 +707,18 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		if (!CompileOptimizerNode(*join.children[1], lctx, right_out) || !right_out.valid())
 			return false;
 		right_end_pid = lctx.builder->NumPipelines();
+		if (need_left_spool && !right_outer_join && !full_outer_join && !right_output_semi_or_anti)
+		{
+			lctx.builder->AddGateChannel(left_out.pipeline_id, delim_channel_id);
+			for (uint32_t rpid = right_first_pid; rpid < right_end_pid; ++rpid)
+			{
+				if (rpid == delim_producer_pid ||
+					lctx.builder->DependsOnMeta(delim_producer_pid, rpid))
+					continue;
+				lctx.builder->AddDependency(rpid, delim_producer_pid);
+				lctx.builder->AddGateChannel(rpid, delim_channel_id);
+			}
+		}
 		return true;
 	};
 
@@ -1078,12 +1118,24 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	{
 		const uint32_t rj_probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
 		const uint32_t rj_build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
+		const bool rj_gate_probe = !has_delim_correlation &&
+			probe_source_op != nullptr &&
+			IsPhysicalSubtreeNonThrowing(*probe_source_op);
+		const bool rj_gate_subpipes = rj_gate_probe &&
+			build_source_op != nullptr &&
+			(build_source_op->estimated_cardinality <= 1 ||
+			 IsPhysicalDummyRootedGate(*build_source_op) ||
+			 HasPhysicalCrossProduct(*probe_source_op));
+		const uint32_t rj_probe_first_pid = swap_sides ? right_first_pid : left_first_pid;
+		const uint32_t rj_probe_end_pid = swap_sides ? right_end_pid : left_end_pid;
 		if (TryCompileRangeJoinNode(residuals,
 		                            probe_outputs, probe_cols, probe_schema,
 		                            build_outputs, build_cols, build_schema,
 		                            requested_output_cols, output_mappings,
 		                            output_schema, output_bindings,
 		                            rj_probe_pid, rj_build_pid,
+		                            rj_gate_probe, rj_gate_subpipes,
+		                            rj_probe_first_pid, rj_probe_end_pid,
 		                            EstimateHashJoinBuildRows(swap_sides ? left_rows : right_rows),
 		                            lctx, out))
 		{
@@ -1298,11 +1350,22 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 				continue;
 			const PhysicalOperator *opt_cur = probe_source_op;
 			ColumnRef key_ref = probe_keys[key_idx];
-			while (opt_cur != nullptr)
+			bool scan_path_may_throw = false;
+			while (opt_cur != nullptr && !scan_path_may_throw)
 			{
 				if (opt_cur->type == PhysicalOperatorType::TABLE_SCAN)
 				{
 					const auto *opt_scan = static_cast<const PhysicalTableScan *>(opt_cur);
+					for (const Expression *fe : opt_scan->filters)
+					{
+						if (!yaap::core::IsGuaranteedNonThrowingExpr(fe, true, false))
+						{
+							scan_path_may_throw = true;
+							break;
+						}
+					}
+					if (scan_path_may_throw)
+						break;
 					const bool is_bmp_src = (probe_pipe.source.kind == pipeline::OpKind::BITMAP_HEAP_SCAN);
 					const bool is_idx_src = (probe_pipe.source.kind == pipeline::OpKind::INDEX_SCAN);
 					const Oid src_relid = is_bmp_src
@@ -1354,12 +1417,32 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 				}
 				if (opt_cur->type == PhysicalOperatorType::FILTER && opt_cur->children.size() == 1)
 				{
+					for (const Expression *fe : static_cast<const PhysicalFilter *>(opt_cur)->expressions)
+					{
+						if (!yaap::core::IsGuaranteedNonThrowingExpr(fe, true, false))
+						{
+							scan_path_may_throw = true;
+							break;
+						}
+					}
+					if (scan_path_may_throw)
+						break;
 					opt_cur = opt_cur->children[0].get();
 					continue;
 				}
 				if (opt_cur->type == PhysicalOperatorType::PROJECTION && opt_cur->children.size() == 1)
 				{
 					const auto *opt_proj = static_cast<const PhysicalProjection *>(opt_cur);
+					for (const Expression *pe : opt_proj->select_list)
+					{
+						if (!yaap::core::IsGuaranteedNonThrowingExpr(pe, true, false))
+						{
+							scan_path_may_throw = true;
+							break;
+						}
+					}
+					if (scan_path_may_throw)
+						break;
 					bool remapped = false;
 					for (size_t pi = 0; pi < opt_proj->outputs.size() && pi < opt_proj->select_list.size(); ++pi)
 					{
@@ -1527,6 +1610,43 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 	if (op.type == yaap::PhysicalOperatorType::HASH_JOIN &&
 	    static_cast<const PhysicalHashJoin &>(op).join_type == yaap::JOIN_SINGLE)
 		return false;
+	if (op.type == yaap::PhysicalOperatorType::WINDOW)
+	{
+		for (const auto &we : static_cast<const PhysicalWindow &>(op).window_exprs)
+		{
+			if (we.kind == yaap::WindowFunctionKind::NTILE ||
+			    we.kind == yaap::WindowFunctionKind::NTH_VALUE ||
+			    we.kind == yaap::WindowFunctionKind::SUM ||
+			    we.kind == yaap::WindowFunctionKind::AVG)
+				return false;
+			if (we.frame_mode == yaap::WindowFrameMode::RANGE &&
+			    (we.frame_start == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+			     we.frame_start == yaap::WindowFrameBound::OFFSET_FOLLOWING ||
+			     we.frame_end == yaap::WindowFrameBound::OFFSET_PRECEDING ||
+			     we.frame_end == yaap::WindowFrameBound::OFFSET_FOLLOWING))
+				return false;
+		}
+	}
+	if (op.type == yaap::PhysicalOperatorType::LIMIT)
+	{
+		const auto &lim = static_cast<const PhysicalLimit &>(op);
+		auto is_nonneg_limit_arg = [](const Expression *e) -> bool {
+			if (e == nullptr)
+				return true;
+			if (e->type != ExpressionType::BOUND_CONSTANT)
+				return false;
+			const auto *c = static_cast<const BoundConstantExpression *>(e);
+			if (c->IsNull())
+				return true;
+			if (c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
+				return false;
+			if (c->val.HasInt64())
+				return c->val.GetInt64() >= 0;
+			return false;
+		};
+		if (!is_nonneg_limit_arg(lim.limit_count) || !is_nonneg_limit_arg(lim.limit_offset))
+			return false;
+	}
 	for (const auto &e : op.expression_storage)
 	{
 		if (!yaap::core::IsGuaranteedNonThrowingExpr(e.get(), true, false))
@@ -1538,6 +1658,15 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 			return false;
 	}
 	return true;
+}
+
+static bool
+IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept
+{
+	if (op.type != yaap::PhysicalOperatorType::PROJECTION)
+		return false;
+	const auto &proj = static_cast<const PhysicalProjection &>(op);
+	return proj.output_names.size() == 1 && proj.output_names[0] == "__yaap_onetime_gate";
 }
 
 bool
@@ -1553,15 +1682,25 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 		return false;
 	}
 
-	const bool left_is_gate = IsPhysicalDummyRootedGate(*join.children[0]);
-	const bool right_is_gate = IsPhysicalDummyRootedGate(*join.children[1]);
+	const bool left_is_onetime = IsPhysicalExplicitOnetimeGate(*join.children[0]);
+	const bool right_is_onetime = IsPhysicalExplicitOnetimeGate(*join.children[1]);
+	const bool left_is_gate = left_is_onetime || IsPhysicalDummyRootedGate(*join.children[0]);
+	const bool right_is_gate = right_is_onetime || IsPhysicalDummyRootedGate(*join.children[1]);
 	const bool left_non_throwing = IsPhysicalSubtreeNonThrowing(*join.children[0]);
 	const bool right_non_throwing = IsPhysicalSubtreeNonThrowing(*join.children[1]);
 	const size_t left_est = join.children[0]->estimated_cardinality;
 	const size_t right_est = join.children[1]->estimated_cardinality;
 
 	bool swap_sides = false;
-	if (right_is_gate && !left_is_gate)
+	if (right_is_onetime && !left_is_onetime)
+	{
+		swap_sides = false;
+	}
+	else if (left_is_onetime && !right_is_onetime)
+	{
+		swap_sides = true;
+	}
+	else if (right_is_gate && !left_is_gate)
 	{
 		swap_sides = false;
 	}
@@ -1571,10 +1710,25 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	}
 	else if (!left_non_throwing || !right_non_throwing)
 	{
-		/* Preserve Nested-Loop left-to-right driving order when either branch
-		 * can raise data/catalog/cardinality errors, unless the left branch is
-		 * large and non-throwing while the right branch is tiny and non-throwing. */
-		swap_sides = (left_est <= 4096u || left_est <= right_est || !left_non_throwing);
+		if (left_non_throwing && !right_non_throwing)
+		{
+			/* A runtime-empty safe `left` branch must gate a throwing `right`
+			 * branch regardless of `left_est`. */
+			swap_sides = true;
+		}
+		else if (!left_non_throwing && right_non_throwing)
+		{
+			/* When `right` is non-throwing and smaller than `left`, building on
+			 * `right` (`swap_sides = false`) avoids materializing a huge `left`
+			 * while still executing `left` unconditionally because `AddGateChannel`
+			 * is skipped when `!swap_sides && !build_is_gate && !probe_non_throwing`. */
+			swap_sides = (left_est <= 4096u || left_est <= right_est);
+		}
+		else
+		{
+			/* Both sides may throw: preserve Nested-Loop left-to-right order. */
+			swap_sides = true;
+		}
 	}
 	else
 	{
