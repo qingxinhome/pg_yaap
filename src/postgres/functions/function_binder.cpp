@@ -285,7 +285,23 @@ TryReduceDateTimestampConstCmp(Oid func_oid,
 	}
 
 	const auto *ts_const = static_cast<const yaap::BoundConstantExpression *>(children[ts_idx].get());
-	if (ts_const->IsNull() || IsParamPlaceholder(ts_const) || !ts_const->val.HasInt64())
+	if (IsParamPlaceholder(ts_const))
+		return nullptr;
+	if (ts_const->IsNull())
+	{
+		std::vector<std::unique_ptr<yaap::Expression>> cmp_args;
+		cmp_args.reserve(2);
+		cmp_args.push_back(std::move(children[date_idx]));
+		cmp_args.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			yaap::core::Value::Null(LogicalType::Date())));
+		return MakeNativeCall(
+			CmpKindSymbol(cmp_kind),
+			NativeKernelId::kCmpI32,
+			std::move(cmp_args),
+			LogicalType::Boolean(),
+			KernelBindData::Cmp(cmp_kind));
+	}
+	if (!ts_const->val.HasInt64())
 		return nullptr;
 
 	const int64_t ts = ts_const->val.GetInt64();
@@ -1474,6 +1490,39 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 		{
 			throw yaap::UnsupportedQueryException(
 				"Unsupported query shape: unbounded super-exponential NUMERIC function '" + fname + "'");
+		}
+		if (fname == "power" || fname == "pow")
+		{
+			auto unwrap_lossless_const = [](const yaap::Expression *e) -> const yaap::BoundConstantExpression * {
+				while (e && e->type == yaap::ExpressionType::BOUND_CAST)
+				{
+					const auto &cast = static_cast<const yaap::BoundCastExpression &>(*e);
+					if (cast.bound_fn.IsNative() &&
+						(cast.bound_fn.native_kernel_id == NativeKernelId::kCastReinterpret ||
+						 (cast.bound_fn.native_kernel_id == NativeKernelId::kCastIntToInt &&
+						  cast.child &&
+						  cast.child->return_type.StoragePhysicalType() <= cast.return_type.StoragePhysicalType())))
+					{
+						e = cast.child.get();
+					}
+					else
+					{
+						break;
+					}
+				}
+				return (e && e->type == yaap::ExpressionType::BOUND_CONSTANT)
+					? static_cast<const yaap::BoundConstantExpression *>(e)
+					: nullptr;
+			};
+			for (const auto &ch : children)
+			{
+				const auto *cc = unwrap_lossless_const(ch.get());
+				if (!cc || IsParamPlaceholder(cc))
+				{
+					throw yaap::UnsupportedQueryException(
+						"Unsupported query shape: non-constant NUMERIC '" + fname + "' may exceed 128-bit precision/scale");
+				}
+			}
 		}
 		if (fname == "sign" ||
 			fname == "scale" || fname == "min_scale" ||

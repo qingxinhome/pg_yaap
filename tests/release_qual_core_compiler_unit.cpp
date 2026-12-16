@@ -3960,6 +3960,180 @@ TestSqlsmithRun49517828515Remediation()
 	}
 }
 
+static void
+TestSqlsmithRun49589314924Remediation()
+{
+	const auto &freg = FunctionRegistry::Instance();
+
+	/* 1. CASE WHEN <non-const> THEN NULL ELSE NULL END folds to runtime_derived NULL
+	 *    so an outer strict comparison does NOT erase a throwing sibling (#86, #94). */
+	{
+		auto case_null = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Integer());
+		case_null->case_checks.push_back(yaap::CaseCheck{
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"t", "b", LogicalType::Boolean()),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer()))});
+		case_null->else_expr =
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Integer()));
+
+		auto div_zero = std::make_unique<yaap::BoundFunctionExpression>("/");
+		div_zero->return_type = LogicalType::Integer();
+		div_zero->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		div_zero->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+		div_zero->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
+
+		std::unique_ptr<yaap::Expression> cmp =
+			yaap::MakeBoundComparison("<=", std::move(div_zero), std::move(case_null));
+		yaap::FoldConstantNullExpr(cmp, /*in_filter_truth_context=*/true);
+		assert(cmp != nullptr && cmp->type == yaap::ExpressionType::BOUND_FUNCTION);
+		const auto *cmp_fn = static_cast<const yaap::BoundFunctionExpression *>(cmp.get());
+		assert(cmp_fn->children.size() == 2);
+		assert(cmp_fn->children[1]->type == yaap::ExpressionType::BOUND_CONSTANT);
+		const auto *rhs_const = static_cast<const yaap::BoundConstantExpression *>(cmp_fn->children[1].get());
+		assert(rhs_const->IsNull() && rhs_const->runtime_derived);
+	}
+
+	/* 2. Native self-inequality (c0 < c0) folds to Boolean(false) in filter truth context
+	 *    ONLY when return types ExactEquals (preserving distinct collations), and drives
+	 *    LogicalGet estimated_cardinality to 0 even under catalog stats (#85 + Review P2-4). */
+	{
+		struct Catalog60Stats final : yaap::StatsProvider {
+			bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out) const override
+			{
+				out.cardinality = 60;
+				out.stats_initialized = true;
+				out.table_name = get.table_name;
+				for (size_t i = 0; i < get.output_names.size(); ++i)
+				{
+					yaap::ColumnStats cs{};
+					cs.binding = yaap::ColumnBinding{get.table_index, yaap::ProjectionIndex{i}};
+					cs.base_cardinality = 60;
+					cs.base_table_index = get.table_index.index;
+					cs.has_stats = true;
+					cs.has_catalog_stats = true;
+					cs.distinct.distinct_count = 60;
+					cs.base_distinct_count = 60;
+					out.column_distinct_count.push_back(cs.distinct);
+					out.column_names.push_back(get.output_names[i]);
+					out.column_stats[yaap::MakeColumnBindingKey(cs.binding)] = cs;
+				}
+				return true;
+			}
+			double EstimateComparisonSelectivity(
+				const yaap::ColumnStats &, const yaap::BoundConstantExpression *, const std::string &) const override
+			{
+				return 0.2;
+			}
+			double EstimateCombinedSelectivity(
+				const yaap::ColumnStats &, const std::vector<yaap::ColumnFilterConstraint> &) const override
+			{
+				return -1.0;
+			}
+		};
+
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9901u, "wide_t");
+		g->output_names = {"c22"};
+		g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		g->projected_columns = {yaap::ProjectionIndex{0}};
+
+		auto self_lt = yaap::MakeBoundComparison(
+			"<",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"wide_t", "c22", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"wide_t", "c22", LogicalType::Integer()));
+		auto flt = std::make_unique<yaap::LogicalFilter>();
+		flt->expressions.push_back(std::move(self_lt));
+		flt->children.push_back(std::move(g));
+
+		Catalog60Stats stats;
+		yaap::LogicalOptimizer opt(&stats);
+		auto out = opt.Optimize(std::move(flt));
+		assert(out != nullptr);
+		assert(out->estimated_cardinality == 0);
+
+		/* Distinct collation tags on the same column binding must NOT self-fold. */
+		LogicalType coll_a = LogicalType::Varchar();
+		coll_a.collation_tag = 100u;
+		LogicalType coll_b = LogicalType::Varchar();
+		coll_b.collation_tag = 200u;
+		std::unique_ptr<yaap::Expression> cross_coll = yaap::MakeBoundComparison(
+			"<",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"t", "s", coll_a),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"t", "s", coll_b));
+		yaap::FoldConstantNullExpr(cross_coll, /*in_filter_truth_context=*/true);
+		assert(cross_coll != nullptr && cross_coll->type == yaap::ExpressionType::BOUND_FUNCTION);
+	}
+
+	/* 3. FilterPushdown over JOIN_SINGLE with a non-throwing guard above JOIN_SINGLE
+	 *    must NOT push a throwing base-table filter below JOIN_SINGLE ahead of the guard
+	 *    (882b36e90e7d). */
+	{
+		auto base_get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9902u, "region");
+		base_get->estimated_cardinality = 5;
+		base_get->output_names = {"r_key"};
+		base_get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		base_get->projected_columns = {yaap::ProjectionIndex{0}};
+
+		auto dummy = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{2});
+		dummy->estimated_cardinality = 1;
+		auto sq_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{3});
+		sq_proj->estimated_cardinality = 1;
+		sq_proj->output_names = {"bit_xor"};
+		sq_proj->expressions.push_back(
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(99, "99")));
+		sq_proj->children.push_back(std::move(dummy));
+
+		auto single = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_SINGLE);
+		single->estimated_cardinality = 5;
+		single->children.push_back(std::move(base_get));
+		single->children.push_back(std::move(sq_proj));
+
+		auto safe_guard = yaap::MakeBoundComparison(
+			"<",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{3}, yaap::ProjectionIndex{0}},
+				"sq", "bit_xor", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"region", "r_key", LogicalType::Integer()));
+
+		auto div_throw = std::make_unique<yaap::BoundFunctionExpression>("/");
+		div_throw->return_type = LogicalType::Integer();
+		div_throw->bound_fn = freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer());
+		div_throw->children.push_back(std::make_unique<yaap::BoundConstantExpression>(Value::Integer(1, "1")));
+		div_throw->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+			"region", "r_key", LogicalType::Integer()));
+		auto throwing_left = yaap::MakeBoundComparison(
+			">", std::move(div_throw),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
+
+		auto top_flt = std::make_unique<yaap::LogicalFilter>();
+		top_flt->expressions.push_back(std::move(safe_guard));
+		top_flt->expressions.push_back(std::move(throwing_left));
+		top_flt->children.push_back(std::move(single));
+
+		yaap::FilterPushdown fp;
+		auto out = fp.Optimize(std::move(top_flt));
+		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_FILTER);
+		const auto *kept_flt = static_cast<const yaap::LogicalFilter *>(out.get());
+		assert(kept_flt->expressions.size() == 2);
+		assert(yaap::core::IsGuaranteedNonThrowingExpr(kept_flt->expressions[0].get(), false, false));
+	}
+}
+
 }  // namespace
 
 int
@@ -3977,6 +4151,7 @@ main()
 	TestSqlsmithRun49334757102Remediation();
 	TestConstantOrderPruningAndDistinctProp();
 	TestSqlsmithRun49517828515Remediation();
+	TestSqlsmithRun49589314924Remediation();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

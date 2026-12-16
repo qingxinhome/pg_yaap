@@ -1092,7 +1092,10 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	{
 		TupleDataCollectionResetScan(global.build_rows);
 		global.build_rows->finalized = true;
+		pg_write_barrier();
 		global.payload->finalized = true;
+		if (M == 0 && shared_channel() != nullptr)
+			pg_atomic_write_u32(&shared_channel()->short_circuited_empty, 1);
 		return SinkFinalizeType::READY;
 	}
 
@@ -1149,6 +1152,7 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 
 	TupleDataCollectionResetScan(global.build_rows);
 	global.build_rows->finalized = true;
+	pg_write_barrier();
 	global.payload->finalized = true;
 
 	if (pg_yaap_trace_execution_path)
@@ -1158,6 +1162,19 @@ ExecRangeJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		                M,
 		                layout->row_width)));
 	return SinkFinalizeType::READY;
+}
+
+bool
+ExecRangeJoin::IsZeroOutputShortCircuited(ExecCtx &ctx) const
+{
+	if (shared_channel() != nullptr &&
+	    pg_atomic_read_u32(&shared_channel()->short_circuited_empty) != 0)
+		return true;
+	const RangeJoinSharedPayload *p = ResolvePayload(ctx.dsa, shared_payload_dp());
+	if (p == nullptr || !p->finalized)
+		return false;
+	pg_read_barrier();
+	return p->combined_row_count == 0;
 }
 
 std::unique_ptr<OperatorState>

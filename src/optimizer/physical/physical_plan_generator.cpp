@@ -3119,7 +3119,12 @@ std::unique_ptr<PhysicalOperator> PhysicalPlanGenerator::CreatePlan(LogicalCross
     }
     auto left = CreatePlan(*op.children[0]);
     auto right = CreatePlan(*op.children[1]);
-	if (IsScalarPhysicalNode(left.get()) || IsScalarPhysicalNode(right.get())) {
+	auto is_onetime_gate = [](const PhysicalOperator* p) noexcept {
+		return p != nullptr && p->outputs.size() == 1 &&
+		       p->outputs[0].column_name == "__yaap_onetime_gate";
+	};
+	if (!is_onetime_gate(left.get()) && !is_onetime_gate(right.get()) &&
+	    (IsScalarPhysicalNode(left.get()) || IsScalarPhysicalNode(right.get()))) {
 		return MakeInnerJoin(std::move(left), std::move(right), nullptr, EstimateCardinality(op));
 	}
     auto cross_product = std::make_unique<PhysicalCrossProduct>(EstimateCardinality(op));

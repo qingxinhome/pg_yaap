@@ -289,10 +289,18 @@ class DisposablePGCluster:
         )
         return res.returncode == 0
 
-    def read_log_tail(self, lines: int = 120) -> str:
+    def read_log_tail(self, lines: int = 120, max_bytes: int = 262144) -> str:
         if not self.log_file.exists():
             return ""
-        content = self.log_file.read_text(errors="replace").splitlines()
+        try:
+            with self.log_file.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - max(4096, max_bytes)), os.SEEK_SET)
+                raw = fh.read()
+        except OSError:
+            return ""
+        content = raw.decode("utf-8", errors="replace").splitlines()
         return "\n".join(content[-lines:])
 
     def count_temp_files(self) -> int:

@@ -689,6 +689,14 @@ void ForceSubtreeScansEmpty(LogicalOperator* op, bool preserve_limit_barrier = f
     if (!op) {
         return;
     }
+    if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        const auto* proj = static_cast<const LogicalProjection*>(op);
+        if (proj->preserve_throwing_expressions &&
+            proj->output_names.size() == 1 &&
+            proj->output_names[0] == "__yaap_onetime_gate") {
+            return;
+        }
+    }
     op->estimated_cardinality = 0;
     if (op->type == LogicalOperatorType::LOGICAL_GET) {
         auto* get = static_cast<LogicalGet*>(op);
@@ -881,9 +889,12 @@ bool SubtreeIsPullUpEmpty(const LogicalOperator* op) {
     }
     switch (op->type) {
         case LogicalOperatorType::LOGICAL_LIMIT:
-            /* Match PostgreSQL's pull_up_subqueries: a LIMIT/OFFSET subquery is a
-             * pull-up barrier, so outer One-Time Filters and driving outer-join
-             * scans above/beside it still execute before pulling from LIMIT. */
+        case LogicalOperatorType::LOGICAL_WINDOW:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            /* Match PostgreSQL's is_simple_subquery (pull_up_subqueries):
+             * LIMIT/OFFSET, window functions, and DISTINCT subqueries are
+             * pull-up barriers, so outer One-Time Filters and driving outer-join
+             * scans above/beside them still execute first. */
             return false;
         case LogicalOperatorType::LOGICAL_FILTER: {
             const auto* f = static_cast<const LogicalFilter*>(op);
@@ -898,8 +909,6 @@ bool SubtreeIsPullUpEmpty(const LogicalOperator* op) {
             return static_cast<const LogicalValues*>(op)->rows.empty();
         case LogicalOperatorType::LOGICAL_PROJECTION:
         case LogicalOperatorType::LOGICAL_ORDER:
-        case LogicalOperatorType::LOGICAL_DISTINCT:
-        case LogicalOperatorType::LOGICAL_WINDOW:
         case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
             return !op->children.empty() && SubtreeIsPullUpEmpty(op->children[0].get());
         case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
@@ -2068,6 +2077,27 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
         };
         reject_throwing_setop_filters(left_filters);
         reject_throwing_setop_filters(right_filters);
+        if (join->join_type == JOIN_SINGLE && !left_filters.empty() && !keep_filters.empty()) {
+            bool has_non_throwing_keep = false;
+            for (const auto& kf : keep_filters) {
+                if (!ExprMayThrow(kf.get())) {
+                    has_non_throwing_keep = true;
+                    break;
+                }
+            }
+            if (has_non_throwing_keep) {
+                std::vector<std::unique_ptr<Expression>> safe_left;
+                safe_left.reserve(left_filters.size());
+                for (auto& lf : left_filters) {
+                    if (ExprMayThrow(lf.get())) {
+                        keep_filters.push_back(std::move(lf));
+                    } else {
+                        safe_left.push_back(std::move(lf));
+                    }
+                }
+                left_filters = std::move(safe_left);
+            }
+        }
 
         const bool can_push_where_left =
             join->join_type != JOIN_RIGHT && join->join_type != JOIN_FULL;
@@ -2389,11 +2419,23 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 				std::set<size_t> inner_right_tables;
 				CollectOutputTables(inner_op->children[0].get(), inner_left_tables);
 				CollectOutputTables(inner_op->children[1].get(), inner_right_tables);
+				const bool inner_is_plain_inner_join =
+					inner_is_join &&
+					!static_cast<const LogicalComparisonJoin*>(inner_op)->dependent &&
+					!static_cast<const LogicalComparisonJoin*>(inner_op)->null_keys_match &&
+					static_cast<const LogicalComparisonJoin*>(inner_op)->join_type == JOIN_INNER;
 				const bool allow_throwing_on_left =
 					!other_side_can_filter_rows ||
 					inner_is_nongated_cross ||
-					(inner_is_unguarded_delim_join && chain_all_safe);
-				const bool allow_throwing_on_right = !other_side_can_filter_rows;
+					(inner_is_unguarded_delim_join && chain_all_safe) ||
+					(inner_is_plain_inner_join && chain_all_safe &&
+					 !SubtreeIsPullUpEmpty(inner_op->children[1].get()) &&
+					 !IsDummyRootedGateSubtree(inner_op->children[1].get()));
+				const bool allow_throwing_on_right =
+					!other_side_can_filter_rows ||
+					(inner_is_plain_inner_join && chain_all_safe &&
+					 !SubtreeIsPullUpEmpty(inner_op->children[0].get()) &&
+					 !IsDummyRootedGateSubtree(inner_op->children[0].get()));
 				size_t left_matches = 0;
 				size_t right_matches = 0;
 				for (const auto& f : keep_filters) {
@@ -2912,8 +2954,15 @@ void PropagateEmptySubtreesIfSafe(LogicalOperator* op) {
                 op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
                op->children.size() == 2 && op->children[0] && op->children[1]) {
         auto* j = static_cast<LogicalComparisonJoin*>(op);
+        const bool is_correlated_pullup_empty_outer =
+            (op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+             op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+            SubtreeIsPullUpEmpty(j->children[0].get()) &&
+            IsSubplanGuaranteedNonThrowing(j->children[0].get());
         if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI) {
-            const bool c0_auth_empty = is_authoritative_empty_gate(j->children[0].get());
+            const bool c0_auth_empty =
+                is_authoritative_empty_gate(j->children[0].get()) ||
+                is_correlated_pullup_empty_outer;
             const bool c1_auth_empty =
                 !j->dependent && is_authoritative_empty_gate(j->children[1].get());
             if (c0_auth_empty || c1_auth_empty) {
@@ -2927,9 +2976,10 @@ void PropagateEmptySubtreesIfSafe(LogicalOperator* op) {
             }
         } else if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
                    j->join_type == JOIN_SINGLE || j->join_type == JOIN_MARK) {
-            if (is_authoritative_empty_gate(j->children[0].get())) {
+            if (is_authoritative_empty_gate(j->children[0].get()) ||
+                is_correlated_pullup_empty_outer) {
                 ForceSubtreeScansEmpty(j->children[0].get());
-                if (!j->dependent) {
+                if (!j->dependent || is_correlated_pullup_empty_outer) {
                     ForceSubtreeScansEmpty(j->children[1].get());
                 } else {
                     ForceSubtreeScansEmptyIfSafe(j->children[1].get());

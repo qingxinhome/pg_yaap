@@ -880,6 +880,47 @@ class PsycopgSession:
         if self.conn is None or self.conn.closed:
             self.connect()
 
+    def _execute_bytes_fallback(self, stmt: str, timeout_ms: int, t0: float) -> SessionResult:
+        with self.conn.cursor() as cur:
+            psycopg2.extensions.register_type(psycopg2.extensions.BYTES, cur)
+            cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+            cur.execute(stmt)
+            elapsed = (time.monotonic() - t0) * 1000.0
+            if cur.description is not None:
+                oids = tuple(int(d.type_code) for d in cur.description)
+                fetched = cur.fetchmany(MAX_COMPARE_ROWS + 1)
+                truncated = len(fetched) > MAX_COMPARE_ROWS
+                rows = [
+                    tuple(
+                        c.decode("utf-8", errors="backslashreplace")
+                        if isinstance(c, (bytes, bytearray, memoryview))
+                        else c
+                        for c in r
+                    )
+                    for r in fetched[:MAX_COMPARE_ROWS]
+                ]
+                res = SessionResult(
+                    ok=True,
+                    rows=rows,
+                    col_type_oids=oids,
+                    rowcount=cur.rowcount,
+                    command_tag=cur.statusmessage or "",
+                    truncated=truncated,
+                    elapsed_ms=elapsed,
+                )
+            else:
+                res = SessionResult(
+                    ok=True,
+                    rows=[],
+                    col_type_oids=(),
+                    rowcount=cur.rowcount,
+                    command_tag=cur.statusmessage or "",
+                    truncated=False,
+                    elapsed_ms=elapsed,
+                )
+        self.conn.rollback()
+        return res
+
     def execute(self, sql: str, timeout_ms: int = 5000, explain: bool = False) -> SessionResult:
         self._ensure_connected()
         stmt = f"EXPLAIN (COSTS OFF) {sql}" if explain else sql
@@ -915,6 +956,38 @@ class PsycopgSession:
                     )
             self.conn.rollback()
             return res
+        except UnicodeDecodeError:
+            if self.conn is not None and not self.conn.closed:
+                self.conn.rollback()
+            try:
+                return self._execute_bytes_fallback(stmt, timeout_ms, t0)
+            except psycopg2.Error as exc2:
+                elapsed = (time.monotonic() - t0) * 1000.0
+                msg = str(exc2).strip()
+                sqlstate = getattr(exc2, "pgcode", None) or _extract_sqlstate(msg)
+                conn_closed = (self.conn is None) or bool(self.conn.closed)
+                is_interface_error = isinstance(exc2, psycopg2.InterfaceError)
+                crashed, timed_out, admin_terminated = _classify_psycopg_error(
+                    is_interface_error=is_interface_error,
+                    conn_closed=conn_closed,
+                    sqlstate=sqlstate,
+                    msg=msg,
+                )
+                if admin_terminated:
+                    self.close()
+                elif self.conn is not None and not self.conn.closed:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        crashed = True
+                return SessionResult(
+                    ok=False,
+                    sqlstate=sqlstate,
+                    error_msg=msg,
+                    timed_out=timed_out,
+                    crashed=crashed,
+                    elapsed_ms=elapsed,
+                )
         except psycopg2.Error as exc:
             elapsed = (time.monotonic() - t0) * 1000.0
             msg = str(exc).strip()
@@ -1003,35 +1076,42 @@ class PsqlSession:
         try:
             proc = subprocess.run(
                 cmd,
-                input=script,
+                input=script.encode("utf-8", errors="surrogateescape"),
                 capture_output=True,
-                text=True,
                 timeout=(timeout_ms / 1000.0) + 10.0,
             )
         except subprocess.TimeoutExpired as exc:
             elapsed = (time.monotonic() - t0) * 1000.0
+            err_raw = exc.stderr
+            err_txt = (
+                err_raw.decode("utf-8", errors="backslashreplace")
+                if isinstance(err_raw, (bytes, bytearray))
+                else (err_raw or "subprocess timed out")
+            )
             return SessionResult(
                 ok=False,
-                error_msg=(exc.stderr or "subprocess timed out") if isinstance(exc.stderr, str) else "timeout",
+                error_msg=err_txt,
                 timed_out=True,
                 elapsed_ms=elapsed,
             )
 
         elapsed = (time.monotonic() - t0) * 1000.0
-        sqlstate = _extract_sqlstate(proc.stderr)
-        crashed = _looks_like_crash(proc.stderr)
-        timed_out = _is_timeout_error(sqlstate, proc.stderr)
+        stderr_txt = proc.stderr.decode("utf-8", errors="backslashreplace")
+        stdout_txt = proc.stdout.decode("utf-8", errors="backslashreplace")
+        sqlstate = _extract_sqlstate(stderr_txt)
+        crashed = _looks_like_crash(stderr_txt)
+        timed_out = _is_timeout_error(sqlstate, stderr_txt)
         if proc.returncode != 0:
             return SessionResult(
                 ok=False,
                 sqlstate=sqlstate,
-                error_msg=proc.stderr.strip(),
+                error_msg=stderr_txt.strip(),
                 timed_out=timed_out,
                 crashed=crashed,
                 elapsed_ms=elapsed,
             )
 
-        payload = proc.stdout
+        payload = stdout_txt
         b_idx = payload.find(marker_begin + "\n")
         if b_idx != -1:
             payload = payload[b_idx + len(marker_begin) + 1 :]
@@ -2481,23 +2561,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                 harness.minimize_bugs(top_k=args.minimize_top_k)
         finally:
             harness.close()
-
-        elapsed_s = time.monotonic() - t_start
-        meta = {
-            "shard": args.shard,
-            "seed": args.seed,
-            "git_commit": git_commit_sha(repo_root),
-            "pg_version": pg_ver,
-            "yaap_lib": str(yaap_lib),
-            "driver": "psycopg2" if HAS_PSYCOPG2 else "psql",
-            "sqlreduce_available": HAS_SQLREDUCE,
-            "exclude_catalog": args.exclude_catalog,
-            "duration_budget_seconds": args.duration_seconds,
-            "elapsed_seconds": round(elapsed_s, 2),
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-            "gucs": yaap_gucs,
-        }
-        report_path = write_sqlsmith_artifacts(out_dir, harness, meta)
+            elapsed_s = time.monotonic() - t_start
+            meta = {
+                "shard": args.shard,
+                "seed": args.seed,
+                "git_commit": git_commit_sha(repo_root),
+                "pg_version": pg_ver,
+                "yaap_lib": str(yaap_lib),
+                "driver": "psycopg2" if HAS_PSYCOPG2 else "psql",
+                "sqlreduce_available": HAS_SQLREDUCE,
+                "exclude_catalog": args.exclude_catalog,
+                "duration_budget_seconds": args.duration_seconds,
+                "elapsed_seconds": round(elapsed_s, 2),
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "gucs": yaap_gucs,
+            }
+            report_path = write_sqlsmith_artifacts(out_dir, harness, meta)
 
     print(
         f"[sqlsmith-diff] Done shard={args.shard}: total={harness.stats['total_queries']} "

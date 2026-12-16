@@ -3749,9 +3749,204 @@ def main():
         test_sqlsmith_run_49334757102_fixes()
         test_pr81_review_fixes()
         test_sqlsmith_run_49517828515_fixes()
+        test_sqlsmith_run_49589314924_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
+
+
+def test_sqlsmith_run_49589314924_fixes():
+    """Regression coverage for Nightly SQLsmith run 49589314924 & post-review fixes."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE r49589_nn (
+  id int PRIMARY KEY,
+  dt date NOT NULL,
+  b bool NOT NULL,
+  s text NOT NULL,
+  i4 int NOT NULL,
+  d38 numeric(38, 10) NOT NULL
+);
+INSERT INTO r49589_nn VALUES
+  (1, '2026-03-15', true,  'bad_flags', 300, 999999999999999999999999.1234567890),
+  (2, '2026-03-16', false, 'also_bad',  400, 888888888888888888888888.1234567890);
+CREATE TABLE r49589_one (val int NOT NULL, label text NOT NULL);
+INSERT INTO r49589_one VALUES (999, 'nonexistent_rel_49589');
+CREATE TABLE r49589_wide (id int PRIMARY KEY, c15 numeric, c16 numeric);
+INSERT INTO r49589_wide VALUES (1, 120.5, 10.0), (2, 3.0, 1.0);
+CREATE TABLE r49589_big_empty (id int NOT NULL);
+INSERT INTO r49589_big_empty SELECT g FROM generate_series(1, 6000) g;
+ANALYZE r49589_nn;
+ANALYZE r49589_one;
+ANALYZE r49589_wide;
+ANALYZE r49589_big_empty;
+DELETE FROM r49589_big_empty;
+""")
+
+    # 1. DATE op NULL::TIMESTAMP lowered to native comparison (#91) & NOT NULL column IS NULL fold (#88).
+    assert_parity(
+        'r49589_date_cmp_null_timestamp',
+        'SELECT id FROM r49589_nn '
+        'WHERE (SELECT max(dt) FROM r49589_nn) <> CAST(NULL AS timestamp) OR id = 1 '
+        'ORDER BY id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    unpriv_role = f'yaap_r49589_unpriv_{os.getpid()}'
+    try:
+        checked_sql(f"""
+DROP ROLE IF EXISTS {unpriv_role};
+CREATE ROLE {unpriv_role} NOLOGIN;
+GRANT USAGE ON SCHEMA {SCHEMA} TO {unpriv_role};
+GRANT SELECT ON {SCHEMA}.r49589_nn, {SCHEMA}.r49589_one, {SCHEMA}.r49589_wide TO {unpriv_role};
+""")
+        assert_parity(
+            'r49589_not_null_col_is_null_prunes_revoked_fn',
+            'SELECT NULL AS c0 FROM r49589_nn '
+            'WHERE id IS NULL AND pg_catalog.pg_replication_origin_oid((SELECT NULL)) IS NULL;',
+            expect_yaap=True,
+            extra_setup=f'SET ROLE {unpriv_role};\n',
+            workers_list=(1, 2),
+        )
+    finally:
+        run_sql(f'DROP ROLE IF EXISTS {unpriv_role};\n')
+
+    # 2. CASE WHEN <non-const> THEN NULL ELSE NULL END preserves throwing sibling (#86, #94),
+    #    NULL AND throwing_expr preserves error in CASE WHEN, JRF does not mask throwing probe scan filter,
+    #    and Review P2-4 prosupport inside subquery under NOT NULL contradiction still raises PG typmod error.
+    for qname, qsql, err_sub, exp_yaap in (
+        (
+            'r49589_case_null_branches_preserve_char_overflow',
+            'SELECT NULL AS c0 FROM r49589_nn '
+            'WHERE pg_catalog."char"(i4) <= CASE WHEN b THEN NULL ELSE NULL END;',
+            '"char" out of range',
+            True,
+        ),
+        (
+            'r49589_case_when_null_and_throwing_range',
+            'SELECT CASE WHEN NULL AND id >= pg_catalog.hash_range(pg_catalog.int8range(NULL, NULL, s)) '
+            '            THEN NULL ELSE NULL END FROM r49589_nn;',
+            'invalid range bound flags',
+            True,
+        ),
+        (
+            'r49589_join_probe_throwing_scan_filter_not_masked_by_runtime_filter',
+            'SELECT NULL AS c0 FROM r49589_nn a '
+            'INNER JOIN r49589_one b ON a.id = b.val '
+            'WHERE pg_catalog.int4range(NULL, NULL, a.s) IS NULL;',
+            'invalid range bound flags',
+            True,
+        ),
+        (
+            'r49589_onetime_gate_multirow_scalar_subq_throws_above_empty_from',
+            'SELECT NULL AS c0 FROM (SELECT min(NULL) OVER () AS c3 WHERE NULL) subq_0 '
+            'WHERE (SELECT id FROM r49589_wide) IS NULL;',
+            'more than one row returned by a subquery used as an expression',
+            True,
+        ),
+        (
+            'r49589_not_null_is_null_preserves_subquery_prosupport_typmod_error',
+            'SELECT NULL AS c0 FROM r49589_nn '
+            'WHERE id IS NULL AND EXISTS ('
+            '  SELECT 1 FROM r49589_one '
+            '  WHERE pg_catalog.interval(make_interval(days => val), 40) IS NOT NULL'
+            ');',
+            'invalid interval typmod',
+            None,
+        ),
+    ):
+        pg_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
+        if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
+            raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
+        assert_error(qname, qsql, err_sub, expect_yaap=exp_yaap, workers_list=(1, 2))
+
+    # 3. False onetime_gate short-circuits throwing FROM subquery (#87),
+    #    EXISTS target-list simplifies unused window + throwing expressions (#93),
+    #    Review P1-2 runtime-empty high-est left CROSS JOIN throwing right short-circuits safely,
+    #    JOIN_SINGLE guard runs before throwing base filter (882b36e90e7d),
+    #    constant NUMERIC pow runs on YAAP (Review P3) while unconstrained non-const NUMERIC pow delegates.
+    assert_parity(
+        'r49589_false_onetime_gate_short_circuits_throwing_from',
+        'SELECT subq_0.c0 FROM ('
+        '  SELECT pg_catalog.daterange(NULL, NULL, s) AS c0 FROM r49589_nn LIMIT ALL'
+        ') subq_0 WHERE NULL < (SELECT NULL);',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_error(
+        'r49589_exists_window_preserves_throwing_regclass_on_nonempty_outer',
+        'SELECT a.id FROM r49589_nn a '
+        'WHERE EXISTS ('
+        '  SELECT pg_catalog.regclass(b.label), min(b.label) OVER (ORDER BY a.id) '
+        '  FROM r49589_one b'
+        ') ORDER BY a.id;',
+        'does not exist',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r49589_exists_window_short_circuits_throwing_regclass_on_empty_outer',
+        'SELECT NULL AS c16 FROM r49589_nn a, LATERAL (SELECT WHERE NULL) subq_0 '
+        'WHERE EXISTS ('
+        '  SELECT pg_catalog.regclass(b.label), min(b.label) OVER (ORDER BY a.id) '
+        '  FROM r49589_one b'
+        ');',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r49589_exists_window_short_circuits_throwing_regclass_on_runtime_empty_outer',
+        'SELECT a.id FROM r49589_big_empty a '
+        'WHERE EXISTS ('
+        '  SELECT pg_catalog.regclass(b.label), min(b.label) OVER (ORDER BY a.id) '
+        '  FROM r49589_one b'
+        ');',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r49589_exists_prunes_unused_nonthrowing_inet_window',
+        'SELECT a.id FROM r49589_nn a '
+        'WHERE EXISTS ('
+        '  SELECT min(CAST(NULL AS inet)) OVER (PARTITION BY a.id ORDER BY b.val) '
+        '  FROM r49589_one b'
+        ') ORDER BY a.id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE r49589_bigger_throw (s text NOT NULL);
+INSERT INTO r49589_bigger_throw SELECT 'bad_flags' FROM generate_series(1, 10000);
+ANALYZE r49589_bigger_throw;
+""")
+    assert_parity(
+        'r49589_runtime_empty_high_est_left_cross_join_throwing_right',
+        'SELECT a.id FROM r49589_big_empty a '
+        'CROSS JOIN (SELECT pg_catalog.int4range(NULL, NULL, s) AS r FROM r49589_bigger_throw LIMIT ALL) b;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r49589_single_join_guard_runs_before_throwing_base_filter',
+        'SELECT a.id FROM r49589_nn a '
+        'WHERE (SELECT max(val) FROM r49589_one) < a.id '
+        '  AND pg_catalog.int4range(NULL, NULL, a.s) IS NULL;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r49589_const_numeric_pow_runs_on_yaap',
+        'SELECT id FROM r49589_wide WHERE c16 > pg_catalog.pow(2::numeric, 3::numeric) ORDER BY id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+    assert_parity(
+        'r49589_unconstrained_numeric_pow_delegates_to_pg',
+        'SELECT id FROM r49589_wide WHERE c16 > pg_catalog.pow(c15, c15) ORDER BY id;',
+        expect_yaap=False,
+        workers_list=(1, 2),
+    )
 
 
 if __name__ == '__main__':

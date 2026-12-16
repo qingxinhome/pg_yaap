@@ -614,7 +614,199 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 return;
             }
             auto &window = static_cast<LogicalWindow &>(op);
-            if (!all_outputs_required && op.children[0]) {
+            auto child_needs_window_pullup_barrier = [](auto &&self, const LogicalOperator *sub) -> bool {
+                if (!sub) return false;
+                auto expr_may_be_static_false = [](auto &&eself, const Expression *e) -> bool {
+                    if (!e) return false;
+                    if (e->type == ExpressionType::BOUND_CONSTANT) {
+                        const auto *c = static_cast<const BoundConstantExpression *>(e);
+                        if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0) {
+                            return false;
+                        }
+                        if (c->IsNull()) return true;
+                        if (c->return_type.id == core::LogicalTypeId::BOOLEAN) {
+                            if (c->val.HasInt64()) return c->val.GetInt64() == 0;
+                            const std::string &t = c->Text();
+                            return t == "false" || t == "FALSE" || t == "f" || t == "0";
+                        }
+                        return false;
+                    }
+                    if (e->type == ExpressionType::BOUND_CONJUNCTION) {
+                        const auto *conj = static_cast<const BoundConjunctionExpression *>(e);
+                        if (conj->conjunction_kind == ConjunctionKind::AND) {
+                            for (const auto &ch : conj->children) {
+                                if (eself(eself, ch.get())) return true;
+                            }
+                        } else if (conj->conjunction_kind == ConjunctionKind::OR && !conj->children.empty()) {
+                            for (const auto &ch : conj->children) {
+                                if (!eself(eself, ch.get())) return false;
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (e->type == ExpressionType::BOUND_FUNCTION) {
+                        const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+                        if (fn->children.size() == 2 && fn->children[0] && fn->children[1]) {
+                            const bool both_const =
+                                fn->children[0]->type == ExpressionType::BOUND_CONSTANT &&
+                                fn->children[1]->type == ExpressionType::BOUND_CONSTANT;
+                            const bool both_same_col =
+                                (fn->function_name == "<" || fn->function_name == ">" ||
+                                 fn->function_name == "<>" || fn->function_name == "!=") &&
+                                fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
+                                fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF &&
+                                static_cast<const BoundColumnRefExpression *>(fn->children[0].get())->binding ==
+                                    static_cast<const BoundColumnRefExpression *>(fn->children[1].get())->binding;
+                            if (both_const || both_same_col) return true;
+                        }
+                    }
+                    return false;
+                };
+                switch (sub->type) {
+                    case LogicalOperatorType::LOGICAL_DUMMY:
+                        return true;
+                    case LogicalOperatorType::LOGICAL_VALUES:
+                        return static_cast<const LogicalValues *>(sub)->rows.empty();
+                    case LogicalOperatorType::LOGICAL_LIMIT:
+                    case LogicalOperatorType::LOGICAL_WINDOW:
+                    case LogicalOperatorType::LOGICAL_DISTINCT:
+                    case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+                    case LogicalOperatorType::LOGICAL_SET_OPERATION:
+                        return false;
+                    case LogicalOperatorType::LOGICAL_FILTER:
+                    case LogicalOperatorType::LOGICAL_GET: {
+                        const auto &exprs = (sub->type == LogicalOperatorType::LOGICAL_FILTER)
+                            ? static_cast<const LogicalFilter *>(sub)->expressions
+                            : static_cast<const LogicalGet *>(sub)->filters;
+                        struct ColIntBounds {
+                            bool has_eq = false;
+                            int64_t eq_val = 0;
+                            bool has_min = false;
+                            int64_t min_incl = 0;
+                            bool has_max = false;
+                            int64_t max_incl = 0;
+                            std::vector<int64_t> ne_vals;
+                        };
+                        struct ColStrBounds {
+                            bool has_eq = false;
+                            std::string eq_val;
+                            std::vector<std::string> ne_vals;
+                        };
+                        std::map<BindingKey, ColIntBounds> int_bounds;
+                        std::map<BindingKey, ColStrBounds> str_bounds;
+                        auto check_contradiction = [&](auto &&cself, const Expression *e) -> bool {
+                            if (!e) return false;
+                            if (expr_may_be_static_false(expr_may_be_static_false, e)) return true;
+                            if (e->type == ExpressionType::BOUND_CONJUNCTION) {
+                                const auto *conj = static_cast<const BoundConjunctionExpression *>(e);
+                                if (conj->conjunction_kind == ConjunctionKind::AND) {
+                                    for (const auto &ch : conj->children) {
+                                        if (cself(cself, ch.get())) return true;
+                                    }
+                                }
+                                return false;
+                            }
+                            if (e->type != ExpressionType::BOUND_FUNCTION) return false;
+                            const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+                            if (fn->children.size() != 2 || !fn->children[0] || !fn->children[1]) return false;
+                            const BoundColumnRefExpression *col = nullptr;
+                            const BoundConstantExpression *con = nullptr;
+                            std::string op = fn->function_name;
+                            if (fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
+                                fn->children[1]->type == ExpressionType::BOUND_CONSTANT) {
+                                col = static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
+                                con = static_cast<const BoundConstantExpression *>(fn->children[1].get());
+                            } else if (fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF &&
+                                       fn->children[0]->type == ExpressionType::BOUND_CONSTANT) {
+                                col = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
+                                con = static_cast<const BoundConstantExpression *>(fn->children[0].get());
+                                if (op == "<") op = ">";
+                                else if (op == "<=") op = ">=";
+                                else if (op == ">") op = "<";
+                                else if (op == ">=") op = "<=";
+                            }
+                            if (!col || !con) return false;
+                            if (!con->IsNull() && con->Text().size() >= 6 &&
+                                con->Text().compare(0, 6, "param$") == 0)
+                                return false;
+                            if (con->IsNull()) {
+                                return op == "=" || op == "<>" || op == "!=" ||
+                                       op == "<" || op == "<=" || op == ">" || op == ">=";
+                            }
+                            const BindingKey key = ToBindingKey(col->binding);
+                            if (col->return_type.IsIntegral() &&
+                                col->return_type.id != core::LogicalTypeId::BOOLEAN &&
+                                con->val.HasInt64()) {
+                                const int64_t cv = con->val.GetInt64();
+                                auto &b = int_bounds[key];
+                                if (op == "=") {
+                                    if (b.has_eq && b.eq_val != cv) return true;
+                                    b.has_eq = true;
+                                    b.eq_val = cv;
+                                } else if (op == "<>" || op == "!=") {
+                                    b.ne_vals.push_back(cv);
+                                } else if (op == "<") {
+                                    if (cv == std::numeric_limits<int64_t>::min()) return true;
+                                    b.max_incl = b.has_max ? std::min(b.max_incl, cv - 1) : (cv - 1);
+                                    b.has_max = true;
+                                } else if (op == "<=") {
+                                    b.max_incl = b.has_max ? std::min(b.max_incl, cv) : cv;
+                                    b.has_max = true;
+                                } else if (op == ">") {
+                                    if (cv == std::numeric_limits<int64_t>::max()) return true;
+                                    b.min_incl = b.has_min ? std::max(b.min_incl, cv + 1) : (cv + 1);
+                                    b.has_min = true;
+                                } else if (op == ">=") {
+                                    b.min_incl = b.has_min ? std::max(b.min_incl, cv) : cv;
+                                    b.has_min = true;
+                                } else {
+                                    return false;
+                                }
+                                if (b.has_min && b.has_max && b.min_incl > b.max_incl) return true;
+                                if (b.has_eq) {
+                                    if ((b.has_min && b.eq_val < b.min_incl) ||
+                                        (b.has_max && b.eq_val > b.max_incl))
+                                        return true;
+                                    for (int64_t nv : b.ne_vals)
+                                        if (nv == b.eq_val) return true;
+                                }
+                                if (b.has_min && b.has_max && b.min_incl == b.max_incl) {
+                                    for (int64_t nv : b.ne_vals)
+                                        if (nv == b.min_incl) return true;
+                                }
+                            } else if (col->return_type.IsStringLike()) {
+                                auto &b = str_bounds[key];
+                                if (op == "=") {
+                                    if (b.has_eq && b.eq_val != con->Text()) return true;
+                                    b.has_eq = true;
+                                    b.eq_val = con->Text();
+                                } else if (op == "<>" || op == "!=") {
+                                    b.ne_vals.push_back(con->Text());
+                                }
+                                if (b.has_eq) {
+                                    for (const auto &nv : b.ne_vals)
+                                        if (nv == b.eq_val) return true;
+                                }
+                            }
+                            return false;
+                        };
+                        for (const auto &e : exprs) {
+                            if (check_contradiction(check_contradiction, e.get())) return true;
+                        }
+                        if (sub->type == LogicalOperatorType::LOGICAL_GET)
+                            return false;
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                for (const auto &ch : sub->children) {
+                    if (self(self, ch.get())) return true;
+                }
+                return false;
+            };
+            if (!all_outputs_required && !allow_unsafe_single_prune && op.children[0]) {
                 bool any_win_output_used = false;
                 for (size_t i = 0; i < window.window_exprs.size(); ++i) {
                     if (ContainsBinding(required, ColumnBinding{window.table_index, ProjectionIndex{i}})) {
@@ -622,7 +814,8 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                         break;
                     }
                 }
-                if (!any_win_output_used) {
+                if (!any_win_output_used &&
+                    !child_needs_window_pullup_barrier(child_needs_window_pullup_barrier, op.children[0].get())) {
                     auto is_safe_expr = [](const Expression *e) {
                         return core::IsGuaranteedNonThrowingExpr(
                             e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);

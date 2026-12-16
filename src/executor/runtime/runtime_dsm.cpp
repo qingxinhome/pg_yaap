@@ -304,7 +304,6 @@ RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
 		return;
 
 	uint32_t empty_retries = 0;
-	bool evicted = false;
 	while (!buffer::YaapBufferTryChargeExternalBytes(budget, bytes))
 	{
 		CHECK_FOR_INTERRUPTS();
@@ -332,7 +331,6 @@ RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
 		}
 		if (freed > 0)
 		{
-			evicted = true;
 			empty_retries = 0;
 			continue;
 		}
@@ -352,8 +350,6 @@ RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
 		pg_usleep(200L);
 		YaapTraceWaitEnd(&backoff_scope);
 	}
-	if (evicted)
-		dsa_trim(ctx.dsa);
 }
 
 void

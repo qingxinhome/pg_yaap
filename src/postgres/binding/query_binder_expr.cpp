@@ -212,7 +212,7 @@ PgNodeIsImmutableConstTree(const ::Node *n,
 		}
 		return true;
 	}
-	if (IsA(n, OpExpr))
+	if (IsA(n, OpExpr) || IsA(n, DistinctExpr))
 	{
 		const auto *oe = reinterpret_cast<const OpExpr *>(n);
 		if (oe->opretset)
@@ -381,7 +381,7 @@ CollectImmutableConstTreeExprNodes(const ::Node *n, std::vector<const ::Node *> 
 			CollectImmutableConstTreeExprNodes(static_cast<const ::Node *>(lfirst(lc)), out, depth + 1);
 		return;
 	}
-	if (IsA(n, OpExpr))
+	if (IsA(n, OpExpr) || IsA(n, DistinctExpr))
 	{
 		out.push_back(n);
 		const auto *oe = reinterpret_cast<const OpExpr *>(n);
@@ -4070,8 +4070,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				sub_q->commandType == CMD_SELECT &&
 				sub_q->setOperations == nullptr &&
 				!sub_q->hasAggs &&
-				sub_q->groupingSets == NIL &&
 				!sub_q->hasWindowFuncs &&
+				sub_q->groupingSets == NIL &&
 				!sub_q->hasTargetSRFs &&
 				!sub_q->hasModifyingCTE &&
 				sub_q->havingQual == nullptr &&
@@ -4119,6 +4119,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 						cloned->targetList = list_make1(te);
 						cloned->groupClause = NIL;
 						cloned->windowClause = NIL;
+						cloned->hasWindowFuncs = false;
 						cloned->distinctClause = NIL;
 						cloned->sortClause = NIL;
 						cloned->hasDistinctOn = false;
