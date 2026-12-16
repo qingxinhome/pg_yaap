@@ -225,6 +225,7 @@ struct ProducedOutput {
 	yaap::ColumnBinding binding;
 	std::string name;
 	std::string semantic_key;
+	std::string raw_semantic_key;
 	std::string table_name;
 	bool has_source_binding = false;
 	bool not_null = false;

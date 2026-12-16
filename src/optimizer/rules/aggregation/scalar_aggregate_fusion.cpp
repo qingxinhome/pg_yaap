@@ -3,7 +3,7 @@
 #include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/rewrite/expression_rewriter.hpp"
-#include "optimizer/rewrite/subtree_rewrite.hpp"
+#include "optimizer/rules/subtree_rewrite.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -18,16 +18,6 @@ namespace yaap {
 
 namespace {
 
-void
-EnsureProjectedColumn(LogicalGet &get, ProjectionIndex col_idx)
-{
-	for (const auto existing : get.projected_columns)
-	{
-		if (existing.index == col_idx.index)
-			return;
-	}
-	get.projected_columns.push_back(col_idx);
-}
 
 bool
 IsFusionSafeNonThrowingExpr(const Expression *expr) noexcept
@@ -567,7 +557,7 @@ BuildFusedScalarAggBranch(std::vector<FuseableScalarAggBranch *> &group,
 	const LogicalGet &tmpl = *group[0]->orig_get;
 	const TableIndex fused_get_tidx{++next_table_index};
 	auto fused_get =
-		std::make_unique<LogicalGet>(fused_get_tidx, tmpl.pg_rtindex, tmpl.relid, tmpl.table_name);
+		std::make_unique<LogicalGet>(fused_get_tidx, tmpl.host_rtindex, tmpl.relid, tmpl.table_name);
 	fused_get->output_names = tmpl.output_names;
 	fused_get->output_types = tmpl.output_types;
 	fused_get->is_partitioned = tmpl.is_partitioned;

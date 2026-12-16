@@ -24,4 +24,8 @@ void SimplifyExistsStyleMarkJoinFilter(std::unique_ptr<LogicalOperator> &join_pl
 
 void SimplifyExistsStyleMarkJoin(std::unique_ptr<LogicalOperator> &plan);
 
+std::unique_ptr<LogicalOperator> NormalizeExistsStyleMarkJoins(
+	std::unique_ptr<LogicalOperator> plan,
+	bool *changed = nullptr);
+
 }  // namespace yaap

@@ -6,4 +6,5 @@ yaap_optimizer_sources += files(
   'expression_rewriter.cpp',
   'filter_rewrite_utils.cpp',
   'mark_join_normalization.cpp',
+  'semi_join_simplification.cpp',
 )

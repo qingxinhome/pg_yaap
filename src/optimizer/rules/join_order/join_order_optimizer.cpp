@@ -484,8 +484,7 @@ JoinOrderOptimizer::Rewrite(std::unique_ptr<LogicalOperator> plan)
 				return nullptr;
 			}
 			RelationStatisticsHelper statistics_helper(stats_provider_);
-			auto left_stats = statistics_helper.Extract(*plan->children[0]);
-			CapDelimGetCardinality(plan->children[1].get(), left_stats.cardinality);
+			statistics_helper.PropagateOuterCardinalityToDelimGets(*plan);
 			plan->children[1] = Rewrite(std::move(plan->children[1]));
 			if (!plan->children[1]) {
 				return nullptr;
@@ -517,8 +516,7 @@ JoinOrderOptimizer::Rewrite(std::unique_ptr<LogicalOperator> plan)
 				return nullptr;
 			}
 			RelationStatisticsHelper statistics_helper(stats_provider_);
-			auto left_stats = statistics_helper.Extract(*plan->children[0]);
-			CapDelimGetCardinality(plan->children[1].get(), left_stats.cardinality);
+			statistics_helper.PropagateOuterCardinalityToDelimGets(*plan);
 			plan->children[1] = Rewrite(std::move(plan->children[1]));
 			if (!plan->children[1]) {
 				return nullptr;
@@ -549,7 +547,7 @@ JoinOrderOptimizer::Rewrite(std::unique_ptr<LogicalOperator> plan)
 	ExtractJoinGraph(std::move(plan), relations, conditions);
 
 	if (OptimizerTraceEnabled()) {
-		OptimizerTraceLog("pg_yaap: join-order extracted relations=" +
+		OptimizerTraceLog("yaap: join-order extracted relations=" +
 						  std::to_string(relations.size()) + " conditions=" +
 						  std::to_string(conditions.size()));
 	}
@@ -809,7 +807,7 @@ JoinOrderOptimizer::Rewrite(std::unique_ptr<LogicalOperator> plan)
 	}
 
 	if (OptimizerTraceEnabled()) {
-		OptimizerTraceLog("pg_yaap: join-order components=" + std::to_string(components.size()));
+		OptimizerTraceLog("yaap: join-order components=" + std::to_string(components.size()));
 	}
 
 	std::vector<std::unique_ptr<LogicalOperator>> component_plans;

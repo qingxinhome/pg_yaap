@@ -13,7 +13,6 @@ namespace yaap {
 
 size_t SaturatingCardinalityAdd(size_t left, size_t right) noexcept;
 size_t SaturatingCardinalityMul(size_t left, size_t right) noexcept;
-void CapDelimGetCardinality(LogicalOperator *plan, size_t upper_bound) noexcept;
 
 struct RelationStats {
 	std::vector<DistinctCount> column_distinct_count;
@@ -60,31 +59,32 @@ public:
 											   size_t left_fallback_card,
 											   size_t right_fallback_card);
 
-	/* Full recursive extraction for ad-hoc subtree queries (JoinOrder, EagerAgg, Decorrelate). */
-	RelationStats Extract(LogicalOperator &op) const;
+	/* Pure read-only recursive extraction for ad-hoc subtree queries. */
+	RelationStats Extract(const LogicalOperator &op) const;
 
-	/* Single-step bottom-up operators for O(N) single-pass CardinalityEstimator. */
-	RelationStats ExtractLeafStats(LogicalOperator &op) const;
-	RelationStats PropagateProjectionStats(LogicalProjection &projection,
+	/* Pure read-only single-step bottom-up operators for O(N) CardinalityEstimator. */
+	RelationStats ExtractLeafStats(const LogicalOperator &op) const;
+	RelationStats PropagateProjectionStats(const LogicalProjection &projection,
 										   const RelationStats &input_stats) const;
-	RelationStats PropagateAggregateStats(LogicalAggregate &aggregate,
+	RelationStats PropagateAggregateStats(const LogicalAggregate &aggregate,
 										  const RelationStats &input_stats,
 										  size_t delim_cap) const;
-	RelationStats PropagateDistinctStats(LogicalDistinct &distinct,
+	RelationStats PropagateDistinctStats(const LogicalDistinct &distinct,
 										 const RelationStats &input_stats) const;
-	RelationStats PropagateFilterStats(LogicalFilter &filter,
+	RelationStats PropagateFilterStats(const LogicalFilter &filter,
 									   const RelationStats &input_stats) const;
-	RelationStats PropagateLimitStats(LogicalLimit &limit,
+	RelationStats PropagateLimitStats(const LogicalLimit &limit,
 									  const RelationStats &input_stats) const;
-	RelationStats PropagateUnaryStats(LogicalOperator &op,
+	RelationStats PropagateUnaryStats(const LogicalOperator &op,
 									  const RelationStats &input_stats) const;
-	RelationStats PropagateJoinStats(LogicalOperator &op,
+	RelationStats PropagateJoinStats(const LogicalOperator &op,
 									 const RelationStats &left_stats,
 									 const RelationStats &right_stats) const;
 
 	size_t EstimateBinaryJoinCardinality(const LogicalOperator &op,
 										 const RelationStats &left_stats,
 										 const RelationStats &right_stats) const;
+	void PropagateOuterCardinalityToDelimGets(LogicalOperator &join_op) const;
 	void RecomputeBinaryOperatorCardinality(LogicalOperator &op,
 											bool cap_delim_rhs = true) const;
 	void RecomputeUnaryOperatorCardinality(LogicalOperator &op) const;
@@ -140,9 +140,9 @@ public:
 	ColumnStats LookupColumnStats(const RelationStats &stats, ColumnBinding binding) const;
 
 private:
-	RelationStats ExtractGetStats(LogicalGet &get) const;
-	RelationStats ExtractDelimGetStats(LogicalDelimGet &delim_get) const;
-	RelationStats ExtractCTERefStats(LogicalCTERef &cte_ref) const;
+	RelationStats ExtractGetStats(const LogicalGet &get) const;
+	RelationStats ExtractDelimGetStats(const LogicalDelimGet &delim_get) const;
+	RelationStats ExtractCTERefStats(const LogicalCTERef &cte_ref) const;
 
 	struct CteStatsEntry {
 		RelationStats stats;

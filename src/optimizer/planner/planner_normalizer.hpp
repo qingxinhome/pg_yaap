@@ -16,7 +16,7 @@ enum class PlannerPass {
 /*
  * Pure Pass Orchestrator for LogicalPlanner normalization and subquery
  * decorrelation. Individual lowering, folding, pruning, and decorrelation
- * passes live in planner/lowering/, planner/decorrelation/, and rules/.
+ * passes live in planner/lowering/, planner/decorrelation/, and rewrite/.
  */
 class PlannerNormalizer {
 public:

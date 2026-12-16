@@ -46,6 +46,16 @@ CollectQueryAggregates(::Query *pg_query)
 	}
 	if (pg_query->havingQual != nullptr)
 		CollectAggrefNodesWalker(pg_query->havingQual, &aggrefs);
+	if (pg_query->distinctClause != nullptr)
+	{
+		foreach(lc, pg_query->distinctClause)
+		{
+			auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(lc));
+			auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+			if (tle != nullptr && tle->resjunk)
+				CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+		}
+	}
 	if (pg_query->sortClause != nullptr)
 	{
 		foreach(lc, pg_query->sortClause)
@@ -1601,8 +1611,9 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			auto pexpr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!pexpr)
 				throw yaap::UnsupportedQueryException("Failed to bind window partition expression");
-			PromoteScalarSubqueryExpression(pexpr, input, *this);
 			pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr));
+			if (PromoteScalarSubqueryExpression(pexpr, input, *this))
+				pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr));
 			window->partitions.push_back(std::move(pexpr));
 		}
 
@@ -1624,8 +1635,9 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind window order expression");
-			PromoteScalarSubqueryExpression(order_node.expression, input, *this);
 			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+			if (PromoteScalarSubqueryExpression(order_node.expression, input, *this))
+				order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
 			window->orders.push_back(std::move(order_node));
 		}
 

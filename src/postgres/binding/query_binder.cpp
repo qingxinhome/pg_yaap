@@ -440,7 +440,8 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 			throw yaap::UnsupportedQueryException("Failed to bind projection expression");
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
 		const yaap::LogicalOperator *prev_input = input.get();
-		PromoteScalarSubqueryExpression(proj_expr, input, *this);
+		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
+			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
 		if (projection->preserve_throwing_expressions && input.get() != prev_input)
 		{
 			bool pin_promoted = false;
@@ -501,7 +502,8 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		if (!proj_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind sort-junk projection expression");
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
-		PromoteScalarSubqueryExpression(proj_expr, input, *this);
+		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
+			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
 		projection->expressions.push_back(std::move(proj_expr));
 		projection->output_names.push_back(
 			tle->resname ? tle->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
@@ -541,8 +543,9 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 				part_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 				if (!part_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind DISTINCT ON partition expression");
-				PromoteScalarSubqueryExpression(part_expr, input, *this);
 				part_expr = RewriteToProducedBinding(input.get(), std::move(part_expr));
+				if (PromoteScalarSubqueryExpression(part_expr, input, *this))
+					part_expr = RewriteToProducedBinding(input.get(), std::move(part_expr));
 			}
 			window->partitions.push_back(std::move(part_expr));
 		}
@@ -573,8 +576,9 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 					order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 					if (!order_node.expression)
 						throw yaap::UnsupportedQueryException("Failed to bind DISTINCT ON order expression");
-					PromoteScalarSubqueryExpression(order_node.expression, input, *this);
 					order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+					if (PromoteScalarSubqueryExpression(order_node.expression, input, *this))
+						order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
 				}
 				window->orders.push_back(std::move(order_node));
 			}
@@ -613,7 +617,8 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 			post_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 				out_col.binding, out_col.table_name, out_col.name, out_col.logical_type));
 			post_proj->output_names.push_back(out_col.name);
-			post_proj->output_semantic_keys.push_back(out_col.semantic_key);
+			post_proj->output_semantic_keys.push_back(
+				!out_col.raw_semantic_key.empty() ? out_col.raw_semantic_key : out_col.semantic_key);
 		}
 		post_proj->children.push_back(std::move(filter_op));
 
@@ -649,8 +654,9 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 			distinct_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!distinct_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind DISTINCT expression");
-			PromoteScalarSubqueryExpression(distinct_expr, input, *this);
 			distinct_expr = RewriteToProducedBinding(input.get(), std::move(distinct_expr));
+			if (PromoteScalarSubqueryExpression(distinct_expr, input, *this))
+				distinct_expr = RewriteToProducedBinding(input.get(), std::move(distinct_expr));
 		}
 		distinct->expressions.push_back(std::move(distinct_expr));
 	}
@@ -688,8 +694,9 @@ QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind order by expression");
-			PromoteScalarSubqueryExpression(order_node.expression, input, *this);
 			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+			if (PromoteScalarSubqueryExpression(order_node.expression, input, *this))
+				order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
 		}
 		order_op->orders.push_back(std::move(order_node));
 	}

@@ -4,7 +4,7 @@
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
-#include "optimizer/rewrite/subtree_rewrite.hpp"
+#include "optimizer/rules/subtree_rewrite.hpp"
 
 #include <algorithm>
 #include <map>
@@ -17,16 +17,6 @@ namespace yaap {
 
 namespace {
 
-void
-EnsureProjectedColumn(LogicalGet &get, ProjectionIndex col_idx)
-{
-	for (const auto existing : get.projected_columns)
-	{
-		if (existing.index == col_idx.index)
-			return;
-	}
-	get.projected_columns.push_back(col_idx);
-}
 
 bool
 ExtractSimpleEquality(const Expression *expr,

@@ -4,11 +4,11 @@
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
 #include "optimizer/planner/lowering/dependent_join_preparation.hpp"
-#include "optimizer/planner/lowering/mark_join_cleanup.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/rewrite/column_pruning_rewriter.hpp"
 #include "optimizer/rewrite/constant_null_folding.hpp"
 #include "optimizer/rewrite/constant_propagation.hpp"
+#include "optimizer/rewrite/mark_join_normalization.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 
 #include <cstddef>
@@ -79,7 +79,7 @@ PlannerNormalizer::Normalize(std::unique_ptr<LogicalOperator> plan)
 		PruneConstantOrderKeysInPlan(plan);
 		RunPass(PlannerPass::EXISTS_STYLE_MARK_CLEANUP, plan, iteration_changed);
 		plan = PruneUnusedColumnsInPlan(std::move(plan));
-		plan = cardinality_estimator.Optimize(std::move(plan));
+		cardinality_estimator.Estimate(*plan);
 
 		std::map<BindingKey, ColumnBinding> lifted_replacements;
 		const std::set<size_t> empty_outer_tables;
@@ -94,12 +94,11 @@ PlannerNormalizer::Normalize(std::unique_ptr<LogicalOperator> plan)
 		}
 		if (prep_changed || !lifted_replacements.empty()) {
 			plan = PruneUnusedColumnsInPlan(std::move(plan));
-			plan = cardinality_estimator.Optimize(std::move(plan));
+			cardinality_estimator.Estimate(*plan);
 		}
 
 		RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);
 		RunSubqueryCleanupLoop(plan, iteration_changed);
-		BoundAllSemiAntiMarkUnusedBranches(plan, iteration_changed);
 		if (!iteration_changed) {
 			break;
 		}

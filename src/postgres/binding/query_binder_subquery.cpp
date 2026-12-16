@@ -557,7 +557,8 @@ TryRewriteToProducedOutput(yaap::LogicalOperator *input,
 	if (matched_output == nullptr)
 	{
 		matched_output = find_unique([&](const ProducedOutput &output) {
-			return !output.semantic_key.empty() && output.semantic_key == fingerprint;
+			return (!output.semantic_key.empty() && output.semantic_key == fingerprint) ||
+				   (!output.raw_semantic_key.empty() && output.raw_semantic_key == fingerprint);
 		});
 	}
 	if (matched_output == nullptr)
@@ -611,12 +612,18 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 				std::string name = idx < projection->output_names.size()
 					? projection->output_names[idx]
 					: "col" + std::to_string(idx + 1);
-				outputs.push_back(MakeProducedOutput(
+				auto out = MakeProducedOutput(
 					yaap::ColumnBinding{projection->table_index, yaap::ProjectionIndex{idx}},
 					DerivedTableName(source, "proj"),
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
-					source));
+					source);
+				if (idx < projection->output_semantic_keys.size() &&
+					!projection->output_semantic_keys[idx].empty())
+				{
+					out.raw_semantic_key = projection->output_semantic_keys[idx];
+				}
+				outputs.push_back(std::move(out));
 			}
 			break;
 		}
@@ -629,12 +636,15 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 				std::string name = idx < aggregate->group_names.size()
 					? aggregate->group_names[idx]
 					: "group" + std::to_string(idx + 1);
-				outputs.push_back(MakeProducedOutput(
+				auto out = MakeProducedOutput(
 					yaap::ColumnBinding{aggregate->group_index, yaap::ProjectionIndex{idx}},
 					DerivedTableName(source, "group"),
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
-					source));
+					source);
+				if (idx < aggregate->raw_group_keys.size() && !aggregate->raw_group_keys[idx].empty())
+					out.raw_semantic_key = aggregate->raw_group_keys[idx];
+				outputs.push_back(std::move(out));
 			}
 			for (size_t idx = 0; idx < aggregate->expressions.size(); ++idx)
 			{
@@ -642,12 +652,15 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 				std::string name = idx < aggregate->aggregate_names.size()
 					? aggregate->aggregate_names[idx]
 					: "agg" + std::to_string(idx + 1);
-				outputs.push_back(MakeProducedOutput(
+				auto out = MakeProducedOutput(
 					yaap::ColumnBinding{aggregate->aggregate_index, yaap::ProjectionIndex{idx}},
 					"agg",
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
-					source));
+					source);
+				if (idx < aggregate->raw_aggregate_keys.size() && !aggregate->raw_aggregate_keys[idx].empty())
+					out.raw_semantic_key = aggregate->raw_aggregate_keys[idx];
+				outputs.push_back(std::move(out));
 			}
 			break;
 		}
@@ -2079,19 +2092,39 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		return expression;
 
 	yaap::LogicalOperator *eff_input = SkipTransparentOperators(input);
-	while (eff_input &&
-		   ((eff_input->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
-			 eff_input->children.size() == 2 && eff_input->children[1] != nullptr) ||
-			(eff_input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE &&
-			 eff_input->children.size() == 3 && eff_input->children[2] != nullptr)))
+	while (eff_input)
 	{
-		eff_input = SkipTransparentOperators(
-			eff_input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE
-				? eff_input->children[2].get()
-				: eff_input->children[1].get());
+		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+			eff_input->children.size() == 2 && eff_input->children[1] != nullptr)
+		{
+			eff_input = SkipTransparentOperators(eff_input->children[1].get());
+			continue;
+		}
+		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE &&
+			eff_input->children.size() == 3 && eff_input->children[2] != nullptr)
+		{
+			eff_input = SkipTransparentOperators(eff_input->children[2].get());
+			continue;
+		}
+		if ((eff_input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			 eff_input->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+			 eff_input->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+			eff_input->children.size() == 2 && eff_input->children[0] != nullptr)
+		{
+			auto *j = static_cast<yaap::LogicalComparisonJoin *>(eff_input);
+			if (j->join_type == yaap::JOIN_SINGLE ||
+				j->join_type == yaap::JOIN_MARK ||
+				j->join_type == yaap::JOIN_SEMI ||
+				j->join_type == yaap::JOIN_ANTI)
+			{
+				eff_input = SkipTransparentOperators(eff_input->children[0].get());
+				continue;
+			}
+		}
+		break;
 	}
 
-	if (ExprHasDynamicProducedRef(expression.get()))
+	if (eff_input != nullptr && ExprHasDynamicProducedRef(expression.get()))
 	{
 		const std::string raw_fp = ExpressionSemanticKey(expression.get());
 		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
@@ -2150,7 +2183,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			auto *proj = static_cast<yaap::LogicalProjection *>(eff_input);
 			for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 			{
-				if (ExpressionSemanticKey(proj->expressions[idx].get()) == raw_fp)
+				if (ExpressionSemanticKey(proj->expressions[idx].get()) == raw_fp ||
+					(idx < proj->output_semantic_keys.size() &&
+					 !proj->output_semantic_keys[idx].empty() &&
+					 proj->output_semantic_keys[idx] == raw_fp))
 				{
 					auto *src = proj->expressions[idx].get();
 					const LogicalType lt = MergeRewrittenColumnType(
@@ -2498,7 +2534,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		auto *proj = static_cast<yaap::LogicalProjection *>(input);
 		for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 		{
-			if (ExpressionSemanticKey(proj->expressions[idx].get()) == fingerprint)
+			if (ExpressionSemanticKey(proj->expressions[idx].get()) == fingerprint ||
+				(idx < proj->output_semantic_keys.size() &&
+				 !proj->output_semantic_keys[idx].empty() &&
+				 proj->output_semantic_keys[idx] == fingerprint))
 			{
 				auto *src = proj->expressions[idx].get();
 				const LogicalType lt = MergeRewrittenColumnType(
@@ -2688,13 +2727,21 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		return false;
 	};
 
-	if (input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	if ((input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		 input->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		 input->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
 		input->children.size() == 2 && input->children[0] != nullptr)
 	{
 		auto *join = static_cast<yaap::LogicalComparisonJoin *>(input);
-		if ((join->join_type == yaap::JOIN_SEMI || join->join_type == yaap::JOIN_ANTI) &&
-			is_setop_chain(input->children[0].get()))
+		if (join->join_type == yaap::JOIN_SINGLE ||
+			join->join_type == yaap::JOIN_MARK ||
+			join->join_type == yaap::JOIN_SEMI ||
+			join->join_type == yaap::JOIN_ANTI)
+		{
+			if (auto produced = TryRewriteToProducedOutput(input, expression.get(), fingerprint))
+				return produced;
 			return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
+		}
 	}
 
 	if (input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)

@@ -46,11 +46,7 @@ private:
 
 }  // namespace
 
-OptimizerPass
-CardinalityEstimator::Pass() const
-{
-	return OptimizerPass::CARDINALITY_ESTIMATOR;
-}
+
 
 RelationStats
 CardinalityEstimator::Rewrite(LogicalOperator &plan)
@@ -140,7 +136,7 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 				  plan.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) &&
 				 static_cast<const LogicalComparisonJoin &>(plan).join_type == JOIN_SINGLE))
 			{
-				CapDelimGetCardinality(plan.children[1].get(), left_stats.cardinality);
+				stats_detail::CapDelimGetCardinality(plan.children[1].get(), left_stats.cardinality);
 			}
 			RelationStats right_stats = Rewrite(*plan.children[1]);
 			plan.estimated_cardinality =
@@ -244,13 +240,19 @@ CardinalityEstimator::Rewrite(LogicalOperator &plan)
 	}
 }
 
+void
+CardinalityEstimator::Estimate(LogicalOperator &plan)
+{
+	cte_cardinalities_.clear();
+	(void) Rewrite(plan);
+}
+
 std::unique_ptr<LogicalOperator>
 CardinalityEstimator::Optimize(std::unique_ptr<LogicalOperator> plan)
 {
 	if (!plan)
 		return nullptr;
-	cte_cardinalities_.clear();
-	(void) Rewrite(*plan);
+	Estimate(*plan);
 	return plan;
 }
 

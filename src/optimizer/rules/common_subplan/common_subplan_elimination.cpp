@@ -4,7 +4,7 @@
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
-#include "optimizer/rewrite/subtree_rewrite.hpp"
+#include "optimizer/rules/subtree_rewrite.hpp"
 #include "optimizer/rules/common_subplan/subplan_signature.hpp"
 
 #include <algorithm>
@@ -19,16 +19,6 @@ namespace yaap {
 
 namespace {
 
-void
-EnsureProjectedColumn(LogicalGet &get, ProjectionIndex col_idx)
-{
-	for (const auto existing : get.projected_columns)
-	{
-		if (existing.index == col_idx.index)
-			return;
-	}
-	get.projected_columns.push_back(col_idx);
-}
 
 bool
 IsAncestorOf(const LogicalOperator *anc, const LogicalOperator *target)

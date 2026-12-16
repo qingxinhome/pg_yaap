@@ -1,6 +1,6 @@
 #include "optimizer/rules/predicate/scan_filter_folding.hpp"
 
-#include "optimizer/rewrite/binding_remapper.hpp"
+#include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/rules/predicate/predicate_ordering.hpp"
 

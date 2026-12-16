@@ -7,5 +7,4 @@ yaap_optimizer_sources += files(
   'decorrelation/decorrelate_rewrite_utils.cpp',
   'lowering/delim_join_cleanup.cpp',
   'lowering/dependent_join_preparation.cpp',
-  'lowering/mark_join_cleanup.cpp',
 )

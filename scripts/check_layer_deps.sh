@@ -264,8 +264,85 @@ check_zero_matches \
   src/optimizer/physical/
 
 check_zero_matches \
-  "Removed optimizer compatibility forwarding headers and rules/expression/ paths must not be included anywhere" \
-  '#include\s+[<"](\.\./)*(optimizer/)?(planner/decorrelate_dependent_join\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/)' \
+  "src/optimizer/ must remain strictly host-neutral (no pg_* identifiers)" \
+  '\bpg_[A-Za-z0-9_]*' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/optimizer/
+
+check_zero_matches \
+  "optimizer_rule.hpp and subtree_rewrite.hpp belong strictly to src/optimizer/rules/" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(rules/)?(optimizer_rule|subtree_rewrite)\.hpp' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/optimizer/rules/**' \
+  src/
+
+check_peer_rule_isolation() {
+  local violations=""
+  local rule_headers=" optimizer/rules/logical_optimizer.hpp "
+  local single_rule_dirs=" "
+  local hdr rel file own_hdr own_dir inc_dir line lineno inc dir count
+
+  while IFS= read -r -d '' hdr; do
+    if grep -Eq ':[[:space:]]*public[[:space:]]+OptimizerRule\b' "${hdr}"; then
+      rel="${hdr#./}"
+      rule_headers+="${rel#src/} "
+    fi
+  done < <(find src/optimizer/rules -type f -name '*.hpp' -print0 | sort -z)
+
+  for dir in $(find src/optimizer/rules -mindepth 1 -maxdepth 1 -type d | sort); do
+    count=0
+    while IFS= read -r -d '' hdr; do
+      if grep -Eq ':[[:space:]]*public[[:space:]]+OptimizerRule\b' "${hdr}"; then
+        count=$((count + 1))
+      fi
+    done < <(find "${dir}" -maxdepth 1 -type f -name '*.hpp' -print0)
+    if [[ "${count}" -eq 1 ]]; then
+      single_rule_dirs+="${dir#src/} "
+    fi
+  done
+
+  while IFS= read -r -d '' file; do
+    rel="${file#./}"
+    if [[ "${rel}" == "src/optimizer/rules/logical_optimizer.hpp" || \
+          "${rel}" == "src/optimizer/rules/logical_optimizer.cpp" ]]; then
+      continue
+    fi
+    own_hdr="${rel#src/}"
+    own_hdr="${own_hdr%.cpp}.hpp"
+    own_dir="${own_hdr%/*}"
+    lineno=0
+    while IFS= read -r line; do
+      lineno=$((lineno + 1))
+      if [[ "${line}" =~ ^[[:space:]]*#include[[:space:]]+\"(optimizer/rules/[^\"]+)\" ]]; then
+        inc="${BASH_REMATCH[1]}"
+        if [[ "${inc}" == "optimizer/rules/optimizer_rule.hpp" || \
+              "${inc}" == "optimizer/rules/subtree_rewrite.hpp" || \
+              "${inc}" == "${own_hdr}" ]]; then
+          continue
+        fi
+        inc_dir="${inc%/*}"
+        if [[ "${inc_dir}" != "${own_dir}" ]]; then
+          violations+="${rel}:${lineno}:${line}"$'\n'
+        elif [[ "${rule_headers}" == *" ${inc} "* && "${single_rule_dirs}" != *" ${own_dir} "* ]]; then
+          violations+="${rel}:${lineno}:${line}"$'\n'
+        fi
+      fi
+    done < "${file}"
+  done < <(find src/optimizer/rules -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 | sort -z)
+
+  if [[ -n "${violations}" ]]; then
+    echo "FAIL: Individual rules in src/optimizer/rules/ must not include peer rule headers or cross rule subdirectories" >&2
+    printf '%s' "${violations}" >&2
+    return 1
+  fi
+  return 0
+}
+
+check_peer_rule_isolation
+
+check_zero_matches \
+  "Removed optimizer compatibility forwarding headers, physical workarounds, and rules/expression/ paths must not be included anywhere" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(planner/decorrelate_dependent_join\.hpp|planner/lowering/mark_join_cleanup\.hpp|physical/aggregate_canonicalizer\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/ tests/
 

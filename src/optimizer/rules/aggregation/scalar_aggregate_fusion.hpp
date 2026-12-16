@@ -1,7 +1,7 @@
 #pragma once
 
 #include "optimizer/logical_operator.hpp"
-#include "optimizer/optimizer_rule.hpp"
+#include "optimizer/rules/optimizer_rule.hpp"
 
 #include <cstddef>
 #include <memory>

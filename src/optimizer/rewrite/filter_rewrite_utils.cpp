@@ -1,8 +1,10 @@
 #include "optimizer/rewrite/filter_rewrite_utils.hpp"
 
 #include "optimizer/analysis/expression_identity.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/logical_operator.hpp"
 
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -318,6 +320,20 @@ CheckWindowPartitionFilterExpr(const Expression *expr,
 }  // namespace
 
 void
+AppendUniqueFilter(std::vector<std::unique_ptr<Expression>> &filters,
+				   std::unique_ptr<Expression> expression)
+{
+	if (!expression)
+		return;
+	for (const auto &existing : filters)
+	{
+		if (existing && existing->Equals(*expression))
+			return;
+	}
+	filters.push_back(std::move(expression));
+}
+
+void
 SplitConjunctionList(std::vector<std::unique_ptr<Expression>> &expressions)
 {
 	std::vector<std::unique_ptr<Expression>> split;
@@ -420,6 +436,170 @@ CanPushFilterThroughWindow(const Expression *expression, const LogicalWindow &wi
 	if (!CheckWindowPartitionFilterExpr(expression, allowed_partition_cols, saw_column_ref))
 		return false;
 	return saw_column_ref;
+}
+
+std::unique_ptr<Expression>
+TryDeriveRightFilterFromLeftConstant(
+	const BoundFunctionExpression *fn,
+	const std::map<BindingKey, const BoundConstantExpression *> &left_const_eqs,
+	const std::set<size_t> &right_tables,
+	const std::map<BindingKey, const BoundConstantExpression *> *right_const_eqs)
+{
+	if (!fn || fn->function_name != "=" || fn->children.size() != 2 ||
+		!fn->children[0] || !fn->children[1] ||
+		fn->children[0]->type != ExpressionType::BOUND_COLUMN_REF ||
+		fn->children[1]->type != ExpressionType::BOUND_COLUMN_REF)
+	{
+		return nullptr;
+	}
+	if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
+		return nullptr;
+
+	const auto *c0 = static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
+	const auto *c1 = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
+	const BoundColumnRefExpression *lcol = nullptr;
+	const BoundColumnRefExpression *rcol = nullptr;
+	const BoundConstantExpression *con = nullptr;
+	bool left_on_lhs = false;
+
+	auto it0 = left_const_eqs.find(ToBindingKey(c0->binding));
+	if (it0 != left_const_eqs.end() && right_tables.count(c1->binding.table_index.index))
+	{
+		lcol = c0;
+		rcol = c1;
+		con = it0->second;
+		left_on_lhs = true;
+	}
+	else
+	{
+		auto it1 = left_const_eqs.find(ToBindingKey(c1->binding));
+		if (it1 != left_const_eqs.end() && right_tables.count(c0->binding.table_index.index))
+		{
+			lcol = c1;
+			rcol = c0;
+			con = it1->second;
+			left_on_lhs = false;
+		}
+	}
+	if (!lcol || !rcol || !con)
+		return nullptr;
+
+	std::unique_ptr<BoundConstantExpression> typed_con;
+	if (con->return_type == lcol->return_type &&
+		con->return_type.StoragePhysicalType() == lcol->return_type.StoragePhysicalType() &&
+		con->return_type.TrimsTrailingSpaces() == lcol->return_type.TrimsTrailingSpaces())
+	{
+		typed_con = con->Clone();
+	}
+	else if (con->return_type.IsIntegral() && lcol->return_type.IsIntegral() &&
+			 con->return_type.id != core::LogicalTypeId::BOOLEAN &&
+			 lcol->return_type.id != core::LogicalTypeId::BOOLEAN)
+	{
+		int64_t iv = 0;
+		if (!TryParseStrictInt64(con->Text(), iv))
+			return nullptr;
+		if (lcol->return_type.id == core::LogicalTypeId::BIGINT)
+		{
+			typed_con = std::make_unique<BoundConstantExpression>(core::Value::Bigint(iv));
+		}
+		else if (lcol->return_type.id == core::LogicalTypeId::INTEGER &&
+				 iv >= std::numeric_limits<int32_t>::min() &&
+				 iv <= std::numeric_limits<int32_t>::max())
+		{
+			typed_con = std::make_unique<BoundConstantExpression>(
+				core::Value::Integer(static_cast<int32_t>(iv)));
+		}
+		else if (lcol->return_type.id == core::LogicalTypeId::SMALLINT &&
+				 iv >= std::numeric_limits<int16_t>::min() &&
+				 iv <= std::numeric_limits<int16_t>::max())
+		{
+			typed_con = std::make_unique<BoundConstantExpression>(
+				core::Value::Smallint(static_cast<int16_t>(iv)));
+		}
+		else
+		{
+			return nullptr;
+		}
+	}
+	else
+	{
+		return nullptr;
+	}
+
+	if (lcol->return_type.IsStringLike() && !lcol->return_type.SupportsByteHashEq())
+		return nullptr;
+	if (right_const_eqs != nullptr)
+	{
+		auto rit = right_const_eqs->find(ToBindingKey(rcol->binding));
+		if (rit != right_const_eqs->end() && rit->second &&
+			rit->second->return_type == con->return_type &&
+			rit->second->Text() == con->Text())
+		{
+			return nullptr;
+		}
+	}
+
+	auto derived = fn->CloneHeader();
+	auto rref = std::make_unique<BoundColumnRefExpression>(
+		rcol->binding, rcol->table_name, rcol->column_name, rcol->return_type);
+	if (left_on_lhs)
+	{
+		derived->children.push_back(std::move(typed_con));
+		derived->children.push_back(std::move(rref));
+	}
+	else
+	{
+		derived->children.push_back(std::move(rref));
+		derived->children.push_back(std::move(typed_con));
+	}
+	return derived;
+}
+
+void
+FoldResidualInnerJoinFiltersInPlan(std::unique_ptr<LogicalOperator> &plan)
+{
+	if (!plan)
+		return;
+	for (auto &child : plan->children)
+		FoldResidualInnerJoinFiltersInPlan(child);
+
+	if (plan->type != LogicalOperatorType::LOGICAL_FILTER ||
+		plan->children.size() != 1 ||
+		!plan->children[0])
+	{
+		return;
+	}
+
+	auto *filter = static_cast<LogicalFilter *>(plan.get());
+	LogicalOperator *child = plan->children[0].get();
+	if (child->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+		child->children.size() == 2 &&
+		child->children[0] &&
+		child->children[1])
+	{
+		auto join = std::make_unique<LogicalComparisonJoin>(JOIN_INNER);
+		join->estimated_cardinality = filter->estimated_cardinality;
+		join->conditions = std::move(filter->expressions);
+		join->children.push_back(std::move(child->children[0]));
+		join->children.push_back(std::move(child->children[1]));
+		plan = std::move(join);
+		return;
+	}
+
+	if (child->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+	{
+		auto *join = static_cast<LogicalComparisonJoin *>(child);
+		if (join->join_type == JOIN_INNER && !join->dependent)
+		{
+			for (auto &expr : filter->expressions)
+			{
+				if (expr)
+					join->conditions.push_back(std::move(expr));
+			}
+			join->estimated_cardinality = filter->estimated_cardinality;
+			plan = std::move(plan->children[0]);
+		}
+	}
 }
 
 }  // namespace yaap

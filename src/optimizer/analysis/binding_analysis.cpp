@@ -318,6 +318,64 @@ SubtreeReferencesBinding(const LogicalOperator *op, const ColumnBinding &target)
 	return bindings.count(ToBindingKey(target)) > 0;
 }
 
+void
+CollectUniqueExpressionColumnRefs(const Expression *expression, std::vector<ColumnBinding> &out)
+{
+	std::vector<ColumnBinding> refs;
+	CollectExpressionColumnRefs(expression, refs);
+	for (const auto &ref : refs)
+	{
+		bool exists = false;
+		for (const auto &cur : out)
+		{
+			if (cur.table_index.index == ref.table_index.index &&
+				cur.column_index.index == ref.column_index.index)
+			{
+				exists = true;
+				break;
+			}
+		}
+		if (!exists)
+			out.push_back(ref);
+	}
+}
+
+ColumnBindingKey
+FindEquivRep(const std::map<ColumnBindingKey, ColumnBindingKey> &parent, ColumnBindingKey key)
+{
+	ColumnBindingKey cur = key;
+	for (int hops = 0; hops < 64; ++hops)
+	{
+		auto it = parent.find(cur);
+		if (it == parent.end() || it->second == cur)
+			return cur;
+		cur = it->second;
+	}
+	return cur;
+}
+
+bool
+UnionEquiv(std::map<ColumnBindingKey, ColumnBindingKey> &parent,
+		   ColumnBindingKey a,
+		   ColumnBindingKey b)
+{
+	ColumnBindingKey ra = FindEquivRep(parent, a);
+	ColumnBindingKey rb = FindEquivRep(parent, b);
+	if (ra == rb)
+		return false;
+	if (rb < ra)
+	{
+		parent[ra] = rb;
+		parent.emplace(rb, rb);
+	}
+	else
+	{
+		parent[rb] = ra;
+		parent.emplace(ra, ra);
+	}
+	return true;
+}
+
 bool
 IsSubset(const std::set<size_t> &candidate, const std::set<size_t> &container)
 {

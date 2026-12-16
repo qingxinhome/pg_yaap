@@ -392,7 +392,7 @@ struct TableSampleSpec {
 class LogicalGet : public LogicalOperator {
 public:
 	TableIndex table_index;
-	int pg_rtindex = 0;
+	int host_rtindex = 0;
 	unsigned int relid = 0;
 	std::string table_name;
 	std::vector<std::string> output_names;
@@ -415,10 +415,10 @@ public:
 		estimated_cardinality = rows;
 	}
 
-	LogicalGet(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name)
+	LogicalGet(TableIndex table_index, int host_rtindex, unsigned int relid, std::string table_name)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_GET),
 		  table_index(table_index),
-		  pg_rtindex(pg_rtindex),
+		  host_rtindex(host_rtindex),
 		  relid(relid),
 		  table_name(std::move(table_name)) {}
 };

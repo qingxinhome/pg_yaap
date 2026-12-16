@@ -46,8 +46,10 @@
 #include "optimizer/physical/physical_plan_generator.hpp"
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
+#include "optimizer/planner/lowering/delim_join_cleanup.hpp"
 #include "optimizer/planner/planner_normalizer.hpp"
 #include "optimizer/rewrite/constant_null_folding.hpp"
+#include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/rules/aggregation/correlated_aggregate_reuse.hpp"
 #include "optimizer/rules/aggregation/eager_aggregation.hpp"
 #include "optimizer/rules/aggregation/scalar_aggregate_fusion.hpp"
@@ -59,6 +61,7 @@
 #include "optimizer/rules/predicate/filter_pushdown.hpp"
 #include "optimizer/rules/predicate/predicate_ordering.hpp"
 #include "optimizer/rules/predicate/scan_filter_folding.hpp"
+#include "optimizer/rules/predicate/semi_join_simplification.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 #include "optimizer/statistics/relation_statistics.hpp"
 #include "plan/compiled_plan_arena.hpp"
@@ -2825,36 +2828,49 @@ TestSqlsmithArchitecturalRemediation20261214()
 		auto norm = normalizer.Normalize(std::move(top_proj));
 		assert(norm != nullptr);
 
+		auto inspect_tree = [](const yaap::LogicalOperator *root,
+							   bool &out_dep, bool &out_dg, bool &out_win,
+							   bool &out_cp, bool &out_semi_lim) {
+			out_dep = out_dg = out_win = out_cp = out_semi_lim = false;
+			std::vector<const yaap::LogicalOperator *> st{root};
+			while (!st.empty())
+			{
+				const auto *cur = st.back();
+				st.pop_back();
+				if (cur->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
+					out_dep = true;
+				if (cur->type == yaap::LogicalOperatorType::LOGICAL_DELIM_GET)
+				out_dg = true;
+				if (cur->type == yaap::LogicalOperatorType::LOGICAL_WINDOW)
+					out_win = true;
+				if (cur->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
+					out_cp = true;
+				if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+					static_cast<const yaap::LogicalComparisonJoin *>(cur)->join_type == yaap::JOIN_SEMI &&
+					cur->children.size() == 2 &&
+					cur->children[1]->type == yaap::LogicalOperatorType::LOGICAL_LIMIT)
+					out_semi_lim = true;
+				for (const auto &ch : cur->children)
+					st.push_back(ch.get());
+			}
+		};
+
 		bool has_dep_join = false;
 		bool has_delim_get = false;
 		bool has_window = false;
 		bool has_cross_product = false;
 		bool semi_has_limit = false;
-		std::vector<const yaap::LogicalOperator *> stack{norm.get()};
-		while (!stack.empty())
-		{
-			const auto *cur = stack.back();
-			stack.pop_back();
-			if (cur->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN)
-				has_dep_join = true;
-			if (cur->type == yaap::LogicalOperatorType::LOGICAL_DELIM_GET)
-				has_delim_get = true;
-			if (cur->type == yaap::LogicalOperatorType::LOGICAL_WINDOW)
-				has_window = true;
-			if (cur->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
-				has_cross_product = true;
-			if (cur->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-				static_cast<const yaap::LogicalComparisonJoin *>(cur)->join_type == yaap::JOIN_SEMI &&
-				cur->children.size() == 2 &&
-				cur->children[1]->type == yaap::LogicalOperatorType::LOGICAL_LIMIT)
-				semi_has_limit = true;
-			for (const auto &ch : cur->children)
-				stack.push_back(ch.get());
-		}
+		inspect_tree(norm.get(), has_dep_join, has_delim_get, has_window, has_cross_product, semi_has_limit);
 		assert(!has_dep_join);
 		assert(!has_delim_get);
 		assert(!has_window);
 		assert(has_cross_product);
+		/* PlannerNormalizer strictly confines itself to correlated joins; SemiJoinSimplification owns uncorrelated SEMI/ANTI. */
+		assert(semi_has_limit);
+
+		yaap::SemiJoinSimplification sjs;
+		norm = sjs.Optimize(std::move(norm));
+		inspect_tree(norm.get(), has_dep_join, has_delim_get, has_window, has_cross_product, semi_has_limit);
 		assert(!semi_has_limit);
 	}
 
@@ -2882,7 +2898,8 @@ TestSqlsmithArchitecturalRemediation20261214()
 		cond_semi->children.push_back(std::move(left_g));
 		cond_semi->children.push_back(std::move(right_lim));
 		yaap::PlannerNormalizer normalizer;
-		auto norm = normalizer.Normalize(std::move(cond_semi));
+		yaap::SemiJoinSimplification sjs;
+		auto norm = sjs.Optimize(normalizer.Normalize(std::move(cond_semi)));
 		assert(norm != nullptr && norm->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
 		assert(norm->children.size() == 2 && norm->children[1]->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
 	}
@@ -2970,7 +2987,8 @@ TestSqlsmithArchitecturalRemediation20261214()
 			semi->children.push_back(std::move(left_g));
 			semi->children.push_back(std::move(empty_rhs));
 			yaap::PlannerNormalizer normalizer;
-			return normalizer.Normalize(std::move(semi));
+			yaap::SemiJoinSimplification sjs;
+			return sjs.Optimize(normalizer.Normalize(std::move(semi)));
 		};
 
 		/* Case A: statically empty JOIN_SEMI whose RHS has JOIN_SINGLE(..., LIMIT 5) */
@@ -3342,7 +3360,8 @@ TestSqlsmithRun49334757102Remediation()
 		top_semi->children.push_back(std::move(nested_dep));
 
 		yaap::PlannerNormalizer normalizer;
-		auto norm = normalizer.Normalize(std::move(top_semi));
+		yaap::SemiJoinSimplification sjs;
+		auto norm = sjs.Optimize(normalizer.Normalize(std::move(top_semi)));
 		assert(norm != nullptr);
 		/* lat_driver (table 2) drives correlated lat_inner and must NOT be wrapped in LIMIT 1 */
 		bool driver_bounded = false;
@@ -3436,7 +3455,7 @@ TestSqlsmithRun49334757102Remediation()
 		pen_semi->children.push_back(std::move(semi_l));
 		pen_semi->children.push_back(std::move(pass_proj));
 
-		auto out_pen = normalizer.Normalize(std::move(pen_semi));
+		auto out_pen = sjs.Optimize(normalizer.Normalize(std::move(pen_semi)));
 		assert(out_pen != nullptr);
 		bool used_branch_bounded = false;
 		bool unused_branch_bounded = false;
@@ -4472,6 +4491,122 @@ TestOptimizerArchitectureRefactorInvariants()
 			auto phys_gset = phys_planner.CreatePlan(*opt_gset, nullptr);
 			assert(phys_gset != nullptr);
 		}
+	}
+
+	/* 9. Strict sublayer responsibility invariants:
+	 *    - CardinalityEstimator is decoupled from OptimizerRule and exposes in-place Estimate();
+	 *    - SemiJoinSimplification owns OptimizerPass::SEMI_JOIN_SIMPLIFICATION;
+	 *    - FoldResidualInnerJoinFiltersInPlan folds Filter over CrossProduct / non-dependent InnerJoin;
+	 *    - CleanupRedundantDelimJoins structurally prunes unexposed internal delim correlation equalities;
+	 *    - PhysicalPlanGenerator::Plan synthesizes count_star_internal without mutating LogicalAggregate IR. */
+	{
+		static_assert(!std::is_base_of_v<yaap::OptimizerRule, yaap::CardinalityEstimator>,
+					  "CardinalityEstimator belongs to statistics/ and must not inherit OptimizerRule");
+		yaap::SemiJoinSimplification sjs_rule;
+		assert(sjs_rule.Pass() == yaap::OptimizerPass::SEMI_JOIN_SIMPLIFICATION);
+
+		auto make_scan = [](size_t tid, const char *name, size_t ncols) {
+			auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, static_cast<int>(tid), 9600u + tid, name);
+			g->SetBaseCardinality(120);
+			for (size_t c = 0; c < ncols; ++c)
+			{
+				g->output_names.push_back(std::string(name) + "_" + std::to_string(c));
+				g->output_types.push_back(yaap::ColumnTypeInfo{LogicalType::Integer()});
+			}
+			return g;
+		};
+
+		/* 9a. RemoveUnusedColumns populates LogicalGet::projected_columns when all_outputs_required. */
+		auto bare_scan = make_scan(401, "all_req_tbl", 3);
+		assert(bare_scan->projected_columns.empty());
+		yaap::RemoveUnusedColumns ruc;
+		std::unique_ptr<yaap::LogicalOperator> pruned_root = ruc.Optimize(std::move(bare_scan));
+		assert(pruned_root != nullptr && pruned_root->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(static_cast<const yaap::LogicalGet *>(pruned_root.get())->projected_columns.size() == 3);
+
+		/* 9b. FoldResidualInnerJoinFiltersInPlan folds Filter -> CrossProduct into ComparisonJoin(JOIN_INNER). */
+		auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+		cp->children.push_back(make_scan(402, "lhs_t", 1));
+		cp->children.push_back(make_scan(403, "rhs_t", 1));
+		auto flt_cp = std::make_unique<yaap::LogicalFilter>();
+		flt_cp->estimated_cardinality = 42;
+		flt_cp->expressions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{402}, yaap::ProjectionIndex{0}},
+				"lhs_t", "lhs_t_0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{403}, yaap::ProjectionIndex{0}},
+				"rhs_t", "rhs_t_0", LogicalType::Integer())));
+		flt_cp->children.push_back(std::move(cp));
+		std::unique_ptr<yaap::LogicalOperator> fold_plan = std::move(flt_cp);
+		yaap::FoldResidualInnerJoinFiltersInPlan(fold_plan);
+		assert(fold_plan != nullptr && fold_plan->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *folded_ij = static_cast<const yaap::LogicalComparisonJoin *>(fold_plan.get());
+		assert(folded_ij->join_type == yaap::JOIN_INNER && folded_ij->conditions.size() == 1);
+		assert(folded_ij->estimated_cardinality == 42);
+
+		/* 9c. CleanupRedundantDelimJoins structurally drops unexposed hidden=exposed_right equality
+		 *     even when column names differ completely, while keeping outer=exposed_right equality. */
+		auto outer_s = make_scan(410, "outer_d", 1);
+		outer_s->projected_columns = {yaap::ProjectionIndex{0}};
+		auto hidden_inner_s = make_scan(411, "hidden_i", 1);
+		hidden_inner_s->projected_columns = {yaap::ProjectionIndex{0}};
+		auto inner_agg = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{412}, yaap::TableIndex{413});
+		inner_agg->group_names = {"completely_different_alias"};
+		inner_agg->groups.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{411}, yaap::ProjectionIndex{0}},
+			"hidden_i", "hidden_i_0", LogicalType::Integer()));
+		inner_agg->children.push_back(std::move(hidden_inner_s));
+
+		auto delim_j = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_LEFT);
+		delim_j->type = yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN;
+		delim_j->dependent = false;
+		delim_j->perform_delim = false;
+		/* Valid outer = exposed_right condition */
+		delim_j->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{410}, yaap::ProjectionIndex{0}},
+				"outer_d", "outer_d_0", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{412}, yaap::ProjectionIndex{0}},
+				"grp", "completely_different_alias", LogicalType::Integer())));
+		/* Redundant unexposed hidden_inner (411) = exposed_right (412) with distinct column names */
+		delim_j->conditions.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{411}, yaap::ProjectionIndex{0}},
+				"hidden_i", "alpha_name", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{412}, yaap::ProjectionIndex{0}},
+				"grp", "omega_name", LogicalType::Integer())));
+		delim_j->children.push_back(std::move(outer_s));
+		delim_j->children.push_back(std::move(inner_agg));
+
+		bool delim_cleaned = false;
+		auto cleaned_plan = yaap::CleanupRedundantDelimJoins(std::move(delim_j), &delim_cleaned);
+		assert(delim_cleaned && cleaned_plan != nullptr);
+		assert(cleaned_plan->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+		const auto *cleaned_cj = static_cast<const yaap::LogicalComparisonJoin *>(cleaned_plan.get());
+		assert(cleaned_cj->conditions.size() == 1);
+
+		/* 9d. PhysicalPlanGenerator::Plan does not mutate empty LogicalAggregate::expressions / aggregate_names. */
+		auto empty_agg_child = make_scan(420, "agg_in", 1);
+		empty_agg_child->projected_columns = {yaap::ProjectionIndex{0}};
+		auto empty_agg = std::make_unique<yaap::LogicalAggregate>(
+			yaap::TableIndex{421}, yaap::TableIndex{422});
+		empty_agg->children.push_back(std::move(empty_agg_child));
+		yaap::CardinalityEstimator ce_direct;
+		ce_direct.Estimate(*empty_agg);
+		assert(empty_agg->estimated_cardinality == 1);
+		yaap::PhysicalPlanGenerator ppg;
+		auto phys_empty_agg = ppg.Plan(*empty_agg);
+		assert(phys_empty_agg != nullptr && phys_empty_agg->type == yaap::PhysicalOperatorType::HASH_GROUP_BY);
+		assert(empty_agg->expressions.empty() && empty_agg->aggregate_names.empty());
+		const auto *phys_ha = static_cast<const yaap::PhysicalHashAggregate *>(phys_empty_agg.get());
+		assert(phys_ha->expressions.size() == 1 && phys_ha->aggregate_names.size() == 1);
 	}
 }
 

@@ -1,5 +1,7 @@
 #include "optimizer/physical/access_path_selection.hpp"
 
+#include "optimizer/physical/physical_plan_utils.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <utility>
@@ -9,11 +11,10 @@ namespace yaap {
 
 namespace {
 
-bool
+inline bool
 BindingEquals(const ColumnBinding &left, const ColumnBinding &right) noexcept
 {
-	return left.table_index.index == right.table_index.index &&
-		   left.column_index.index == right.column_index.index;
+	return PhysicalBindingEquals(left, right);
 }
 
 void

@@ -4,6 +4,7 @@
 #include "optimizer/analysis/output_schema.hpp"
 
 #include <cstddef>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -50,6 +51,10 @@ bool IsSubplanGuaranteedNonThrowing(const LogicalOperator *op,
 
 bool SubtreeContainsDelimGet(const LogicalOperator *op) noexcept;
 bool SubtreeContainsRecursiveCte(const LogicalOperator *op) noexcept;
+
+void CollectKnownOutputConstants(
+	const LogicalOperator *op,
+	std::map<BindingKey, const BoundConstantExpression *> &out);
 
 CardinalityBounds DeriveCardinalityBounds(const LogicalOperator *op);
 LogicalProperties AnalyzeLogicalProperties(const LogicalOperator *op);

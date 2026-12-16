@@ -4,12 +4,8 @@
 
 #include <map>
 #include <memory>
-#include <vector>
 
 namespace yaap {
-
-void AppendUniqueFilter(std::vector<std::unique_ptr<Expression>> &filters,
-						std::unique_ptr<Expression> expression);
 
 void RemapExpressionBindings(Expression *expression,
 							 const std::map<BindingKey, ColumnBinding> &replacements);

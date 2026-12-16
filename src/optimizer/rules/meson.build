@@ -24,4 +24,5 @@ yaap_optimizer_sources += files(
   'predicate/predicate_ordering.cpp',
   'predicate/predicate_propagation.cpp',
   'predicate/scan_filter_folding.cpp',
+  'predicate/semi_join_simplification.cpp',
 )

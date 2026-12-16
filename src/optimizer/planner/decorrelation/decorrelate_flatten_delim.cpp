@@ -2,8 +2,9 @@
 
 #include "functions/function_registry.hpp"
 #include "optimizer/analysis/binding_analysis.hpp"
-#include "optimizer/rewrite/expression_rewriter.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/rewrite/expression_rewriter.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_internal.hpp"
 #include "optimizer/planner/decorrelation/decorrelate_rewrite_utils.hpp"
@@ -190,15 +191,6 @@ void VisitSubtreeColumnRefsAndBindings(
     }
 }
 
-bool ExprReferencesAnyTable(const Expression* expr, const std::set<size_t>& tables) {
-    bool found = false;
-    VisitColumnRefsInExpression(const_cast<Expression*>(expr), [&](BoundColumnRefExpression* cr) {
-        if (tables.count(cr->binding.table_index.index) > 0) {
-            found = true;
-        }
-    });
-    return found;
-}
 
 } // namespace
 
@@ -230,11 +222,7 @@ bool HasNestedDependentJoinWithExternalCorrelation(const LogicalOperator* op,
 
 namespace {
 
-struct OuterColDesc {
-    ColumnBinding binding;
-    std::string name;
-    core::LogicalType type;
-};
+using OuterColDesc = LogicalOutputColumn;
 
 void CollectOuterColumnDescriptors(const LogicalOperator* op,
                                    const std::set<size_t>& outer_tables,
@@ -299,116 +287,6 @@ void RewriteSubtreeBindingsInPlace(LogicalOperator* op,
         });
 }
 
-bool TryCollectLogicalOutputs(const LogicalOperator* op, std::vector<OuterColDesc>& out) {
-    out.clear();
-    if (!op) {
-        return false;
-    }
-    switch (op->type) {
-        case LogicalOperatorType::LOGICAL_PROJECTION: {
-            const auto* proj = static_cast<const LogicalProjection*>(op);
-            out.reserve(proj->expressions.size());
-            for (size_t i = 0; i < proj->expressions.size(); ++i) {
-                OuterColDesc d;
-                d.binding = ColumnBinding{proj->table_index, ProjectionIndex{i}};
-                d.name = i < proj->output_names.size() ? proj->output_names[i] : ("col" + std::to_string(i + 1));
-                d.type = proj->expressions[i] ? proj->expressions[i]->return_type : core::LogicalType::Invalid();
-                out.push_back(std::move(d));
-            }
-            return !out.empty();
-        }
-        case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
-            const auto* agg = static_cast<const LogicalAggregate*>(op);
-            for (size_t i = 0; i < agg->groups.size(); ++i) {
-                OuterColDesc d;
-                d.binding = ColumnBinding{agg->group_index, ProjectionIndex{i}};
-                d.name = i < agg->group_names.size() ? agg->group_names[i] : ("grp" + std::to_string(i + 1));
-                d.type = agg->groups[i] ? agg->groups[i]->return_type : core::LogicalType::Invalid();
-                out.push_back(std::move(d));
-            }
-            for (size_t i = 0; i < agg->expressions.size(); ++i) {
-                OuterColDesc d;
-                d.binding = ColumnBinding{agg->aggregate_index, ProjectionIndex{i}};
-                d.name = i < agg->aggregate_names.size() ? agg->aggregate_names[i] : ("agg" + std::to_string(i + 1));
-                d.type = agg->expressions[i] ? agg->expressions[i]->return_type : core::LogicalType::Invalid();
-                out.push_back(std::move(d));
-            }
-            return !out.empty();
-        }
-        case LogicalOperatorType::LOGICAL_SET_OPERATION: {
-            const auto* setop = static_cast<const LogicalSetOperation*>(op);
-            out.reserve(setop->output_names.size());
-            for (size_t i = 0; i < setop->output_names.size(); ++i) {
-                OuterColDesc d;
-                d.binding = ColumnBinding{setop->table_index, ProjectionIndex{i}};
-                d.name = setop->output_names[i];
-                d.type = i < setop->output_types.size() ? setop->output_types[i] : core::LogicalType::Invalid();
-                out.push_back(std::move(d));
-            }
-            return !out.empty();
-        }
-        case LogicalOperatorType::LOGICAL_GET: {
-            const auto* get = static_cast<const LogicalGet*>(op);
-            out.reserve(get->output_names.size());
-            for (size_t i = 0; i < get->output_names.size(); ++i) {
-                OuterColDesc d;
-                d.binding = ColumnBinding{get->table_index, ProjectionIndex{i}};
-                d.name = get->output_names[i];
-                d.type = i < get->output_types.size() ? get->output_types[i].logical_type : core::LogicalType::Invalid();
-                out.push_back(std::move(d));
-            }
-            return !out.empty();
-        }
-        case LogicalOperatorType::LOGICAL_VALUES: {
-            const auto* vals = static_cast<const LogicalValues*>(op);
-            for (size_t i = 0; i < vals->output_types.size(); ++i) {
-                OuterColDesc d;
-                d.binding = ColumnBinding{vals->table_index, ProjectionIndex{i}};
-                d.name = i < vals->output_names.size() ? vals->output_names[i] : ("column" + std::to_string(i + 1));
-                d.type = vals->output_types[i].logical_type;
-                out.push_back(std::move(d));
-            }
-            return !out.empty();
-        }
-        case LogicalOperatorType::LOGICAL_WINDOW: {
-            const auto* win = static_cast<const LogicalWindow*>(op);
-            if (win->children.size() != 1 || !TryCollectLogicalOutputs(win->children[0].get(), out)) {
-                return false;
-            }
-            for (size_t i = 0; i < win->function_names.size(); ++i) {
-                OuterColDesc d;
-                d.binding = ColumnBinding{win->table_index, ProjectionIndex{i}};
-                d.name = i < win->output_names.size() ? win->output_names[i] : ("window" + std::to_string(i + 1));
-                d.type = i < win->window_exprs.size() ? win->window_exprs[i].return_type : core::LogicalType::Invalid();
-                out.push_back(std::move(d));
-            }
-            return !out.empty();
-        }
-        case LogicalOperatorType::LOGICAL_CTE_REF: {
-            const auto* cte = static_cast<const LogicalCTERef*>(op);
-            for (size_t i = 0; i < cte->output_names.size(); ++i) {
-                OuterColDesc d;
-                d.binding = ColumnBinding{cte->table_index, ProjectionIndex{i}};
-                d.name = cte->output_names[i];
-                d.type = i < cte->output_types.size() ? cte->output_types[i].logical_type : core::LogicalType::Invalid();
-                out.push_back(std::move(d));
-            }
-            return !out.empty();
-        }
-        case LogicalOperatorType::LOGICAL_FILTER:
-        case LogicalOperatorType::LOGICAL_ORDER:
-        case LogicalOperatorType::LOGICAL_DISTINCT:
-        case LogicalOperatorType::LOGICAL_LIMIT:
-        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-            return op->children.size() == 1 && TryCollectLogicalOutputs(op->children[0].get(), out);
-        case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
-            return op->children.size() == 2 && TryCollectLogicalOutputs(op->children[1].get(), out);
-        case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
-            return op->children.size() == 3 && TryCollectLogicalOutputs(op->children[2].get(), out);
-        default:
-            return false;
-    }
-}
 
 
 } // namespace
@@ -460,7 +338,7 @@ bool CanPushDownDelimGet(const LogicalOperator* node,
             const auto* vals = static_cast<const LogicalValues*>(node);
             for (const auto& row : vals->rows) {
                 for (const auto& e : row) {
-                    if (ExprReferencesAnyTable(e.get(), outer_tables)) {
+                    if (ExpressionReferencesAnyAllowedTable(e.get(), outer_tables)) {
                         return false;
                     }
                 }
@@ -1129,7 +1007,7 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                     std::vector<std::unique_ptr<Expression>> keep_filters;
                     SplitConjunctions(get->filters);
                     for (auto& f : get->filters) {
-                        if (ExprReferencesAnyTable(f.get(), exposed_left_tables)) {
+                        if (ExpressionReferencesAnyAllowedTable(f.get(), exposed_left_tables)) {
                             corr_filters.push_back(std::move(f));
                         } else {
                             keep_filters.push_back(std::move(f));
@@ -1376,8 +1254,8 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                         return true;
                     }
                     if (!lim->limit_with_ties && eff_offset == nullptr &&
-                        !ExprReferencesAnyTable(lim->limit_count.get(), exposed_left_tables) &&
-                        !ExprReferencesAnyTable(lim->limit_offset.get(), exposed_left_tables) &&
+                        !ExpressionReferencesAnyAllowedTable(lim->limit_count.get(), exposed_left_tables) &&
+                        !ExpressionReferencesAnyAllowedTable(lim->limit_offset.get(), exposed_left_tables) &&
                         lim->children.size() == 1 && lim->children[0] &&
                         lim->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
                         lim->children[0]->children.size() == 1 && lim->children[0]->children[0] &&

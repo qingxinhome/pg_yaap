@@ -11,7 +11,6 @@
 #include "optimizer/rewrite/mark_join_normalization.hpp"
 #include "optimizer/rules/predicate/empty_result_propagation.hpp"
 #include "optimizer/rules/predicate/predicate_ordering.hpp"
-#include "optimizer/rules/predicate/predicate_propagation.hpp"
 #include "optimizer/statistics/relation_statistics.hpp"
 
 #include <algorithm>

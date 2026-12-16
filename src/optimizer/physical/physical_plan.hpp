@@ -73,7 +73,7 @@ protected:
 class PhysicalTableScan : public PhysicalOperator {
 public:
     TableIndex table_index;
-    int pg_rtindex;
+    int host_rtindex;
     unsigned int relid;
     std::string table_name;
     std::vector<ColumnTypeInfo> column_types;
@@ -84,12 +84,12 @@ public:
     TableSampleSpec tablesample;
     TableAccessPath access_path;
 
-    PhysicalTableScan(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name,
+    PhysicalTableScan(TableIndex table_index, int host_rtindex, unsigned int relid, std::string table_name,
                       std::vector<ColumnTypeInfo> column_types,
                       std::vector<ProjectionIndex> projected_columns,
                       std::vector<Expression*> filters, size_t estimated_cardinality)
         : PhysicalOperator(PhysicalOperatorType::TABLE_SCAN, estimated_cardinality),
-          table_index(table_index), pg_rtindex(pg_rtindex), relid(relid), table_name(std::move(table_name)),
+          table_index(table_index), host_rtindex(host_rtindex), relid(relid), table_name(std::move(table_name)),
           column_types(std::move(column_types)), projected_columns(std::move(projected_columns)),
           filters(std::move(filters)) {}
 };

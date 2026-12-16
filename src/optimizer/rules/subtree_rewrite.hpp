@@ -10,6 +10,17 @@
 
 namespace yaap {
 
+inline void
+EnsureProjectedColumn(LogicalGet &get, ProjectionIndex col_idx)
+{
+	for (const auto existing : get.projected_columns)
+	{
+		if (existing.index == col_idx.index)
+			return;
+	}
+	get.projected_columns.push_back(col_idx);
+}
+
 /*
  * Traverses below any LogicalRecursiveCTE boundary before invoking `rewrite_fn`
  * on each non-recursive-CTE maximal subtree, threading a single monotonically

@@ -3,6 +3,7 @@
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/rewrite/constant_null_folding.hpp"
 #include "optimizer/rewrite/constant_propagation.hpp"
+#include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/rules/aggregation/correlated_aggregate_reuse.hpp"
 #include "optimizer/rules/aggregation/eager_aggregation.hpp"
 #include "optimizer/rules/aggregation/scalar_aggregate_fusion.hpp"
@@ -14,6 +15,7 @@
 #include "optimizer/rules/predicate/join_predicate_extraction.hpp"
 #include "optimizer/rules/predicate/predicate_propagation.hpp"
 #include "optimizer/rules/predicate/scan_filter_folding.hpp"
+#include "optimizer/rules/predicate/semi_join_simplification.hpp"
 #include "optimizer/statistics/cardinality_estimator.hpp"
 
 #include <cstddef>
@@ -68,8 +70,13 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	 */
 	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
 
+	SemiJoinSimplification semi_join_simplification;
+	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
+
 	CardinalityEstimator cardinality_estimator(stats_provider_);
-	RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+	if (plan) {
+		cardinality_estimator.Estimate(*plan);
+	}
 
 	JoinOrderOptimizer join_order_optimizer(stats_provider_);
 	RunOptimizer(OptimizerPass::JOIN_ORDER, join_order_optimizer, plan);
@@ -80,8 +87,11 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	 */
 	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
 	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
+	RunOptimizer(OptimizerPass::SEMI_JOIN_SIMPLIFICATION, semi_join_simplification, plan);
 
-	RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+	if (plan) {
+		cardinality_estimator.Estimate(*plan);
+	}
 
 	/*
 	 * Compute the high-water TableIndex once and thread the shared monotonic
@@ -92,7 +102,9 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	EagerAggregation eager_aggregation(stats_provider_, &next_table_index);
 	RunOptimizer(OptimizerPass::EAGER_AGGREGATION, eager_aggregation, plan);
 
-	RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+	if (plan) {
+		cardinality_estimator.Estimate(*plan);
+	}
 
 	ScalarAggregateFusion scalar_aggregate_fusion(&next_table_index);
 	RunOptimizer(OptimizerPass::SCALAR_AGGREGATE_FUSION, scalar_aggregate_fusion, plan);
@@ -110,9 +122,9 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 	 * JoinOrderOptimizer, EagerAggregation, aggregate rewrites, and
 	 * CommonSubplanElimination can introduce or expose new Filter/Order ->
 	 * constant-Projection shapes after PlannerNormalizer finishes. Re-run
-	 * constant propagation + folding here so PhysicalPlanNormalizer stays
-	 * purely physical (no logical expression folding workarounds after
-	 * physical plan generation).
+	 * constant propagation + folding, final column pruning, and residual
+	 * inner-join filter folding here so PhysicalPlanGenerator and
+	 * PhysicalPlanNormalizer remain purely physical.
 	 */
 	bool const_prop_changed = false;
 	PropagateNonNullableProjectionConstants(plan.get(), const_prop_changed);
@@ -121,7 +133,12 @@ LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
 		PruneConstantOrderKeysInPlan(plan);
 	}
 
-	RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);
+	FoldResidualInnerJoinFiltersInPlan(plan);
+
+	if (plan) {
+		cardinality_estimator.Estimate(*plan);
+	}
 
 	return plan;
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "optimizer/optimizer_rule.hpp"
+#include "optimizer/rules/optimizer_rule.hpp"
 
 #include <memory>
 

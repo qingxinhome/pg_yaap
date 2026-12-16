@@ -97,7 +97,11 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 			auto &get = static_cast<LogicalGet &>(op);
 			if (all_outputs_required)
 			{
+				const size_t ncols = std::max(get.output_types.size(), get.output_names.size());
 				get.projected_columns.clear();
+				get.projected_columns.reserve(ncols);
+				for (size_t column_idx = 0; column_idx < ncols; ++column_idx)
+					get.projected_columns.push_back(ProjectionIndex{column_idx});
 				return;
 			}
 
@@ -167,6 +171,8 @@ PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
 				return;
 			auto &projection = static_cast<LogicalProjection &>(op);
 			std::set<BindingKey> child_required;
+			const std::set<size_t> child_tables = OutputTablesOf(op.children[0].get());
+			AddBindingsForTables(required, child_tables, child_required);
 			for (size_t idx = 0; idx < projection.expressions.size(); ++idx)
 			{
 				ColumnBinding output_binding{projection.table_index, ProjectionIndex{idx}};

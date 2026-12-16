@@ -2,6 +2,8 @@
 
 #include "expression/expr_compiler.hpp"
 #include "functions/function_registry.hpp"
+#include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/physical/physical_plan_utils.hpp"
 
 #include <algorithm>
 #include <set>
@@ -15,23 +17,17 @@ namespace {
 
 using OutputColumn = PhysicalOperator::OutputColumn;
 
-void CopyOutputs(PhysicalOperator &target, const PhysicalOperator &source) {
-	target.outputs = source.outputs;
+inline void CopyOutputs(PhysicalOperator &target, const PhysicalOperator &source) {
+	CopyPhysicalOutputs(target, source);
 }
 
-bool BindingEquals(const ColumnBinding &left, const ColumnBinding &right) {
-	return left.table_index.index == right.table_index.index &&
-		   left.column_index.index == right.column_index.index;
+inline bool BindingEquals(const ColumnBinding &left, const ColumnBinding &right) noexcept {
+	return PhysicalBindingEquals(left, right);
 }
 
-bool OutputBindingVisible(const ColumnBinding &binding,
-						  const std::vector<OutputColumn> &visible_outputs) {
-	for (const auto &output : visible_outputs) {
-		if (BindingEquals(output.binding, binding)) {
-			return true;
-		}
-	}
-	return false;
+inline bool OutputBindingVisible(const ColumnBinding &binding,
+								 const std::vector<OutputColumn> &visible_outputs) noexcept {
+	return PhysicalOutputBindingVisible(binding, visible_outputs);
 }
 
 void CollectMaxTableIndex(const PhysicalOperator& op, size_t& max_idx) {
@@ -100,64 +96,8 @@ void CollectMaxTableIndex(const PhysicalOperator& op, size_t& max_idx) {
 	}
 }
 
-void CollectExprColumnBindings(const Expression* expr, std::vector<ColumnBinding>& out) {
-	if (expr == nullptr) {
-		return;
-	}
-	switch (expr->type) {
-		case ExpressionType::BOUND_COLUMN_REF: {
-			const auto& b = static_cast<const BoundColumnRefExpression*>(expr)->binding;
-			for (const auto& existing : out) {
-				if (BindingEquals(existing, b)) {
-					return;
-				}
-			}
-			out.push_back(b);
-			return;
-		}
-		case ExpressionType::BOUND_FUNCTION: {
-			const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
-			for (const auto& ch : fn->children) {
-				CollectExprColumnBindings(ch.get(), out);
-			}
-			return;
-		}
-		case ExpressionType::BOUND_CONJUNCTION: {
-			const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
-			for (const auto& ch : conj->children) {
-				CollectExprColumnBindings(ch.get(), out);
-			}
-			return;
-		}
-		case ExpressionType::BOUND_CASE: {
-			const auto* cs = static_cast<const BoundCaseExpression*>(expr);
-			for (const auto& chk : cs->case_checks) {
-				CollectExprColumnBindings(chk.when_expr.get(), out);
-				CollectExprColumnBindings(chk.then_expr.get(), out);
-			}
-			CollectExprColumnBindings(cs->else_expr.get(), out);
-			return;
-		}
-		case ExpressionType::BOUND_CAST:
-			CollectExprColumnBindings(static_cast<const BoundCastExpression*>(expr)->child.get(), out);
-			return;
-		case ExpressionType::BOUND_AGGREGATE: {
-			const auto* agg = static_cast<const BoundAggregateExpression*>(expr);
-			for (const auto& ch : agg->children) {
-				CollectExprColumnBindings(ch.get(), out);
-			}
-			CollectExprColumnBindings(agg->filter_expr.get(), out);
-			for (const auto& ok : agg->order_by) {
-				CollectExprColumnBindings(ok.expr.get(), out);
-			}
-			for (const auto& da : agg->direct_args) {
-				CollectExprColumnBindings(da.get(), out);
-			}
-			return;
-		}
-		default:
-			return;
-	}
+inline void CollectExprColumnBindings(const Expression *expr, std::vector<ColumnBinding> &out) {
+	CollectUniqueExpressionColumnRefs(expr, out);
 }
 
 std::vector<core::ExprInputColumn> BuildSideExprInputs(const std::vector<OutputColumn>& outputs) {
@@ -703,23 +643,8 @@ size_t CountOutputMatches(const PhysicalOperator* source_op,
 	return matched;
 }
 
-bool IsScalarSubplanNode(const PhysicalOperator* op) {
-	if (op == nullptr) {
-		return false;
-	}
-	if (op->type == PhysicalOperatorType::HASH_GROUP_BY) {
-		return static_cast<const PhysicalHashAggregate*>(op)->groups.empty();
-	}
-	if (op->type == PhysicalOperatorType::MATERIALIZED_CTE &&
-	    op->children.size() == 2 && op->children[1] != nullptr) {
-		return IsScalarSubplanNode(op->children[1].get());
-	}
-	if ((op->type == PhysicalOperatorType::PROJECTION ||
-	     op->type == PhysicalOperatorType::ORDER_BY) &&
-	    op->children.size() == 1 && op->children[0] != nullptr) {
-		return IsScalarSubplanNode(op->children[0].get());
-	}
-	return false;
+inline bool IsScalarSubplanNode(const PhysicalOperator *op) noexcept {
+	return IsScalarPhysicalNode(op);
 }
 
 ColumnBinding InternPhysicalPreProjection(

@@ -25,16 +25,16 @@ enum class IndexScanDirection : uint8_t {
 
 enum class IndexKeyBoundKind : uint8_t {
 	SCALAR_CMP  = 0, /* col <op> scalar_arg */
-	IN_LIST     = 1, /* col = ANY(ARRAY[arg_0, arg_1, ...]) via SK_SEARCHARRAY */
-	IS_NULL     = 2, /* col IS NULL via SK_SEARCHNULL */
-	IS_NOT_NULL = 3, /* col IS NOT NULL via SK_SEARCHNOTNULL */
+	IN_LIST     = 1, /* col = ANY(ARRAY[arg_0, arg_1, ...]) */
+	IS_NULL     = 2, /* col IS NULL */
+	IS_NOT_NULL = 3, /* col IS NOT NULL */
 };
 
 struct IndexScanKeyBound {
 	IndexKeyBoundKind kind = IndexKeyBoundKind::SCALAR_CMP;
 	uint16_t          index_attno = 0;   /* 1-based attribute number in index */
 	uint16_t          table_col_idx = 0; /* 0-based table column index */
-	int16_t           strategy_num = 0;  /* host AM StrategyNumber (e.g. BTLessStrategyNumber..BTGreaterStrategyNumber) */
+	int16_t           strategy_num = 0;  /* host index access-method strategy number */
 	uint32_t          subtype_tag = 0;   /* host strategy subtype OID (0 if default) */
 	uint32_t          collation_tag = 0; /* host collation OID */
 	uint32_t          op_func_id = 0;    /* host operator procedure OID */
@@ -110,7 +110,7 @@ struct TableAccessPath {
 	 * For BITMAP_HEAP_SCAN: exact pages evaluate residual_filters, while lossy /
 	 * recheck pages evaluate all PhysicalTableScan::filters.
 	 * For INDEX_SCAN / INDEX_ONLY_SCAN: evaluates residual_filters (or all filters
-	 * if xs_recheck is set). */
+	 * when the index scan requests a runtime recheck). */
 	std::vector<Expression *>      residual_filters;
 
 	uint64_t                       estimated_index_rows = 0;

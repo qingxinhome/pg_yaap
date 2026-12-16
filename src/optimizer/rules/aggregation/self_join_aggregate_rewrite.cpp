@@ -4,7 +4,7 @@
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/rewrite/binding_remapper.hpp"
-#include "optimizer/rewrite/subtree_rewrite.hpp"
+#include "optimizer/rules/subtree_rewrite.hpp"
 
 #include <algorithm>
 #include <map>

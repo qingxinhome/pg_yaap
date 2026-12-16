@@ -12,6 +12,7 @@ namespace stats_detail {
 
 size_t ClampCardinality(double value, size_t upper_bound);
 size_t MergeMinDelimCard(size_t a, size_t b) noexcept;
+void CapDelimGetCardinality(LogicalOperator *plan, size_t upper_bound) noexcept;
 void CapColumnDistinctCounts(RelationStats &stats);
 void AppendUniqueKeyDedup(std::vector<UniqueKeyInfo> &target, UniqueKeyInfo uk);
 void RemapUniqueKeys(const RelationStats &src_stats,

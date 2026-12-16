@@ -2,8 +2,7 @@
 
 #include "optimizer/analysis/binding_analysis.hpp"
 #include "optimizer/logical_operator.hpp"
-#include "optimizer/optimizer_rule.hpp"
-#include "optimizer/statistics/column_statistics.hpp"
+#include "optimizer/rules/optimizer_rule.hpp"
 
 #include <cstddef>
 #include <map>
@@ -14,20 +13,6 @@
 #include <vector>
 
 namespace yaap {
-
-/*
- * Shared cross-side constant-equality inference helpers (also invoked during
- * FilterPushdown across JOIN_INNER / JOIN_LEFT / JOIN_SEMI / JOIN_ANTI / CROSS_PRODUCT).
- */
-void CollectKnownOutputConstants(
-	const LogicalOperator *op,
-	std::map<BindingKey, const BoundConstantExpression *> &out);
-
-std::unique_ptr<Expression> TryDeriveRightFilterFromLeftConstant(
-	const BoundFunctionExpression *fn,
-	const std::map<BindingKey, const BoundConstantExpression *> &left_const_eqs,
-	const std::set<size_t> &right_tables,
-	const std::map<BindingKey, const BoundConstantExpression *> *right_const_eqs = nullptr);
 
 class PredicatePropagation : public OptimizerRule {
 public:

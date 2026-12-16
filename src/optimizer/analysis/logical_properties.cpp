@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 
 namespace yaap {
 
@@ -341,6 +342,145 @@ SubtreeContainsRecursiveCte(const LogicalOperator *op) noexcept
 			return true;
 	}
 	return false;
+}
+
+void
+CollectKnownOutputConstants(
+	const LogicalOperator *op,
+	std::map<BindingKey, const BoundConstantExpression *> &out)
+{
+	if (!op)
+		return;
+
+	auto scan_exprs = [&](const std::vector<std::unique_ptr<Expression>> &exprs) {
+		std::function<void(const Expression *)> visit = [&](const Expression *e) {
+			if (!e)
+				return;
+			if (e->type == ExpressionType::BOUND_CONJUNCTION)
+			{
+				const auto *conj = static_cast<const BoundConjunctionExpression *>(e);
+				if (conj->conjunction_kind == ConjunctionKind::AND)
+				{
+					for (const auto &ch : conj->children)
+						visit(ch.get());
+				}
+				return;
+			}
+			if (e->type != ExpressionType::BOUND_FUNCTION)
+				return;
+			const auto *fn = static_cast<const BoundFunctionExpression *>(e);
+			if (fn->function_name != "=" || fn->children.size() != 2)
+				return;
+			const BoundColumnRefExpression *col = nullptr;
+			const BoundConstantExpression *con = nullptr;
+			if (fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF)
+			{
+				col = static_cast<const BoundColumnRefExpression *>(fn->children[0].get());
+				con = UnwrapConstantExpr(fn->children[1].get());
+			}
+			else if (fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF)
+			{
+				col = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
+				con = UnwrapConstantExpr(fn->children[0].get());
+			}
+			if (col && con && !con->IsNull() && !IsParamConstant(con))
+				out[ToBindingKey(col->binding)] = con;
+		};
+		for (const auto &expr : exprs)
+			visit(expr.get());
+	};
+
+	switch (op->type)
+	{
+		case LogicalOperatorType::LOGICAL_GET:
+			scan_exprs(static_cast<const LogicalGet *>(op)->filters);
+			return;
+		case LogicalOperatorType::LOGICAL_FILTER: {
+			const auto *f = static_cast<const LogicalFilter *>(op);
+			if (!f->children.empty())
+				CollectKnownOutputConstants(f->children[0].get(), out);
+			scan_exprs(f->expressions);
+			return;
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			const auto *proj = static_cast<const LogicalProjection *>(op);
+			if (!proj->children.empty())
+				CollectKnownOutputConstants(proj->children[0].get(), out);
+			for (size_t i = 0; i < proj->expressions.size(); ++i)
+			{
+				const Expression *pe = proj->expressions[i].get();
+				if (!pe)
+					continue;
+				if (pe->type == ExpressionType::BOUND_CONSTANT)
+				{
+					const auto *con = static_cast<const BoundConstantExpression *>(pe);
+					if (!con->IsNull() && !IsParamConstant(con))
+						out[{proj->table_index.index, i}] = con;
+				}
+				else if (pe->type == ExpressionType::BOUND_COLUMN_REF)
+				{
+					const auto *ref = static_cast<const BoundColumnRefExpression *>(pe);
+					auto it = out.find(ToBindingKey(ref->binding));
+					if (it != out.end())
+						out[{proj->table_index.index, i}] = it->second;
+				}
+			}
+			return;
+		}
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			const auto *agg = static_cast<const LogicalAggregate *>(op);
+			if (!agg->children.empty())
+				CollectKnownOutputConstants(agg->children[0].get(), out);
+			for (size_t i = 0; i < agg->groups.size(); ++i)
+			{
+				const Expression *ge = agg->groups[i].get();
+				if (ge && ge->type == ExpressionType::BOUND_COLUMN_REF)
+				{
+					const auto *ref = static_cast<const BoundColumnRefExpression *>(ge);
+					auto it = out.find(ToBindingKey(ref->binding));
+					if (it != out.end())
+						out[{agg->group_index.index, i}] = it->second;
+				}
+			}
+			return;
+		}
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			const auto *j = static_cast<const LogicalComparisonJoin *>(op);
+			if (j->children.size() == 2)
+			{
+				if (j->join_type == JOIN_INNER)
+				{
+					CollectKnownOutputConstants(j->children[0].get(), out);
+					CollectKnownOutputConstants(j->children[1].get(), out);
+				}
+				else if (j->join_type == JOIN_RIGHT)
+				{
+					CollectKnownOutputConstants(j->children[1].get(), out);
+				}
+				else if (j->join_type != JOIN_FULL)
+				{
+					CollectKnownOutputConstants(j->children[0].get(), out);
+				}
+			}
+			return;
+		}
+		case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+			for (const auto &ch : op->children)
+				CollectKnownOutputConstants(ch.get(), out);
+			return;
+		case LogicalOperatorType::LOGICAL_ORDER:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+		case LogicalOperatorType::LOGICAL_WINDOW:
+			if (!op->children.empty())
+				CollectKnownOutputConstants(op->children[0].get(), out);
+			return;
+		default:
+			return;
+	}
 }
 
 CardinalityBounds

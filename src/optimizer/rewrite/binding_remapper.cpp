@@ -5,20 +5,6 @@
 namespace yaap {
 
 void
-AppendUniqueFilter(std::vector<std::unique_ptr<Expression>> &filters,
-				   std::unique_ptr<Expression> expression)
-{
-	if (!expression)
-		return;
-	for (const auto &existing : filters)
-	{
-		if (existing && existing->Equals(*expression))
-			return;
-	}
-	filters.push_back(std::move(expression));
-}
-
-void
 RemapExpressionBindings(Expression *expression,
 						const std::map<BindingKey, ColumnBinding> &replacements)
 {
