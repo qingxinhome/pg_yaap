@@ -197,7 +197,7 @@ EnsureWindowWriterInitialized(ExecCtx &ctx,
 			heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
 	}
 	buffer::YaapSegmentedTdcInit(&local.writers[part], arena_dp, global.layout_dp,
-		ExecutionTaskSlot(ctx), layout->row_width, rows, heap_cap, 0, "window partition");
+		ExecutionPartialSlot(ctx), layout->row_width, rows, heap_cap, 0, "window partition");
 	local.initialized[part] = 1;
 }
 

@@ -427,7 +427,7 @@ ExecCrossProduct::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		elog(ERROR, "pg_yaap: cross product local sink state missing global payload");
 
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-	const uint32_t slot = ExecutionTaskSlot(ctx);
+	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		elog(ERROR, "pg_yaap: cross product local build registry missing");
 
@@ -484,9 +484,10 @@ ExecCrossProduct::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &
 				local.build_rows, cur_rows + 1u, req_heap, &local.build_rows_dp);
 			auto &global = static_cast<CrossProductGlobalSinkState &>(input.global_state);
 			auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-			if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+			const uint32_t slot = ExecutionPartialSlot(ctx);
+			if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 				elog(ERROR, "pg_yaap: cross product local registry missing after growth");
-			registry[ExecutionTaskSlot(ctx)].build_rows_dp = local.build_rows_dp;
+			registry[slot].build_rows_dp = local.build_rows_dp;
 		}
 		uint8_t *row_ptr = nullptr;
 		if (TupleDataCollectionAppendRow(local.build_rows, &row_ptr) == TDC_INVALID_ROW_INDEX)

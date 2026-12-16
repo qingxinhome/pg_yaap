@@ -25,7 +25,8 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
+#include "runtime/plan_publication.hpp"
 
 namespace pg_yaap {
 namespace pipeline {

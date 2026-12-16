@@ -190,6 +190,13 @@ check_zero_matches \
   src/executor/
 
 check_zero_matches \
+  "src/executor/runtime/ (excluding operator_factory.cpp) must not depend on operators/" \
+  '#include\s+"(executor/)?operators/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/executor/runtime/operator_factory.cpp' \
+  src/executor/runtime/
+
+check_zero_matches \
   "src/executor/ lower modules (common, vector, buffer_manager, row_store) must not depend on operators/, runtime/, or compiler/" \
   '#include\s+"(operators|runtime|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \

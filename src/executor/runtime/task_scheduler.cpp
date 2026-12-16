@@ -18,7 +18,7 @@ extern "C" {
 #include "runtime/execution_trace.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
 
 namespace pg_yaap::pipeline {

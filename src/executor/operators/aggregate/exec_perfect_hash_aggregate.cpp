@@ -757,7 +757,7 @@ ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstat
 	state->perfect_capacity = global.payload->perfect_hash_capacity;
 	state->perfect_row_indices.assign(state->perfect_capacity, TDC_INVALID_ROW_INDEX);
 	auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
-	const uint32_t slot = ExecutionTaskSlot(ctx);
+	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		elog(ERROR, "pg_yaap: perfect hash local registry missing");
 
@@ -807,9 +807,10 @@ ExecPerfectHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSin
 	{
 		auto &global = static_cast<PerfectHashAggGlobalSinkState &>(input.global_state);
 		auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+		const uint32_t slot = ExecutionPartialSlot(ctx);
+		if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 			elog(ERROR, "pg_yaap: perfect hash local registry missing after grow");
-		registry[ExecutionTaskSlot(ctx)] = local.local_tdc_dp;
+		registry[slot] = local.local_tdc_dp;
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }

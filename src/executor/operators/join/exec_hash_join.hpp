@@ -5,6 +5,7 @@ extern "C" {
 #include "utils/dsa.h"
 }
 
+#include "operators/join/hash_join_shared_state.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "row_store/tuple_data_collection.hpp"

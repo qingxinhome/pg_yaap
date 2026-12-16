@@ -37,8 +37,11 @@ extern "C" {
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/epoch_task_loop.hpp"
 #include "runtime/exec_operator.hpp"
+#include "runtime/leader_output_session.hpp"
+#include "runtime/operator_factory.hpp"
 #include "runtime/pipeline.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
+#include "runtime/plan_publication.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
 #include "runtime/pipeline_leader.hpp"
 #include "runtime/execution_trace.hpp"
@@ -46,7 +49,6 @@ extern "C" {
 #include "runtime/runtime_dsm.hpp"
 #include "runtime/task.hpp"
 #include "runtime/task_scheduler.hpp"
-#include "operators/sink/output_sink.hpp"
 #include "common/pipeline_types.hpp"
 
 extern "C" {
@@ -324,23 +326,7 @@ FormatEpochPipelineStats(const void *plan_base,
 					pg_atomic_read_u64(&channels[op.shared_channel_id].payload_dp));
 				if (DsaPointerIsValid(pdp))
 				{
-					if (op.kind == OpKind::BITMAP_HEAP_SCAN)
-					{
-						auto *bp = static_cast<BitmapScanSharedPayload *>(dsa_get_address(dsa, pdp));
-						if (bp != nullptr)
-						{
-							out += ", exact_pages=" + std::to_string(pg_atomic_read_u64(&bp->exact_pages)) +
-								   ", lossy_pages=" + std::to_string(pg_atomic_read_u64(&bp->lossy_pages));
-						}
-					}
-					else if (op.kind == OpKind::INDEX_ONLY_SCAN)
-					{
-						auto *ip = static_cast<IndexScanSharedPayload *>(dsa_get_address(dsa, pdp));
-						if (ip != nullptr)
-						{
-							out += ", heap_fetches=" + std::to_string(pg_atomic_read_u64(&ip->heap_fetches));
-						}
-					}
+					AppendOperatorCustomStats(op.kind, dsa, pdp, out);
 				}
 			}
 			if (control->instrument_timing != 0)
@@ -414,7 +400,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 	volatile bool leader_snapshot_pushed = false;
 	volatile bool jit_exec_active = true;
 	pg_yaap_jit_enter_execution();
-	LeaderOutputSession leader_session;
+	std::unique_ptr<AbstractLeaderOutputSession> const leader_session_owner =
+		CreateLeaderOutputSession();
+	AbstractLeaderOutputSession &leader_session = *leader_session_owner;
 
 	bool success = false;
 	PG_TRY();
@@ -665,7 +653,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			MemoryContext leader_mcxt_val;
 			LeaderCleanupState &cleanup;
 			const PgVector<BackgroundWorkerHandle *> &handles;
-			LeaderOutputSession &leader_session;
+			AbstractLeaderOutputSession &leader_session;
 			uint32 wait_event_id;
 			bool leader_participates;
 			int leader_exec_idx;
@@ -681,7 +669,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 			EpochRunnerImpl(QueryDesc *qd, PgYaapQueryState *st, PipelineSharedControl *ctl,
 			                DsmTaskQueue *q, dsa_area *d, MemoryContext lm, LeaderCleanupState &cl,
-			                const PgVector<BackgroundWorkerHandle *> &h, LeaderOutputSession &ls,
+			                const PgVector<BackgroundWorkerHandle *> &h, AbstractLeaderOutputSession &ls,
 			                uint32 we, bool lp, int lei, const char **fr,
 			                yaap::core::FrozenCompiledPlan &fpi,
 			                PgVector<std::unique_ptr<Pipeline>> &fep, ExecCtx bc)
@@ -758,7 +746,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				{
 					attach_ctx.poll_leader_arg = &leader_session;
 					attach_ctx.poll_leader_hook = [](void *arg) {
-						(void) static_cast<LeaderOutputSession *>(arg)->DrainReadyRingSlots();
+						(void) static_cast<AbstractLeaderOutputSession *>(arg)->DrainReadyRingSlots();
 					};
 				}
 				BindRuntimeParamsToExecCtx(attach_ctx, dsa_val, control);
@@ -784,7 +772,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 					leader_rt.control = control;
 					leader_rt.poll_leader_arg = &leader_session;
 					leader_rt.poll_leader_hook = [](void *arg) {
-						(void) static_cast<LeaderOutputSession *>(arg)->DrainReadyRingSlots();
+						(void) static_cast<AbstractLeaderOutputSession *>(arg)->DrainReadyRingSlots();
 					};
 					TaskScheduler scheduler(leader_rt.exec_ctx, *queue, exec_lookup);
 					scheduler.Advance();
@@ -792,7 +780,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						PipelineSharedControl *control;
 						const PgVector<BackgroundWorkerHandle *> &handles;
 						LeaderCleanupState &cleanup;
-						LeaderOutputSession &leader_session;
+						AbstractLeaderOutputSession &leader_session;
 						bool is_final_output_epoch;
 
 						bool PollAndShouldStop() const {

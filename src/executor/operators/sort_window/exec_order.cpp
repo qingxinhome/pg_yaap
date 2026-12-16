@@ -181,7 +181,7 @@ InitOrderSegmentedWriter(ExecCtx &ctx,
 			heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
 	}
 	buffer::YaapSegmentedTdcInit(&writer, arena_dp, layout_dp,
-		ExecutionTaskSlot(ctx), layout->row_width, rows, heap_cap, 0, "order run");
+		ExecutionPartialSlot(ctx), layout->row_width, rows, heap_cap, 0, "order run");
 }
 
 static void

@@ -831,7 +831,7 @@ ExecRangeJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		elog(ERROR, "pg_yaap: range join local sink state missing global payload");
 
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-	const uint32_t slot = ExecutionTaskSlot(ctx);
+	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		elog(ERROR, "pg_yaap: range join local build registry missing");
 
@@ -931,7 +931,7 @@ ExecRangeJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inp
 			auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 			const uint32_t slot = local.registry_slot != UINT32_MAX
 				? local.registry_slot
-				: ExecutionTaskSlot(ctx);
+				: ExecutionPartialSlot(ctx);
 			if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 				elog(ERROR, "pg_yaap: range join local registry missing during growth");
 			local.build_rows = GrowTdcCopyRows(
@@ -1019,7 +1019,7 @@ ExecRangeJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 	const uint32_t slot = local.registry_slot != UINT32_MAX
 		? local.registry_slot
-		: ExecutionTaskSlot(ctx);
+		: ExecutionPartialSlot(ctx);
 	if (registry != nullptr && slot < global.payload->local_state_slot_count)
 	{
 		const uint64_t released_bytes = registry[slot].charged_bytes;

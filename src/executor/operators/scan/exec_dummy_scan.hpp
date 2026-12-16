@@ -17,6 +17,16 @@ namespace pipeline {
 
 struct OpDescriptor;
 
+struct DummyScanSharedPayload {
+	pg_atomic_uint32 emitted;
+	uint32_t         _pad;
+};
+
+struct ValuesScanSharedPayload {
+	pg_atomic_uint32 next_row;
+	uint32_t         total_rows;
+};
+
 class ExecDummyScan final : public ExecOperator {
 public:
 	explicit ExecDummyScan(dsa_pointer shared_payload_dp = InvalidDsaPointer)

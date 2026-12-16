@@ -390,7 +390,7 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 				heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
 		}
 		buffer::YaapSegmentedTdcInit(&local.writer, ctx.control->shared_segment_arena_root,
-			layout_dp, ExecutionTaskSlot(ctx), row_layout->row_width,
+			layout_dp, ExecutionPartialSlot(ctx), row_layout->row_width,
 			rows, heap_cap, 0, "materialize");
 		local.initialized = true;
 	}

@@ -14,7 +14,8 @@ yaap_test_data_chunk_runtime_srcs = files(
 pg_yaap_sources += files(
   'pipeline_worker_main.cpp',
   'pipeline_leader.cpp',
-  'pipeline_descriptor.cpp',
+  'plan_publication.cpp',
+  'operator_factory.cpp',
   'task.cpp',
   'execution_trace.cpp',
   'execution_trace_export.cpp',

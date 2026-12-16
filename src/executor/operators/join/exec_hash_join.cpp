@@ -443,10 +443,11 @@ UpdateHashJoinLocalBuildRegistry(ExecCtx &ctx,
 	                            HashJoinLocalSinkState &local)
 {
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
-	if (registry == nullptr || ExecutionTaskSlot(ctx) >= payload->local_state_slot_count)
+	const uint32_t slot = ExecutionPartialSlot(ctx);
+	if (registry == nullptr || slot >= payload->local_state_slot_count)
 		elog(ERROR, "pg_yaap: hash join local build registry missing during grow");
-	registry[ExecutionTaskSlot(ctx)].build_keys_dp = local.build_keys_dp;
-	registry[ExecutionTaskSlot(ctx)].build_rows_dp = local.build_rows_dp;
+	registry[slot].build_keys_dp = local.build_keys_dp;
+	registry[slot].build_rows_dp = local.build_rows_dp;
 }
 
 static void
@@ -1080,7 +1081,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		local_capacity);
 	const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(state->build_layout,
 		local_capacity);
-	const uint32_t slot = ExecutionTaskSlot(ctx);
+	const uint32_t slot = ExecutionPartialSlot(ctx);
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		elog(ERROR, "pg_yaap: hash join local build registry missing");
@@ -1148,7 +1149,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		const uint32_t key_heap = TupleDataCollectionDefaultHeapCapacity(state->build_key_layout,
 			segment_rows);
 		const auto key_handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, buffer_state,
-			arena_dp, ExecutionTaskSlot(ctx),
+			arena_dp, slot,
 			global.payload->owner_tag, false);
 		auto *key_segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, key_handle);
 		if (key_segment == nullptr)
@@ -1158,7 +1159,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		TupleDataCollectionInit(state->build_keys, segment_rows,
 			state->build_key_layout->row_width, global.build_key_layout_dp, key_heap);
 		buffer::YaapSegmentedTdcInit(&state->key_segmented, arena_dp, global.build_key_layout_dp,
-			ExecutionTaskSlot(ctx),
+			slot,
 				state->build_key_layout->row_width, segment_rows, key_heap,
 				0, "hash join local key writer", false);
 		state->key_segmented.owner_tag = global.payload->owner_tag;
@@ -1234,12 +1235,12 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		registry[slot].build_rows_dp = state->build_rows_dp;
 		registry[slot].build_key_refs_dp = state->key_refs_dp;
 		registry[slot].build_row_refs_dp = state->row_refs_dp;
-		registry[ExecutionTaskSlot(ctx)].row_count = 0;
-		registry[ExecutionTaskSlot(ctx)].key_heap_used = 0;
-		registry[ExecutionTaskSlot(ctx)].row_heap_used = 0;
-		registry[ExecutionTaskSlot(ctx)].global_row_offset = 0;
-		registry[ExecutionTaskSlot(ctx)].global_key_heap_offset = 0;
-		registry[ExecutionTaskSlot(ctx)].global_row_heap_offset = 0;
+		registry[slot].row_count = 0;
+		registry[slot].key_heap_used = 0;
+		registry[slot].row_heap_used = 0;
+		registry[slot].global_row_offset = 0;
+		registry[slot].global_key_heap_offset = 0;
+		registry[slot].global_row_heap_offset = 0;
 		if (pg_yaap_trace_execution_path)
 			ereport(LOG,
 				(errmsg("pg_yaap hashjoin registry slot=%d keys=" UINT64_FORMAT " rows=" UINT64_FORMAT,
@@ -1365,7 +1366,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				const uint32_t heap_capacity = TupleDataCollectionDefaultHeapCapacity(layout,
 					segment_rows);
 				buffer::YaapSegmentedTdcInit(&writer, global.payload->segment_arena_dp,
-					layout_dp, ExecutionTaskSlot(ctx),
+					layout_dp, ExecutionPartialSlot(ctx),
 					layout->row_width, segment_rows, heap_capacity, 0, name, false);
 				writer.owner_tag = global.payload->owner_tag;
 			};
@@ -1684,8 +1685,9 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	if (global.payload != nullptr && global.payload->direct_segmented_build &&
 		global.payload->build_partition_count > 1)
 	{
+		const uint32_t slot = ExecutionPartialSlot(ctx);
 		if (input.partition_id != UINT32_MAX || input.local_state == nullptr ||
-			ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+			slot >= global.payload->local_state_slot_count)
 			elog(ERROR, "pg_yaap: partitioned segmented hash join expects one producer Combine task per worker");
 		auto &local = static_cast<HashJoinLocalSinkState &>(*input.local_state);
 		auto *local_parts = DsaPointerIsValid(local.partition_state_dp)
@@ -1693,7 +1695,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				local.partition_state_dp)) : nullptr;
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 		if (local_parts == nullptr || registry == nullptr ||
-			ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+			slot >= global.payload->local_state_slot_count)
 			elog(ERROR, "pg_yaap: partitioned segmented hash join Combine state missing");
 
 		for (uint32_t part_idx = 0; part_idx < global.payload->build_partition_count; ++part_idx)
@@ -1746,7 +1748,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		}
 		if (local.spill_store)
 			local.spill_store->Close();
-		registry[ExecutionTaskSlot(ctx)].partition_state_dp = local.partition_state_dp;
+		registry[slot].partition_state_dp = local.partition_state_dp;
 		return SinkCombineResultType::FINISHED;
 	}
 	if (global.payload != nullptr && global.payload->build_partition_count > 1)
@@ -1843,9 +1845,10 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	if (local_state_ptr == nullptr)
 	{
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+		const uint32_t slot = ExecutionPartialSlot(ctx);
+		if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 			elog(ERROR, "pg_yaap: hash join published producer slot missing");
-		const auto &entry = registry[ExecutionTaskSlot(ctx)];
+		const auto &entry = registry[slot];
 		if (!DsaPointerIsValid(entry.build_keys_dp) && entry.row_count == 0)
 			return SinkCombineResultType::FINISHED;
 		published.build_keys_dp = entry.build_keys_dp;
@@ -1867,9 +1870,10 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (!global.payload->build_rows_use_keys)
 			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &local.row_segmented);
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+		const uint32_t slot = ExecutionPartialSlot(ctx);
+		if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 			elog(ERROR, "pg_yaap: direct segmented hash join registry missing");
-		HashJoinLocalBuildRegistryEntry &entry = registry[ExecutionTaskSlot(ctx)];
+		HashJoinLocalBuildRegistryEntry &entry = registry[slot];
 		if (local.key_segmented.row_count > 0 || !DsaPointerIsValid(entry.build_key_segment_desc_dp))
 		{
 			entry.build_key_segment_desc_dp = AppendOrPublishSegmentedDesc(ctx.dsa,

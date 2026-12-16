@@ -6,13 +6,16 @@ extern "C" {
 #include "executor/execdesc.h"
 #include "executor/executor.h"
 #include "executor/tstoreReceiver.h"
+#include "port/atomics.h"
+#include "storage/lwlock.h"
 #include "tcop/dest.h"
 #include "utils/dsa.h"
 #include "utils/snapshot.h"
 }
 
-#include "runtime/pipeline_descriptor.hpp"
 #include "runtime/exec_operator.hpp"
+#include "runtime/leader_output_session.hpp"
+#include "runtime/pipeline_descriptor.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
@@ -25,9 +28,29 @@ namespace pipeline {
 
 class DsmTaskQueue;
 struct OpDescriptor;
-struct OutputSharedPayload;
 struct PipelineSharedControl;
 struct SchemaDescriptor;
+
+inline constexpr uint32_t kMaxOutputRingSlots = 32;
+
+struct OutputSharedPayload {
+	LWLock           mutex;
+	uint32_t         slot_count;
+	uint32_t         default_heap_capacity;
+	uint32_t         free_count;
+	uint32_t         ready_head;
+	uint32_t         ready_tail;
+	uint32_t         ready_count;
+	uint32_t         waiting_workers;
+	uint8_t          ring_needed;
+	uint8_t          ring_initialized;
+	uint8_t          _pad0[2];
+	pg_atomic_uint32 ready_slots_approx;
+	pg_atomic_uint32 receiver_done;
+	dsa_pointer      slot_tdcs[kMaxOutputRingSlots];
+	uint32_t         free_stack[kMaxOutputRingSlots];
+	uint32_t         ready_ring[kMaxOutputRingSlots];
+};
 
 /*
  * LeaderOutputSession:
@@ -37,10 +60,10 @@ struct SchemaDescriptor;
  *   slots incrementally during execution and after worker shutdown, and runs
  *   DestReceiver::rShutdown after ExitParallelMode() on normal completion only.
  */
-class LeaderOutputSession {
+class LeaderOutputSession final : public AbstractLeaderOutputSession {
 public:
 	LeaderOutputSession() = default;
-	~LeaderOutputSession();
+	~LeaderOutputSession() override;
 
 	LeaderOutputSession(const LeaderOutputSession &) = delete;
 	LeaderOutputSession &operator=(const LeaderOutputSession &) = delete;
@@ -54,29 +77,29 @@ public:
 	          const SchemaDescriptor *input_schema,
 	          const TupleDataLayout *layout,
 	          dsa_pointer layout_dp,
-	          dsa_pointer shared_payload_dp);
+	          dsa_pointer shared_payload_dp) override;
 
 	/* Invoke DestReceiver::rStartup before EnterParallelMode(). */
-	void Startup();
+	void Startup() override;
 
 	/* Update whether worker ring buffers are needed after parallel launch. */
-	void SetRingNeeded(bool ring_needed);
+	void SetRingNeeded(bool ring_needed) override;
 
 	/* Zero-copy fast path when Leader executes OutputSink::SinkChunk. */
 	bool EmitChunkDirect(PipelineChunk &in);
 
 	/* Drain any ready ring slots published by background workers. Returns false
 	 * when DestReceiver::receiveSlot requests early termination. */
-	bool DrainReadyRingSlots();
+	bool DrainReadyRingSlots() override;
 
 	/* Invoke DestReceiver::rShutdown after ExitParallelMode() on success. */
-	void Shutdown();
+	void Shutdown() override;
 
 	/* Release local contexts/slots on error unwind without rShutdown. */
-	void CleanupOnError();
+	void CleanupOnError() override;
 
 	bool receiver_done() const { return receiver_done_; }
-	bool started() const { return started_; }
+	bool started() const override { return started_; }
 
 private:
 	void SignalReceiverDoneLocked();
@@ -151,9 +174,9 @@ public:
 	dsa_pointer             layout_dp() const { return layout_dp_; }
 	dsa_pointer             shared_payload_dp() const { return shared_payload_dp_; }
 
-	void BindLeaderOutputSession(LeaderOutputSession *session) override
+	void BindLeaderOutputSession(AbstractLeaderOutputSession *session) override
 	{
-		leader_session_ = session;
+		leader_session_ = static_cast<LeaderOutputSession *>(session);
 	}
 
 	void InitializeSharedSinkState(ExecCtx &ctx) override;

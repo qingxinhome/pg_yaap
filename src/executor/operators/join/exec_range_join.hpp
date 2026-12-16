@@ -2,6 +2,8 @@
 
 extern "C" {
 #include "postgres.h"
+#include "port/atomics.h"
+#include "storage/lwlock.h"
 #include "utils/dsa.h"
 }
 
@@ -14,6 +16,32 @@ extern "C" {
 
 namespace pg_yaap {
 namespace pipeline {
+
+struct RangeJoinLocalBuildRegistryEntry {
+	dsa_pointer build_rows_dp;
+	uint64_t    charged_bytes;
+	uint32_t    row_count;
+	uint32_t    _pad0;
+};
+
+struct RangeJoinSharedPayload {
+	LWLock           mutex;
+	uint64_t         global_tdc_charged_bytes;
+	uint64_t         finalize_charged_bytes;
+	uint32_t         local_state_slot_count;
+	bool             finalized;
+	uint8_t          mode; /* 1 = PMJ, 2 = IEJoin */
+	uint8_t          _pad0[2];
+	pg_atomic_uint32 release_state;
+	uint32_t         combined_row_count;
+	dsa_pointer      local_build_registry_dp;
+	dsa_pointer      build_rows_dp;
+	dsa_pointer      sorted_l1_dp;
+	dsa_pointer      sorted_l2_dp;
+	dsa_pointer      perm_p_dp;
+	dsa_pointer      prefix_l1_dp;
+	dsa_pointer      prefix_l2_dp;
+};
 
 class RangeJoinGlobalSinkState final : public GlobalSinkState {
 public:

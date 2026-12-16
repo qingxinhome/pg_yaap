@@ -50,6 +50,39 @@ extern "C" {
 
 namespace pg_yaap::pipeline {
 
+struct IndexScanPartitionRuntimeState {
+	dsa_pointer pscan_dp;
+	BlockNumber nblocks;
+	uint32_t    _pad;
+};
+
+struct IndexScanSharedPayload {
+	dsa_pointer      pscan_dp;
+	pg_atomic_uint64 heap_fetches;
+	pg_atomic_uint32 next_partition;
+	BlockNumber      total_blocks;
+	uint32_t         n_partitions;
+	uint32_t         max_workers;
+	uint8_t          claim_partitions_atomically;
+	uint8_t          _pad[3];
+};
+
+inline size_t
+IndexScanPartitionStatesOffset() noexcept
+{
+	const size_t align = alignof(IndexScanPartitionRuntimeState);
+	return (sizeof(IndexScanSharedPayload) + align - 1) & ~(align - 1);
+}
+
+inline IndexScanPartitionRuntimeState *
+IndexScanPartitionStates(IndexScanSharedPayload *payload) noexcept
+{
+	if (payload == nullptr || payload->n_partitions == 0)
+		return nullptr;
+	return reinterpret_cast<IndexScanPartitionRuntimeState *>(
+		reinterpret_cast<char *>(payload) + IndexScanPartitionStatesOffset());
+}
+
 class IndexScanGlobalState final : public GlobalSourceState {
 public:
 	dsa_area               *dsa = nullptr;

@@ -2120,7 +2120,7 @@ ExecHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			PG_END_TRY();
 			LWLockRelease(&part.mutex);
 		}
-		ReleaseWorkerBypassSlabs(ctx, global.payload, ExecutionTaskSlot(ctx));
+		ReleaseWorkerBypassSlabs(ctx, global.payload, ExecutionPartialSlot(ctx));
 		local.bypass_slab_dp = InvalidDsaPointer;
 		local.bypass_slab_base = nullptr;
 		local.bypass_slab_offset = 0;

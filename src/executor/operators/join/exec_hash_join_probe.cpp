@@ -34,7 +34,7 @@ struct ProbeWriterLocal {
 		          PgMemoryContextAllocator<buffer::YaapSegmentedTdc>(ctx.mcxt))
 		, last_used(n_partitions, 0,
 		            PgMemoryContextAllocator<uint64_t>(ctx.mcxt))
-		, slot(ExecutionTaskSlot(ctx)) {}
+		, slot(ExecutionPartialSlot(ctx)) {}
 };
 
 struct ProbeSourceGlobal final : GlobalSourceState {
