@@ -49,17 +49,21 @@ YaapSegmentEvictFromArenas(dsa_area *dsa,
 	uint64_t freed = 0;
 	if (DsaPointerIsValid(large_arena_dp))
 	{
-		freed += YaapSharedSegmentArenaEvictPublished(
-			dsa, buffer_state, large_arena_dp, spill_fileset, mcxt,
-			bytes_needed, exclude, owner_tag);
+		freed += yaap::postgres::InvokePgKernelCall([&]() {
+			return YaapSharedSegmentArenaEvictPublished(
+				dsa, buffer_state, large_arena_dp, spill_fileset, mcxt,
+				bytes_needed, exclude, owner_tag);
+		});
 		if (freed >= bytes_needed)
 			return freed;
 	}
 	if (DsaPointerIsValid(std_arena_dp))
 	{
-		freed += YaapSharedSegmentArenaEvictPublished(
-			dsa, buffer_state, std_arena_dp, spill_fileset, mcxt,
-			bytes_needed - freed, exclude, owner_tag);
+		freed += yaap::postgres::InvokePgKernelCall([&]() {
+			return YaapSharedSegmentArenaEvictPublished(
+				dsa, buffer_state, std_arena_dp, spill_fileset, mcxt,
+				bytes_needed - freed, exclude, owner_tag);
+		});
 	}
 	return freed;
 }
@@ -102,7 +106,10 @@ YaapSegmentSpillPublishedChain(dsa_area *dsa,
 			const YaapSegmentHandle handle{
 				segment->arena_id, segment->segment_id, segment->generation};
 			YaapSpillExtent extent{};
-			if (!YaapSharedSegmentSpill(dsa, buffer_state, handle, arena_dp, &spill, &extent))
+			if (!yaap::postgres::InvokePgKernelCall([&]() {
+					return YaapSharedSegmentSpill(
+						dsa, buffer_state, handle, arena_dp, &spill, &extent);
+				}))
 				break;
 			++spilled_count;
 			if (!force && stop_when_under_soft_limit && !YaapBufferOverSoftLimit(buffer_state))
@@ -147,8 +154,11 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 				YAAP_ERROR("pg_yaap: %s spill fileset missing", ctx_label);
 			YaapSpillStore spill(mcxt);
 			spill.AttachSharedFileSet(spill_fileset, segment->spill_extent.file_name);
-			if (YaapSharedSegmentReload(dsa, buffer_state, handle, arena_dp,
-			                            &spill, segment->spill_extent, lease))
+			if (yaap::postgres::InvokePgKernelCall([&]() {
+					return YaapSharedSegmentReload(
+						dsa, buffer_state, handle, arena_dp,
+						&spill, segment->spill_extent, lease);
+				}))
 				return;
 			if (YaapSegmentEvictFromArenas(dsa, buffer_state, large_arena_dp, std_arena_dp,
 			                               spill_fileset, mcxt, segment->capacity, handle) > 0)

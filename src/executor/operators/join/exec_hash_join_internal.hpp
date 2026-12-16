@@ -27,7 +27,6 @@ extern "C" {
 #include "runtime/pipeline_expr_eval.hpp"
 #include "operators/join/exec_hash_join_combine.hpp"
 #include "operators/join/exec_hash_join_fast_probe.hpp"
-#include "operators/scan/exec_seq_scan.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "buffer_manager/yaap_segment_lifecycle.hpp"

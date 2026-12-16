@@ -233,15 +233,14 @@ AcquireWindowTdcAppendSlot(ExecCtx &ctx,
 		{
 			if (budget != nullptr && ctx.control != nullptr)
 			{
-				uint64_t freed = 0;
-				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-					freed += buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->large_shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
-				if (freed == 0 && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-					(void) buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
+				(void) buffer::YaapSegmentEvictFromArenas(
+					ctx.dsa,
+					budget,
+					ctx.control->large_shared_segment_arena_root,
+					ctx.control->shared_segment_arena_root,
+					&ctx.control->spill_fileset,
+					ctx.mcxt,
+					1024u * 1024u);
 			}
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, heap, &handle, out_store, out_row))
 				YAAP_ERROR("pg_yaap: window memory budget exhausted");

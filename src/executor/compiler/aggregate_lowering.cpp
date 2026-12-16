@@ -332,9 +332,9 @@ ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
 	out.input_is_string = (yaap::core::CanonicalBankType(compiled.phys) == PhysicalType::STRING);
 	out.input_flags = ColumnSchemaToTdcFlags(cs0);
 	if (compiled.type.id == yaap::core::LogicalTypeId::INTERVAL)
-		out.input_flags |= static_cast<uint8_t>(buffer::kTdcColFlagIsInterval);
+		out.input_flags |= static_cast<uint8_t>(pipeline::kTdcColFlagIsInterval);
 	else if (compiled.type.id == yaap::core::LogicalTypeId::TIMETZ)
-		out.input_flags |= static_cast<uint8_t>(buffer::kTdcColFlagIsTimetz);
+		out.input_flags |= static_cast<uint8_t>(pipeline::kTdcColFlagIsTimetz);
 	out.collation_oid = NormalizeSortCollationOid(agg->return_type, arg0->return_type);
 
 	ExprCompileResult compiled2{};

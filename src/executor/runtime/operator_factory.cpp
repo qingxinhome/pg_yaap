@@ -10,11 +10,15 @@
 
 extern "C" {
 #include "postgres.h"
+#include "miscadmin.h"
 #include "utils/elog.h"
 }
 
 #include <memory>
 #include <string>
+
+#include "postgres/compat/pg_cpp_guard.hpp"
+#include "vector/chunk_pool.hpp"
 
 #include "operators/aggregate/exec_hash_aggregate.hpp"
 #include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
@@ -43,6 +47,7 @@ extern "C" {
 #include "runtime/operator_factory.hpp"
 #include "runtime/pipeline.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
+#include "runtime/recursive/recursive_iteration.hpp"
 
 namespace pg_yaap::pipeline {
 
@@ -468,6 +473,136 @@ std::unique_ptr<AbstractLeaderOutputSession>
 CreateLeaderOutputSession()
 {
 	return std::make_unique<LeaderOutputSession>();
+}
+
+namespace {
+
+class MaterializeSpoolWriter final : public recursive::AbstractSpoolWriter {
+public:
+	MaterializeSpoolWriter(ExecCtx &ctx,
+	                       const TupleDataLayout &layout,
+	                       dsa_pointer layout_dp,
+	                       dsa_pointer payload_dp)
+		: ctx_(ctx), layout_(layout), layout_dp_(layout_dp), payload_dp_(payload_dp) {}
+
+	void WriteChunk(PipelineChunk &chunk) override
+	{
+		if (chunk.count == 0)
+			return;
+		EnsureInit();
+		OperatorSinkInput in{*gs_, *ls_};
+		(void) op_->SinkChunk(ctx_, chunk, in);
+	}
+
+	void Finish() override
+	{
+		if (!initialized_)
+			return;
+		OperatorSinkCombineInput comb{ls_.get(), *gs_, UINT32_MAX};
+		(void) op_->FinishLocalSink(ctx_, comb);
+		ls_.reset();
+		gs_.reset();
+		op_.reset();
+		initialized_ = false;
+	}
+
+private:
+	void EnsureInit()
+	{
+		if (initialized_)
+			return;
+		op_ = std::make_unique<ExecMaterialize>(
+			&layout_, layout_dp_, payload_dp_, InvalidDsaPointer, /*sink_only=*/true);
+		gs_ = op_->GetGlobalSinkState(ctx_);
+		ls_ = op_->GetLocalSinkState(ctx_, *gs_);
+		initialized_ = true;
+	}
+
+	ExecCtx &ctx_;
+	const TupleDataLayout &layout_;
+	dsa_pointer layout_dp_;
+	dsa_pointer payload_dp_;
+	std::unique_ptr<ExecMaterialize> op_;
+	std::unique_ptr<GlobalSinkState> gs_;
+	std::unique_ptr<LocalSinkState> ls_;
+	bool initialized_ = false;
+};
+
+}  // namespace
+
+recursive::RecursiveSpoolOps
+CreateRecursiveMaterializeSpoolOps()
+{
+	recursive::RecursiveSpoolOps ops;
+	ops.create_retained_spool = [](dsa_area *dsa) -> dsa_pointer {
+		const dsa_pointer dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return CreateMaterializeShared(dsa);
+		});
+		if (!DsaPointerIsValid(dp))
+			return InvalidDsaPointer;
+		auto *shared = static_cast<MaterializeShared *>(dsa_get_address(dsa, dp));
+		shared->retain_until_query_end = 1;
+		return dp;
+	};
+	ops.get_total_rows = [](dsa_area *dsa, dsa_pointer spool_dp) -> uint64_t {
+		const auto *ms = static_cast<const MaterializeShared *>(
+			dsa_get_address(dsa, spool_dp));
+		return ms != nullptr
+			? pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&ms->total_rows))
+			: 0;
+	};
+	ops.append_chains_copy = [](dsa_area *dsa, dsa_pointer dst_dp, dsa_pointer src_dp) {
+		AppendMaterializeChainsCopy(dsa, dst_dp, src_dp);
+	};
+	ops.retire_spool_segments = [](ExecCtx &ctx, dsa_pointer spool_dp) {
+		RetireMaterializeShared(ctx, spool_dp);
+	};
+	ops.free_chain_nodes_only = [](dsa_area *dsa, dsa_pointer spool_dp) {
+		FreeMaterializeChainNodesOnly(dsa, spool_dp);
+	};
+	ops.create_lazy_writer = [](ExecCtx &ctx,
+	                            const TupleDataLayout &layout,
+	                            dsa_pointer layout_dp,
+	                            dsa_pointer spool_dp)
+		-> std::unique_ptr<recursive::AbstractSpoolWriter> {
+		return std::make_unique<MaterializeSpoolWriter>(ctx, layout, layout_dp, spool_dp);
+	};
+	ops.stream_spool_chunks = [](ExecCtx &ctx,
+	                             dsa_area *dsa,
+	                             const TupleDataLayout *layout,
+	                             dsa_pointer layout_dp,
+	                             dsa_pointer spool_dp,
+	                             const std::function<void(PipelineChunk &)> &on_chunk) {
+		LocalChunkPool chunk_pool;
+		const dsa_pointer src_scan_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return CreateMaterializeScan(dsa);
+		});
+		struct ScanDsaGuard {
+			dsa_area *dsa = nullptr;
+			dsa_pointer dp = InvalidDsaPointer;
+			~ScanDsaGuard() noexcept
+			{
+				if (dsa != nullptr && DsaPointerIsValid(dp))
+					dsa_free(dsa, dp);
+			}
+		} scan_guard{dsa, src_scan_dp};
+		ExecMaterialize src_op(layout, layout_dp, spool_dp, src_scan_dp);
+		auto gs = src_op.GetGlobalSourceState(ctx);
+		auto ls = src_op.GetLocalSourceState(ctx, *gs);
+		OperatorSourceInput src_in{*gs, *ls};
+		ChunkLease lease = chunk_pool.Acquire();
+		for (;;)
+		{
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			lease.chunk->reset();
+			if (src_op.GetData(ctx, *lease.chunk, src_in) == SourceResultType::FINISHED)
+				break;
+			if (lease.chunk->count > 0)
+				on_chunk(*lease.chunk);
+		}
+		chunk_pool.Release(&lease);
+	};
+	return ops;
 }
 
 dsa_pointer

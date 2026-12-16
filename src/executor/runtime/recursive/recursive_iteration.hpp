@@ -22,8 +22,8 @@ extern "C" {
 
 #include <cstdint>
 #include <functional>
-#include <vector>
 
+#include "common/memory.hpp"
 #include "common/pipeline_types.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "row_store/tuple_data_layout.hpp"
@@ -68,7 +68,10 @@ struct TrackedSpool {
 class RecursiveSpoolTracker {
 public:
 	RecursiveSpoolTracker(PipelineEpochRunner &runner, const RecursiveSpoolOps &ops)
-		: runner_(runner), ops_(ops) {}
+		: runner_(runner),
+		  ops_(ops),
+		  tracked_spools_(PgMemoryContextAllocator<TrackedSpool>(runner.leader_mcxt())),
+		  tracked_dsa_allocs_(PgMemoryContextAllocator<dsa_pointer>(runner.leader_mcxt())) {}
 
 	~RecursiveSpoolTracker() { RetireAllTracked(); }
 
@@ -87,8 +90,8 @@ public:
 private:
 	PipelineEpochRunner &runner_;
 	const RecursiveSpoolOps &ops_;
-	std::vector<TrackedSpool> tracked_spools_;
-	std::vector<dsa_pointer> tracked_dsa_allocs_;
+	PgVector<TrackedSpool> tracked_spools_;
+	PgVector<dsa_pointer> tracked_dsa_allocs_;
 };
 
 struct RecursiveFixpointCallbacks {

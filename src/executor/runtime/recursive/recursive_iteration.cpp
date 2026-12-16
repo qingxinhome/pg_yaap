@@ -4,6 +4,7 @@ extern "C" {
 #include "miscadmin.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "runtime/recursive/recursive_seen_set.hpp"
 #include "vector/chunk_pool.hpp"
@@ -125,7 +126,7 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 		yaap::core::FrozenCompiledPlan recursive_plan;
 		for (;;)
 		{
-			CHECK_FOR_INTERRUPTS();
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 			const uint64_t r_rows = ops.get_total_rows(dsa, working_dp);
 			if (r_rows == 0 || (spec.has_outer_row_cap && accum_rows_emitted >= spec.outer_row_cap))
 			{
@@ -182,10 +183,12 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 	}
 	else
 	{
-		MemoryContext dedup_mcxt = AllocSetContextCreate(
-			runner.leader_mcxt(),
-			"pg_yaap recursive union dedup",
-			ALLOCSET_DEFAULT_SIZES);
+		MemoryContext dedup_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+			return AllocSetContextCreate(
+				runner.leader_mcxt(),
+				"pg_yaap recursive union dedup",
+				ALLOCSET_DEFAULT_SIZES);
+		});
 		struct DedupMcxtGuard {
 			MemoryContext ctx = nullptr;
 			~DedupMcxtGuard()
@@ -204,7 +207,7 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 
 			for (;;)
 			{
-				CHECK_FOR_INTERRUPTS();
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				const uint64_t r_rows = ops.get_total_rows(dsa, raw_round_dp);
 				if (r_rows == 0)
 				{
@@ -238,7 +241,7 @@ ExecuteRecursiveFixpoint(const RecursiveFixpointSpec &spec,
 						for (uint16_t r = 0; r < in_chunk.count; ++r)
 						{
 							if ((r & 63u) == 0)
-								CHECK_FOR_INTERRUPTS();
+								yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 							TupleDataCollection *blk = nullptr;
 							const uint8_t *row_ptr = nullptr;
 							if (seen.InsertIfNovel(in_chunk, r, &blk, &row_ptr))

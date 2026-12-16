@@ -17,6 +17,7 @@
  */
 
 #include <cassert>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -110,6 +111,25 @@ dsa_allocate_extended(dsa_area *area, Size size, int flags)
 	(void) size;
 	(void) flags;
 	std::abort();
+}
+
+#undef vsnprintf
+#undef snprintf
+
+int
+pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args)
+{
+	return ::vsnprintf(str, count, fmt, args);
+}
+
+int
+pg_snprintf(char *str, size_t count, const char *fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	const int n = ::vsnprintf(str, count, fmt, args);
+	va_end(args);
+	return n;
 }
 
 int
@@ -296,7 +316,7 @@ TestRowCopyPrimitives()
 	std::memcpy(&got_agg_str2, dst_row1 + layout->aggregates()[1].offset, sizeof(got_agg_str2));
 	assert(ReadStringFromTdc(dst_tdc, got_agg_str2) == kAggStr2);
 
-	/* 3. Explicit CopyFixedRow + RelocateStringRefs into a third standalone TDC. */
+	/* 3. Explicit CopyFixedRow + RelocateStringRefs and raw-heap CopyRowWithHeap into a third standalone TDC. */
 	TupleDataCollection *third_tdc = nullptr;
 	auto third_buf = AllocStandaloneTdc(layout, 4, 1024, third_tdc);
 	uint8_t *third_row0 = nullptr;
@@ -311,6 +331,21 @@ TestRowCopyPrimitives()
 	std::memcpy(&third_long, third_row0 + layout->columns[2].offset, sizeof(third_long));
 	assert(third_long.tail.heap.offset == 0u);
 	assert(ReadStringFromTdc(third_tdc, third_long) == kLong);
+
+	uint8_t *third_row1 = nullptr;
+	assert(TupleDataCollectionAppendRow(third_tdc, &third_row1) == 1);
+	CopyRowWithHeap(
+		layout,
+		reinterpret_cast<const char *>(TupleDataCollectionHeapConst(dst_tdc)),
+		dst_row0,
+		third_tdc,
+		third_row1);
+	TdcStringRef third_row1_long{};
+	TdcStringRef third_row1_agg{};
+	std::memcpy(&third_row1_long, third_row1 + layout->columns[2].offset, sizeof(third_row1_long));
+	std::memcpy(&third_row1_agg, third_row1 + layout->aggregates()[1].offset, sizeof(third_row1_agg));
+	assert(ReadStringFromTdc(third_tdc, third_row1_long) == kLong);
+	assert(ReadStringFromTdc(third_tdc, third_row1_agg) == kAggStr);
 }
 
 static void

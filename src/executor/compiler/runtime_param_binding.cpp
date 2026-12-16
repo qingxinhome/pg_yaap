@@ -464,7 +464,7 @@ BindAndPublishRuntimeParams(QueryDesc *queryDesc,
 	if (state == nullptr || state->runtime_dsa == nullptr || state->runtime_dsm == nullptr)
 		return specs.empty();
 
-	shm_toc *toc = shm_toc_attach(pg_yaap::buffer::PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
+	shm_toc *toc = shm_toc_attach(pg_yaap::pipeline::PIPELINE_DSM_MAGIC, dsm_segment_address(state->runtime_dsm));
 	if (toc == nullptr)
 		return specs.empty();
 	auto *control = static_cast<pipeline::PipelineSharedControl *>(

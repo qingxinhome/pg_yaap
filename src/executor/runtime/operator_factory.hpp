@@ -29,7 +29,13 @@ struct ExecCtx;
 struct Pipeline;
 struct PipelineSharedControl;
 
+namespace recursive {
+struct RecursiveSpoolOps;
+}  // namespace recursive
+
 std::unique_ptr<AbstractLeaderOutputSession> CreateLeaderOutputSession();
+
+recursive::RecursiveSpoolOps CreateRecursiveMaterializeSpoolOps();
 
 dsa_pointer AllocateStageAuxState(OpKind kind,
                                   bool is_source_stage,

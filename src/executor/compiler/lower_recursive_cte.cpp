@@ -1,15 +1,8 @@
 #include "compiler/lower_recursive_cte.hpp"
 
 #include "compiler/pipeline_compiler_internal.hpp"
-#include "operators/scan/exec_materialize.hpp"
+#include "runtime/operator_factory.hpp"
 #include "runtime/recursive/recursive_executor.hpp"
-#include "runtime/sink.hpp"
-#include "runtime/source.hpp"
-#include "vector/chunk_pool.hpp"
-
-extern "C" {
-#include "miscadmin.h"
-}
 
 #include <algorithm>
 #include <limits>
@@ -202,123 +195,6 @@ WrapBranchAsMaterializeSink(CompiledStream &br,
 	mat_sink.body.materialize.layout = layout_off;
 	builder.SetSinkPrebuilt(br.pipeline_id, mat_sink);
 	return true;
-}
-
-class MaterializeSpoolWriter final : public pipeline::recursive::AbstractSpoolWriter {
-public:
-	MaterializeSpoolWriter(pipeline::ExecCtx &ctx,
-	                       const TupleDataLayout &layout,
-	                       dsa_pointer layout_dp,
-	                       dsa_pointer payload_dp)
-		: ctx_(ctx), layout_(layout), layout_dp_(layout_dp), payload_dp_(payload_dp) {}
-
-	void WriteChunk(pipeline::PipelineChunk &chunk) override
-	{
-		if (chunk.count == 0)
-			return;
-		EnsureInit();
-		pipeline::OperatorSinkInput in{*gs_, *ls_};
-		(void) op_->SinkChunk(ctx_, chunk, in);
-	}
-
-	void Finish() override
-	{
-		if (!initialized_)
-			return;
-		pipeline::OperatorSinkCombineInput comb{ls_.get(), *gs_, UINT32_MAX};
-		(void) op_->FinishLocalSink(ctx_, comb);
-		ls_.reset();
-		gs_.reset();
-		op_.reset();
-		initialized_ = false;
-	}
-
-private:
-	void EnsureInit()
-	{
-		if (initialized_)
-			return;
-		op_ = std::make_unique<pipeline::ExecMaterialize>(
-			&layout_, layout_dp_, payload_dp_, InvalidDsaPointer, /*sink_only=*/true);
-		gs_ = op_->GetGlobalSinkState(ctx_);
-		ls_ = op_->GetLocalSinkState(ctx_, *gs_);
-		initialized_ = true;
-	}
-
-	pipeline::ExecCtx &ctx_;
-	const TupleDataLayout &layout_;
-	dsa_pointer layout_dp_;
-	dsa_pointer payload_dp_;
-	std::unique_ptr<pipeline::ExecMaterialize> op_;
-	std::unique_ptr<pipeline::GlobalSinkState> gs_;
-	std::unique_ptr<pipeline::LocalSinkState> ls_;
-	bool initialized_ = false;
-};
-
-pipeline::recursive::RecursiveSpoolOps
-MakeMaterializeSpoolOps()
-{
-	pipeline::recursive::RecursiveSpoolOps ops;
-	ops.create_retained_spool = [](dsa_area *dsa) -> dsa_pointer {
-		const dsa_pointer dp = pipeline::CreateMaterializeShared(dsa);
-		if (!DsaPointerIsValid(dp))
-			return InvalidDsaPointer;
-		auto *shared = static_cast<pipeline::MaterializeShared *>(dsa_get_address(dsa, dp));
-		shared->retain_until_query_end = 1;
-		return dp;
-	};
-	ops.get_total_rows = [](dsa_area *dsa, dsa_pointer spool_dp) -> uint64_t {
-		const auto *ms = static_cast<const pipeline::MaterializeShared *>(
-			dsa_get_address(dsa, spool_dp));
-		return ms != nullptr
-			? pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&ms->total_rows))
-			: 0;
-	};
-	ops.append_chains_copy = [](dsa_area *dsa, dsa_pointer dst_dp, dsa_pointer src_dp) {
-		pipeline::AppendMaterializeChainsCopy(dsa, dst_dp, src_dp);
-	};
-	ops.retire_spool_segments = [](pipeline::ExecCtx &ctx, dsa_pointer spool_dp) {
-		pipeline::RetireMaterializeShared(ctx, spool_dp);
-	};
-	ops.free_chain_nodes_only = [](dsa_area *dsa, dsa_pointer spool_dp) {
-		pipeline::FreeMaterializeChainNodesOnly(dsa, spool_dp);
-	};
-	ops.create_lazy_writer = [](pipeline::ExecCtx &ctx,
-	                            const TupleDataLayout &layout,
-	                            dsa_pointer layout_dp,
-	                            dsa_pointer spool_dp)
-		-> std::unique_ptr<pipeline::recursive::AbstractSpoolWriter> {
-		return std::make_unique<MaterializeSpoolWriter>(ctx, layout, layout_dp, spool_dp);
-	};
-	ops.stream_spool_chunks = [](pipeline::ExecCtx &ctx,
-	                             dsa_area *dsa,
-	                             const TupleDataLayout *layout,
-	                             dsa_pointer layout_dp,
-	                             dsa_pointer spool_dp,
-	                             const std::function<void(pipeline::PipelineChunk &)> &on_chunk) {
-		pipeline::LocalChunkPool chunk_pool;
-		const dsa_pointer src_scan_dp = pipeline::CreateMaterializeScan(dsa);
-		{
-			pipeline::ExecMaterialize src_op(layout, layout_dp, spool_dp, src_scan_dp);
-			auto gs = src_op.GetGlobalSourceState(ctx);
-			auto ls = src_op.GetLocalSourceState(ctx, *gs);
-			pipeline::OperatorSourceInput src_in{*gs, *ls};
-			pipeline::ChunkLease lease = chunk_pool.Acquire();
-			for (;;)
-			{
-				CHECK_FOR_INTERRUPTS();
-				lease.chunk->reset();
-				if (src_op.GetData(ctx, *lease.chunk, src_in) ==
-				    pipeline::SourceResultType::FINISHED)
-					break;
-				if (lease.chunk->count > 0)
-					on_chunk(*lease.chunk);
-			}
-			chunk_pool.Release(&lease);
-		}
-		dsa_free(dsa, src_scan_dp);
-	};
-	return ops;
 }
 
 struct RecursiveLoweringSession {
@@ -602,7 +478,9 @@ LowerAndExecuteRecursiveNode(const PhysicalRecursiveCTE &rec,
 	TupleDataLayoutSpec scan_layout{};
 	if (!BuildColumnOnlyLayout(scan_schema, scan_layout))
 		return false;
-	const dsa_pointer scan_layout_dp = SerializeTupleDataLayout(scan_layout, dsa);
+	const dsa_pointer scan_layout_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return SerializeTupleDataLayout(scan_layout, dsa);
+	});
 	if (!DsaPointerIsValid(scan_layout_dp))
 		return false;
 	sess.tracker.TrackDsaAlloc(scan_layout_dp);
@@ -718,7 +596,7 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 		return false;
 	}
 
-	const auto spool_ops = MakeMaterializeSpoolOps();
+	const auto spool_ops = pipeline::CreateRecursiveMaterializeSpoolOps();
 	return pipeline::recursive::RunRecursiveExecutionSession(
 		queryDesc,
 		state,
@@ -750,11 +628,18 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 			{
 				if (failure_reason != nullptr && *failure_reason == nullptr)
 				{
-					*failure_reason = sess.compile_error.empty()
-						? "pg_yaap: failed to execute recursive CTE fixpoint"
-						: MemoryContextStrdup(
-							state->context,
-							("pg_yaap: failed to execute recursive CTE fixpoint: " + sess.compile_error).c_str());
+					if (sess.compile_error.empty())
+					{
+						*failure_reason = "pg_yaap: failed to execute recursive CTE fixpoint";
+					}
+					else
+					{
+						const std::string msg =
+							"pg_yaap: failed to execute recursive CTE fixpoint: " + sess.compile_error;
+						*failure_reason = yaap::postgres::InvokePgKernelCall([&]() {
+							return MemoryContextStrdup(state->context, msg.c_str());
+						});
+					}
 				}
 				return false;
 			}
@@ -765,11 +650,18 @@ ExecuteRecursiveOptimizerPlan(QueryDesc *queryDesc,
 			{
 				if (failure_reason != nullptr && *failure_reason == nullptr)
 				{
-					*failure_reason = sess.compile_error.empty()
-						? "pg_yaap: failed to compile recursive CTE final consumer pipeline"
-						: MemoryContextStrdup(
-							state->context,
-							("pg_yaap: failed to compile recursive CTE final consumer pipeline: " + sess.compile_error).c_str());
+					if (sess.compile_error.empty())
+					{
+						*failure_reason = "pg_yaap: failed to compile recursive CTE final consumer pipeline";
+					}
+					else
+					{
+						const std::string msg =
+							"pg_yaap: failed to compile recursive CTE final consumer pipeline: " + sess.compile_error;
+						*failure_reason = yaap::postgres::InvokePgKernelCall([&]() {
+							return MemoryContextStrdup(state->context, msg.c_str());
+						});
+					}
 				}
 				return false;
 			}

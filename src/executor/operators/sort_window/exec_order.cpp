@@ -216,15 +216,14 @@ AcquireOrderTdcAppendSlot(ExecCtx &ctx,
 		{
 			if (budget != nullptr && ctx.control != nullptr)
 			{
-				uint64_t freed = 0;
-				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-					freed += buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->large_shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
-				if (freed == 0 && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-					(void) buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
+				(void) buffer::YaapSegmentEvictFromArenas(
+					ctx.dsa,
+					budget,
+					ctx.control->large_shared_segment_arena_root,
+					ctx.control->shared_segment_arena_root,
+					&ctx.control->spill_fileset,
+					ctx.mcxt,
+					1024u * 1024u);
 			}
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, req_heap, &handle, out_store, out_row))
 				YAAP_ERROR("pg_yaap: order memory budget exhausted");
@@ -249,7 +248,7 @@ CopyRawRowToTdc(const TupleDataLayout *layout,
                 TupleDataCollection *dst_tdc,
                 uint8_t *dst_row)
 {
-	CopyRowWithHeap(layout, src_row, src_heap, dst_tdc, dst_row, "order run reorder copy");
+	CopyRowWithHeap(layout, src_heap, src_row, dst_tdc, dst_row, "order run reorder copy");
 }
 
 static void
