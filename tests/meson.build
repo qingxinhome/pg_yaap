@@ -83,6 +83,17 @@ prefix_sort_unit_test = executable('prefix_sort_unit_test',
   install: false)
 test('pg_yaap_prefix_sort_unit', prefix_sort_unit_test, timeout: 30)
 
+executor_infra_unit_test = executable('executor_infra_unit_test',
+  [files('executor_infra_unit.cpp'),
+   files('../src/executor/row_store/tuple_data_layout.cpp'),
+   files('../src/executor/row_store/tuple_data_collection.cpp')],
+  include_directories: pg_yaap_inc,
+  link_with: yaap_core,
+  cpp_args: pg_yaap_optimize_args + ['-UNDEBUG'] + pg_sys_inc_args + [
+             '-include', 'postgres/compat/pg_yaap_postgres.h'],
+  install: false)
+test('pg_yaap_executor_infra_unit', executor_infra_unit_test, timeout: 30)
+
 yaap_segment_selftest = shared_module(
   'yaap_segment_selftest',
   [files('yaap_segment_selftest.cpp'),

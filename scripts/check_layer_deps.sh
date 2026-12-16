@@ -150,6 +150,8 @@ check_zero_matches \
   --glob '!src/executor/operators/scan/exec_seq_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_seq_scan.hpp' \
   --glob '!src/executor/operators/scan/exec_seq_scan_read_stream.hpp' \
+  --glob '!src/executor/operators/scan/scan_runtime_filter.cpp' \
+  --glob '!src/executor/operators/scan/scan_topn_filter.cpp' \
   --glob '!src/executor/operators/scan/exec_bitmap_heap_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_index_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_index_scan_common.hpp' \
