@@ -1129,22 +1129,32 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 			{
 				if (local.reload_mcxt != nullptr)
 				{
-					MemoryContextDelete(local.reload_mcxt);
+					yaap::postgres::InvokePgKernelCall([&]() {
+						MemoryContextDelete(local.reload_mcxt);
+					});
 					local.reload_mcxt = nullptr;
 					local.reloaded_tdc = nullptr;
 				}
-				local.reload_mcxt = AllocSetContextCreate(ctx.mcxt,
-					"HashAggFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
+				local.reload_mcxt = yaap::postgres::InvokePgKernelCall([&]() {
+					return AllocSetContextCreate(ctx.mcxt,
+						"HashAggFlatSourceReload", ALLOCSET_DEFAULT_SIZES);
+				});
 				buffer::YaapSpillStore spill(local.reload_mcxt);
 				spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_flatagg_read");
-				local.reloaded_tdc = buffer::YaapSegmentedTdcReload(
-					*extent, &spill, local.reload_mcxt, layout_dp_);
-				spill.DeleteSharedFile(extent->file_name);
+				local.reloaded_tdc = yaap::postgres::InvokePgKernelCall([&]() {
+					return buffer::YaapSegmentedTdcReload(
+						*extent, &spill, local.reload_mcxt, layout_dp_);
+				});
+				yaap::postgres::InvokePgKernelCall([&]() {
+					spill.DeleteSharedFile(extent->file_name);
+				});
 				if (local.reloaded_tdc != nullptr)
 					local.reloaded_tdc->finalized = true;
 				tdc = local.reloaded_tdc;
 			}
-			dsa_free(ctx.dsa, part.flat_spill_extent_dp);
+			yaap::postgres::InvokePgKernelCall([&]() {
+				dsa_free(ctx.dsa, part.flat_spill_extent_dp);
+			});
 			part.flat_spill_extent_dp = InvalidDsaPointer;
 		}
 		if (tdc == nullptr || !tdc->finalized)

@@ -69,12 +69,12 @@ LeaderOutputSession::Init(ExecCtx ctx,
 	    !DsaPointerIsValid(layout_dp_) ||
 	    !DsaPointerIsValid(shared_payload_dp_) ||
 	    ctx_.dsa == nullptr)
-		elog(ERROR, "pg_yaap: LeaderOutputSession missing descriptors");
+		YAAP_ERROR("pg_yaap: LeaderOutputSession missing descriptors");
 
 	shared_payload_ = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx_.dsa, shared_payload_dp_));
 	if (shared_payload_ == nullptr)
-		elog(ERROR, "pg_yaap: LeaderOutputSession failed to resolve DSA payload");
+		YAAP_ERROR("pg_yaap: LeaderOutputSession failed to resolve DSA payload");
 
 	shared_payload_->ring_needed = ring_needed ? 1 : 0;
 	initialized_ = true;
@@ -127,7 +127,7 @@ LeaderOutputSession::Startup()
 	if (dest_ == nullptr)
 		return;
 	if (tupdesc_ == nullptr)
-		elog(ERROR, "pg_yaap: output tupdesc is null");
+		YAAP_ERROR("pg_yaap: output tupdesc is null");
 
 	receiver_mcxt_ = (query_desc_ != nullptr && query_desc_->estate != nullptr)
 		? query_desc_->estate->es_query_cxt
@@ -137,31 +137,38 @@ LeaderOutputSession::Startup()
 	emit_natts_ = std::min<uint16_t>(natts, static_cast<uint16_t>(tupdesc_->natts));
 
 	MemoryContext caller_mcxt = MemoryContextSwitchTo(receiver_mcxt_);
-	if (emit_natts_ > 0)
-	{
-		out_specs_ = static_cast<yaap::postgres::PgColumnCodecSpec *>(
-			palloc0(sizeof(yaap::postgres::PgColumnCodecSpec) * emit_natts_));
-		out_scales_ = static_cast<int16_t *>(
-			palloc0(sizeof(int16_t) * emit_natts_));
-		for (uint16_t c = 0; c < emit_natts_; ++c)
-		{
-			const ColumnSchema &col = schema_->columns[c];
-			out_specs_[c] = ResolveOutputCodecSpec(col, TupleDescAttr(tupdesc_, c));
-			const TdcColumnDesc *layout_col = nullptr;
-			const TdcAggregateDesc *layout_agg = nullptr;
-			const TdcColumnKind expected_kind = PhysicalTypeToTdcKind(col.storage_phys);
-			if (!ResolveOutputRowValueLocation(layout_, col.chunk_slot, expected_kind, layout_col, layout_agg))
-				elog(ERROR, "pg_yaap: output chunk slot %u not present in row layout",
-				     static_cast<unsigned>(col.chunk_slot));
-			out_scales_[c] = layout_col != nullptr
-				? layout_col->numeric_scale
-				: layout_agg->numeric_scale;
-		}
-	}
+	struct CallerMcxtRestoreGuard {
+		MemoryContext saved;
+		~CallerMcxtRestoreGuard() noexcept { MemoryContextSwitchTo(saved); }
+	} mcxt_guard{caller_mcxt};
 
-	slot_ = MakeSingleTupleTableSlot(tupdesc_, &TTSOpsVirtual);
-	row_context_ = AllocSetContextCreate(receiver_mcxt_,
-		"YAAP output row", ALLOCSET_SMALL_SIZES);
+	yaap::postgres::InvokePgKernelCall([&]() {
+		if (emit_natts_ > 0)
+		{
+			out_specs_ = static_cast<yaap::postgres::PgColumnCodecSpec *>(
+				palloc0(sizeof(yaap::postgres::PgColumnCodecSpec) * emit_natts_));
+			out_scales_ = static_cast<int16_t *>(
+				palloc0(sizeof(int16_t) * emit_natts_));
+			for (uint16_t c = 0; c < emit_natts_; ++c)
+			{
+				const ColumnSchema &col = schema_->columns[c];
+				out_specs_[c] = ResolveOutputCodecSpec(col, TupleDescAttr(tupdesc_, c));
+				const TdcColumnDesc *layout_col = nullptr;
+				const TdcAggregateDesc *layout_agg = nullptr;
+				const TdcColumnKind expected_kind = PhysicalTypeToTdcKind(col.storage_phys);
+				if (!ResolveOutputRowValueLocation(layout_, col.chunk_slot, expected_kind, layout_col, layout_agg))
+					YAAP_ERROR("pg_yaap: output chunk slot %u not present in row layout",
+					           static_cast<unsigned>(col.chunk_slot));
+				out_scales_[c] = layout_col != nullptr
+					? layout_col->numeric_scale
+					: layout_agg->numeric_scale;
+			}
+		}
+
+		slot_ = MakeSingleTupleTableSlot(tupdesc_, &TTSOpsVirtual);
+		row_context_ = AllocSetContextCreate(receiver_mcxt_,
+			"YAAP output row", ALLOCSET_SMALL_SIZES);
+	});
 
 	bool pushed_snapshot = false;
 	if (snapshot_ != nullptr &&
@@ -180,12 +187,10 @@ LeaderOutputSession::Startup()
 	{
 		if (pushed_snapshot)
 			yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
-		MemoryContextSwitchTo(caller_mcxt);
 		throw;
 	}
 	if (pushed_snapshot)
 		yaap::postgres::InvokePgKernelCall([]() { PopActiveSnapshot(); });
-	MemoryContextSwitchTo(caller_mcxt);
 
 	started_ = true;
 }
@@ -598,12 +603,12 @@ OutputSink::InitializeSharedSinkState(ExecCtx &ctx)
 	if (!DsaPointerIsValid(payload_dp))
 		payload_dp = shared_payload_dp_;
 	if (layout == nullptr || !DsaPointerIsValid(layout_dp) || !DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: OutputSink::InitializeSharedSinkState missing references");
+		YAAP_ERROR("pg_yaap: OutputSink::InitializeSharedSinkState missing references");
 
 	auto *payload = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx.dsa, payload_dp));
 	if (payload == nullptr)
-		elog(ERROR, "pg_yaap: OutputSink::InitializeSharedSinkState resolve failed");
+		YAAP_ERROR("pg_yaap: OutputSink::InitializeSharedSinkState resolve failed");
 
 	if (payload->ring_needed == 0)
 		return;
@@ -634,7 +639,7 @@ OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 
 	if (input_schema_ == nullptr || layout_ == nullptr ||
 	    !DsaPointerIsValid(layout_dp) || !DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: OutputSink::GetGlobalSinkState missing references");
+		YAAP_ERROR("pg_yaap: OutputSink::GetGlobalSinkState missing references");
 
 	state->input_schema = input_schema_;
 	state->layout = layout_;
@@ -643,7 +648,7 @@ OutputSink::GetGlobalSinkState(ExecCtx &ctx)
 	state->shared_payload = static_cast<OutputSharedPayload *>(
 		dsa_get_address(ctx.dsa, payload_dp));
 	if (state->shared_payload == nullptr)
-		elog(ERROR, "pg_yaap: OutputSink::GetGlobalSinkState resolve failed");
+		YAAP_ERROR("pg_yaap: OutputSink::GetGlobalSinkState resolve failed");
 
 	return state;
 }
@@ -682,7 +687,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 	if (in.count == 0)
 		return SinkResultType::NEED_MORE_INPUT;
 	if (payload->ring_initialized == 0)
-		elog(ERROR, "pg_yaap: worker SinkChunk called before output ring initialized");
+		YAAP_ERROR("pg_yaap: worker SinkChunk called before output ring initialized");
 
 	for (uint16_t r = 0; r < in.count; ++r)
 	{
@@ -715,7 +720,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			const dsa_pointer new_dp = TupleDataCollectionAllocate(
 				ctx.dsa, new_rows, global.layout->row_width, new_heap);
 			if (!DsaPointerIsValid(new_dp))
-				elog(ERROR, "pg_yaap: failed to allocate oversized output ring slot");
+				YAAP_ERROR("pg_yaap: failed to allocate oversized output ring slot");
 			auto *new_tdc = ResolveOutputRingTdc(ctx.dsa, new_dp);
 			TupleDataCollectionInit(new_tdc, new_rows,
 				global.layout->row_width, global.layout_dp, new_heap);
@@ -726,7 +731,11 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 			LWLockRelease(&payload->mutex);
 
 			if (DsaPointerIsValid(old_dp))
-				dsa_free(ctx.dsa, old_dp);
+			{
+				yaap::postgres::InvokePgKernelCall([&]() {
+					dsa_free(ctx.dsa, old_dp);
+				});
+			}
 			local.leased_tdc = new_tdc;
 			local.leased_oversized = true;
 		}
@@ -734,7 +743,7 @@ OutputSink::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &input)
 		uint8_t *row_ptr = nullptr;
 		const uint32_t row_idx = TupleDataCollectionAppendRow(local.leased_tdc, &row_ptr);
 		if (row_idx == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: output ring slot unexpectedly full");
+			YAAP_ERROR("pg_yaap: output ring slot unexpectedly full");
 		std::memset(row_ptr, 0, global.layout->row_width);
 		Scatter(global.layout, local.leased_tdc, row_ptr, in, r);
 	}

@@ -273,7 +273,7 @@ FormatEpochPipelineStats(const void *plan_base,
                          PipelineSharedControl *control,
                          bool include_epoch_header,
                          uint32_t epoch_index,
-                         std::string &out)
+                         PgString &out)
 {
 	if (plan_base == nullptr || plan_bytes < sizeof(CompiledPlanHeader) || control == nullptr)
 		return;
@@ -286,16 +286,18 @@ FormatEpochPipelineStats(const void *plan_base,
 	auto *channels = (dsa != nullptr && DsaPointerIsValid(control->shared_channels_root))
 		? static_cast<SharedChannelState *>(dsa_get_address(dsa, control->shared_channels_root))
 		: nullptr;
+	char num_buf[128];
 	for (uint32_t p = 0; p < hdr->pipelines.count; ++p)
 	{
 		const PipelineSpec &ps = pipelines[p];
 		if (ps.stage_count == 0)
 			continue;
 		if (include_epoch_header)
-			out += "\n[Epoch " + std::to_string(epoch_index) + "] Pipeline " +
-				   std::to_string(ps.pipeline_id) + ": ";
+			std::snprintf(num_buf, sizeof(num_buf), "\n[Epoch %u] Pipeline %u: ",
+			              epoch_index, ps.pipeline_id);
 		else
-			out += "\nPipeline " + std::to_string(ps.pipeline_id) + ": ";
+			std::snprintf(num_buf, sizeof(num_buf), "\nPipeline %u: ", ps.pipeline_id);
+		out += num_buf;
 		for (uint32_t i = 0; i < ps.stage_count; ++i)
 		{
 			const OpDescriptor &op = stages[ps.stage_offset + i];
@@ -312,13 +314,18 @@ FormatEpochPipelineStats(const void *plan_base,
 				ns = pg_atomic_read_u64(&st.elapsed_ns);
 			}
 			out += OpKindName(op.kind);
-			out += "(rows=" + std::to_string(rows) +
-				   ", calls=" + std::to_string(calls);
+			std::snprintf(num_buf, sizeof(num_buf), "(rows=%llu, calls=%llu",
+			              static_cast<unsigned long long>(rows),
+			              static_cast<unsigned long long>(calls));
+			out += num_buf;
 			if (op.kind == OpKind::HEAP_FETCH)
 			{
 				if (const auto *fs = ResolveArenaSchema(plan_base, plan_bytes, op.body.heap_fetch.fetch_schema);
 				    fs != nullptr)
-					out += ", deferred_cols=" + std::to_string(fs->n_columns);
+				{
+					std::snprintf(num_buf, sizeof(num_buf), ", deferred_cols=%u", fs->n_columns);
+					out += num_buf;
+				}
 			}
 			if (channels != nullptr && op.shared_channel_id < control->num_shared_channels)
 			{
@@ -665,7 +672,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 			uint64_t total_attach_ns = 0;
 			uint64_t total_exec_ns = 0;
 			uint32_t epoch_counter = 0;
-			std::string accumulated_epoch_stats;
+			PgString accumulated_epoch_stats;
 
 			EpochRunnerImpl(QueryDesc *qd, PgYaapQueryState *st, PipelineSharedControl *ctl,
 			                DsmTaskQueue *q, dsa_area *d, MemoryContext lm, LeaderCleanupState &cl,
@@ -676,7 +683,8 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				: queryDesc(qd), state(st), control(ctl), queue(q), dsa_val(d), leader_mcxt_val(lm),
 				  cleanup(cl), handles(h), leader_session(ls), wait_event_id(we),
 				  leader_participates(lp), leader_exec_idx(lei), failure_reason(fr),
-				  final_plan_image(fpi), final_exec_pipelines(fep), base_ctx(bc) {}
+				  final_plan_image(fpi), final_exec_pipelines(fep), base_ctx(bc),
+				  accumulated_epoch_stats(PgMemoryContextAllocator<char>(lm)) {}
 
 			ExecCtx &leader_ctx() override { return base_ctx; }
 			dsa_area *dsa() override { return dsa_val; }
@@ -692,7 +700,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				const auto t_shared_start = Clock::now();
 				ExecCtx epoch_ctx{bundle_mcxt, dsa_val, LEADER_WORKER_INDEX, control};
 				control->active_exclusive_run = INVALID_EVENT_ID;
-				TaskScheduler::BuildEvents(epoch_plan.data(), epoch_plan.size(), epoch_ctx);
+				yaap::postgres::InvokePgKernelCall([&]() {
+					TaskScheduler::BuildEvents(epoch_plan.data(), epoch_plan.size(), epoch_ctx);
+				});
 
 				const void *plan_image_base = (is_final_output_epoch && DsaPointerIsValid(control->plan_image_aligned_dp))
 					? ResolvePlanImageBase(dsa_val, control)
@@ -775,7 +785,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 						(void) static_cast<AbstractLeaderOutputSession *>(arg)->DrainReadyRingSlots();
 					};
 					TaskScheduler scheduler(leader_rt.exec_ctx, *queue, exec_lookup);
-					scheduler.Advance();
+					yaap::postgres::InvokePgKernelCall([&]() { (void) scheduler.Advance(); });
 					struct LeaderEpochHooks {
 						PipelineSharedControl *control;
 						const PgVector<BackgroundWorkerHandle *> &handles;
@@ -818,7 +828,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				else
 				{
 					TaskScheduler leader_sched(attach_ctx, *queue, exec_lookup);
-					if (!leader_sched.Advance())
+					if (!yaap::postgres::InvokePgKernelCall([&]() { return leader_sched.Advance(); }))
 						queue->WakeRegisteredWorkers();
 
 					for (;;)
@@ -831,7 +841,7 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 							(void) leader_session.DrainReadyRingSlots();
 						if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
 							break;
-						(void) leader_sched.Advance();
+						yaap::postgres::InvokePgKernelCall([&]() { (void) leader_sched.Advance(); });
 						if (pg_atomic_read_membarrier_u32(&control->events_remaining) == 0)
 							break;
 						if (is_final_output_epoch)
@@ -962,7 +972,9 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 				}
 				MemoryContext target_mcxt = is_final_output_epoch
 					? leader_mcxt_val
-					: AllocSetContextCreate(leader_mcxt_val, "pg_yaap leader epoch", ALLOCSET_DEFAULT_SIZES);
+					: yaap::postgres::InvokePgKernelCall([&]() {
+						  return AllocSetContextCreate(leader_mcxt_val, "pg_yaap leader epoch", ALLOCSET_DEFAULT_SIZES);
+					  });
 				MemoryContextSwitchTo(target_mcxt);
 				const bool ok = RunPreparedPlan(std::move(epoch_plan), target_mcxt, is_final_output_epoch, external_spools);
 				MemoryContextSwitchTo(leader_mcxt_val);
@@ -1042,11 +1054,14 @@ RunPipelineEngineInternal(QueryDesc *queryDesc,
 
 		if (control->instrument_enabled != 0 && state->context != nullptr)
 		{
-			std::string out;
+			PgString out{PgMemoryContextAllocator<char>(leader_mcxt)};
 			out.reserve(512);
-			out += "\nWorkers: " + std::to_string(control->num_workers) +
-				   " (bgworkers=" + std::to_string(handles.size()) +
-				   ", leader=" + std::string(leader_participates ? "on" : "off") + ")";
+			char hdr_buf[128];
+			std::snprintf(hdr_buf, sizeof(hdr_buf),
+			              "\nWorkers: %d (bgworkers=%zu, leader=%s)",
+			              control->num_workers, handles.size(),
+			              leader_participates ? "on" : "off");
+			out += hdr_buf;
 			if (control->instrument_timing != 0)
 			{
 				char tbuf[256];

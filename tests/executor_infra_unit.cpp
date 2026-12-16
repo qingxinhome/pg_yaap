@@ -47,7 +47,38 @@ using yaap::core::WideIntFromInt64;
  * Minimal PostgreSQL C runtime stubs for standalone unit testing (outside a
  * live postgres backend process).
  */
+sigjmp_buf *PG_exception_stack = nullptr;
+ErrorContextCallback *error_context_stack = nullptr;
+MemoryContext CurrentMemoryContext = nullptr;
+MemoryContext ErrorContext = nullptr;
+MemoryContext TopMemoryContext = nullptr;
+
 extern "C" {
+
+ErrorData *CopyErrorData(void) { return nullptr; }
+void FlushErrorState(void) {}
+void FreeErrorData(ErrorData *edata) { std::free(edata); }
+void ReThrowError(ErrorData *) { std::abort(); }
+void pg_re_throw(void) { std::abort(); }
+void *MemoryContextAlloc(MemoryContext, Size size) { return std::malloc(size ? size : 1); }
+void *MemoryContextAllocExtended(MemoryContext, Size size, int flags)
+{
+	if (flags & MCXT_ALLOC_ZERO)
+		return std::calloc(1, size ? size : 1);
+	return std::malloc(size ? size : 1);
+}
+void *MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags)
+{
+	const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
+	const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
+	void *ptr = nullptr;
+	if (posix_memalign(&ptr, align, rounded) != 0)
+		return (flags & MCXT_ALLOC_NO_OOM) ? nullptr : (std::abort(), nullptr);
+	if (flags & MCXT_ALLOC_ZERO)
+		std::memset(ptr, 0, rounded);
+	return ptr;
+}
+void pfree(void *ptr) { std::free(ptr); }
 
 bool
 errstart(int elevel, const char *domain)
@@ -479,12 +510,71 @@ TestPlanDescriptorInvariants()
 	}
 }
 
+static void
+TestRequiredHeapBytesForRow()
+{
+	TupleDataLayoutSpec spec{};
+	TupleDataLayoutInit(&spec);
+	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 0, 25, 0, 0);
+	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 1, 25, 0, 0);
+	(void) TupleDataLayoutAppendColumn(&spec, TdcColumnKind::STRING_REF, 2, 25, 0, 0);
+	(void) TupleDataLayoutAppendAggregate(
+		&spec, TdcAggKind::MIN_STRING, 3, 0,
+		yaap::core::PhysicalType::STRING, yaap::core::PhysicalType::STRING);
+	TupleDataLayoutSeal(&spec);
+	TupleDataLayoutEnableValidity(&spec);
+
+	const uint32_t layout_bytes = TupleDataLayoutSerializedBytes(spec);
+	alignas(64) std::vector<uint8_t> layout_buf(layout_bytes, 0);
+	TupleDataLayoutSerializeTo(spec, layout_buf.data(), layout_bytes);
+	const auto *layout = reinterpret_cast<const TupleDataLayout *>(layout_buf.data());
+
+	TupleDataCollection *tdc = nullptr;
+	auto buf = AllocStandaloneTdc(layout, 4, 1024, tdc);
+	uint8_t *row = nullptr;
+	assert(TupleDataCollectionAppendRow(tdc, &row) == 0);
+	std::memset(row, 0, layout->row_width);
+
+	/* 1. 9..12B inline TdcStringRef + NULL column (with stale >12B bytes) + uninitialized MIN_STRING -> 0 heap bytes. */
+	const TdcStringRef ref_11b = WriteStringIntoTdc(tdc, "11_byte_str");
+	const TdcStringRef ref_stale = WriteStringIntoTdc(tdc, "stale_out_of_line_string_ignored_when_null");
+	assert(ref_11b.len <= TdcStringRef::kInlineLength);
+	assert(ref_stale.len > TdcStringRef::kInlineLength);
+	std::memcpy(row + layout->columns[0].offset, &ref_11b, sizeof(ref_11b));
+	std::memcpy(row + layout->columns[1].offset, &ref_stale, sizeof(ref_stale));
+	SetColumnNullBit(layout, row, 1);
+	SetColumnNullBit(layout, row, 2);
+	const TdcStringRef uninit_agg = TdcStringRef::MakeUninitializedAgg();
+	std::memcpy(row + layout->aggregates()[0].offset, &uninit_agg, sizeof(uninit_agg));
+	assert(TupleDataCollectionRequiredHeapBytesForRow(layout, tdc, row) == 0u);
+
+	/* 2. Out-of-line >12B column + inline <=12B MIN_STRING -> only column length counted. */
+	const std::string kLongCol = "out_of_line_column_payload_29";
+	const TdcStringRef ref_long_col = WriteStringIntoTdc(tdc, kLongCol);
+	const TdcStringRef ref_inline_agg = WriteStringIntoTdc(tdc, "12_byte_aggr");
+	assert(ref_long_col.len > TdcStringRef::kInlineLength &&
+	       ref_inline_agg.len <= TdcStringRef::kInlineLength);
+	uint8_t *bitmap = row + TupleDataLayoutValidityOffset(layout);
+	bitmap[2 >> 3] &= static_cast<uint8_t>(~(1u << (2 & 7u)));
+	std::memcpy(row + layout->columns[2].offset, &ref_long_col, sizeof(ref_long_col));
+	std::memcpy(row + layout->aggregates()[0].offset, &ref_inline_agg, sizeof(ref_inline_agg));
+	assert(TupleDataCollectionRequiredHeapBytesForRow(layout, tdc, row) == kLongCol.size());
+
+	/* 3. Out-of-line >12B column + out-of-line >12B MIN_STRING -> both lengths counted. */
+	const std::string kLongAgg = "out_of_line_min_string_agg_payload";
+	const TdcStringRef ref_long_agg = WriteStringIntoTdc(tdc, kLongAgg);
+	std::memcpy(row + layout->aggregates()[0].offset, &ref_long_agg, sizeof(ref_long_agg));
+	assert(TupleDataCollectionRequiredHeapBytesForRow(layout, tdc, row) ==
+	       kLongCol.size() + kLongAgg.size());
+}
+
 }  // namespace
 
 int
 main()
 {
 	TestRowCopyPrimitives();
+	TestRequiredHeapBytesForRow();
 	TestAggStateKernels();
 	TestExecutionSlotsSeparation();
 	TestPlanDescriptorInvariants();

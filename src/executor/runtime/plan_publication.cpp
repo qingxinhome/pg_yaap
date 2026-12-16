@@ -13,9 +13,11 @@ extern "C" {
 #include "utils/elog.h"
 }
 
+#include <algorithm>
 #include <cstring>
-#include <unordered_set>
 
+#include "common/memory.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/operator_factory.hpp"
@@ -42,7 +44,9 @@ dsa_pointer
 SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa)
 {
 	const uint32_t bytes = TupleDataLayoutSerializedBytes(spec);
-	dsa_pointer layout_dp = dsa_allocate0(dsa, bytes);
+	dsa_pointer layout_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(dsa, bytes);
+	});
 	TupleDataLayoutSerializeTo(spec, dsa_get_address(dsa, layout_dp), bytes);
 	return layout_dp;
 }
@@ -51,8 +55,10 @@ dsa_pointer
 CloneTupleDataLayoutInDsa(const TupleDataLayout *src, dsa_area *dsa)
 {
 	if (src == nullptr || src->total_bytes < offsetof(TupleDataLayout, columns))
-		elog(ERROR, "pg_yaap: CloneTupleDataLayoutInDsa invalid source layout");
-	dsa_pointer layout_dp = dsa_allocate0(dsa, src->total_bytes);
+		YAAP_ERROR("pg_yaap: CloneTupleDataLayoutInDsa invalid source layout");
+	dsa_pointer layout_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate0(dsa, src->total_bytes);
+	});
 	std::memcpy(dsa_get_address(dsa, layout_dp), src, src->total_bytes);
 	return layout_dp;
 }
@@ -67,117 +73,121 @@ AcquireCompiledPlanPartitionLocks(const yaap::core::FrozenCompiledPlan &plan)
 	if (hdr == nullptr || hdr->magic != yaap::core::kCompiledPlanMagic ||
 	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
 	    hdr->total_bytes != plan.size())
-		elog(ERROR, "pg_yaap: invalid CompiledPlanHeader in AcquireCompiledPlanPartitionLocks");
+		YAAP_ERROR("pg_yaap: invalid CompiledPlanHeader in AcquireCompiledPlanPartitionLocks");
 
-	const OpDescriptor *stages = hdr->stages.Resolve(plan.data(), plan.size());
+	const void *plan_data = plan.data();
+	const uint32_t plan_bytes = plan.size();
+	const OpDescriptor *stages = hdr->stages.Resolve(plan_data, plan_bytes);
 	if (stages == nullptr)
 		return;
 
-	for (uint32_t s = 0; s < hdr->num_stages; ++s)
-	{
-		if (stages[s].kind == OpKind::SEQ_SCAN)
+	yaap::postgres::InvokePgKernelCall([&]() {
+		for (uint32_t s = 0; s < hdr->num_stages; ++s)
 		{
-			const SeqScanOpBody &scan = stages[s].body.seq_scan;
-			if (OidIsValid(scan.relid))
-				LockRelationOid(scan.relid, AccessShareLock);
-			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
+			if (stages[s].kind == OpKind::SEQ_SCAN)
 			{
-				const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
-				if (parts != nullptr)
+				const SeqScanOpBody &scan = stages[s].body.seq_scan;
+				if (OidIsValid(scan.relid))
+					LockRelationOid(scan.relid, AccessShareLock);
+				if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
 				{
-					for (uint32_t i = 0; i < scan.n_partitions; ++i)
+					const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan_data, plan_bytes);
+					if (parts != nullptr)
 					{
-						if (OidIsValid(parts[i].relid))
-							LockRelationOid(parts[i].relid, AccessShareLock);
-					}
-				}
-			}
-		}
-		else if (stages[s].kind == OpKind::HEAP_FETCH)
-		{
-			const HeapFetchOpBody &hf = stages[s].body.heap_fetch;
-			if (OidIsValid(hf.relid))
-				LockRelationOid(hf.relid, AccessShareLock);
-			if (hf.is_partitioned != 0 && hf.n_partitions > 0 && !hf.partitions.empty())
-			{
-				const SeqScanPartitionDesc *parts = hf.partitions.Resolve(plan.data(), plan.size());
-				if (parts != nullptr)
-				{
-					for (uint32_t i = 0; i < hf.n_partitions; ++i)
-					{
-						if (OidIsValid(parts[i].relid))
-							LockRelationOid(parts[i].relid, AccessShareLock);
-					}
-				}
-			}
-		}
-		else if (stages[s].kind == OpKind::BITMAP_HEAP_SCAN)
-		{
-			const BitmapScanOpBody &scan = stages[s].body.bitmap_scan;
-			if (OidIsValid(scan.relid))
-				LockRelationOid(scan.relid, AccessShareLock);
-			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
-			{
-				const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
-				if (parts != nullptr)
-				{
-					for (uint32_t i = 0; i < scan.n_partitions; ++i)
-					{
-						if (OidIsValid(parts[i].relid))
-							LockRelationOid(parts[i].relid, AccessShareLock);
-					}
-				}
-			}
-			if (!scan.bitmap_nodes.empty())
-			{
-				const BitmapNodeSpec *nodes = scan.bitmap_nodes.Resolve(plan.data(), plan.size());
-				if (nodes != nullptr)
-				{
-					for (uint32_t n = 0; n < scan.bitmap_nodes.count; ++n)
-					{
-						if (OidIsValid(nodes[n].index_oid))
-							LockRelationOid(nodes[n].index_oid, AccessShareLock);
-						if (!nodes[n].partition_index_oids.empty())
+						for (uint32_t i = 0; i < scan.n_partitions; ++i)
 						{
-							const Oid *poids = nodes[n].partition_index_oids.Resolve(
-								plan.data(), plan.size());
-							if (poids != nullptr)
+							if (OidIsValid(parts[i].relid))
+								LockRelationOid(parts[i].relid, AccessShareLock);
+						}
+					}
+				}
+			}
+			else if (stages[s].kind == OpKind::HEAP_FETCH)
+			{
+				const HeapFetchOpBody &hf = stages[s].body.heap_fetch;
+				if (OidIsValid(hf.relid))
+					LockRelationOid(hf.relid, AccessShareLock);
+				if (hf.is_partitioned != 0 && hf.n_partitions > 0 && !hf.partitions.empty())
+				{
+					const SeqScanPartitionDesc *parts = hf.partitions.Resolve(plan_data, plan_bytes);
+					if (parts != nullptr)
+					{
+						for (uint32_t i = 0; i < hf.n_partitions; ++i)
+						{
+							if (OidIsValid(parts[i].relid))
+								LockRelationOid(parts[i].relid, AccessShareLock);
+						}
+					}
+				}
+			}
+			else if (stages[s].kind == OpKind::BITMAP_HEAP_SCAN)
+			{
+				const BitmapScanOpBody &scan = stages[s].body.bitmap_scan;
+				if (OidIsValid(scan.relid))
+					LockRelationOid(scan.relid, AccessShareLock);
+				if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
+				{
+					const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan_data, plan_bytes);
+					if (parts != nullptr)
+					{
+						for (uint32_t i = 0; i < scan.n_partitions; ++i)
+						{
+							if (OidIsValid(parts[i].relid))
+								LockRelationOid(parts[i].relid, AccessShareLock);
+						}
+					}
+				}
+				if (!scan.bitmap_nodes.empty())
+				{
+					const BitmapNodeSpec *nodes = scan.bitmap_nodes.Resolve(plan_data, plan_bytes);
+					if (nodes != nullptr)
+					{
+						for (uint32_t n = 0; n < scan.bitmap_nodes.count; ++n)
+						{
+							if (OidIsValid(nodes[n].index_oid))
+								LockRelationOid(nodes[n].index_oid, AccessShareLock);
+							if (!nodes[n].partition_index_oids.empty())
 							{
-								for (uint32_t p = 0; p < nodes[n].partition_index_oids.count; ++p)
+								const Oid *poids = nodes[n].partition_index_oids.Resolve(
+									plan_data, plan_bytes);
+								if (poids != nullptr)
 								{
-									if (OidIsValid(poids[p]))
-										LockRelationOid(poids[p], AccessShareLock);
+									for (uint32_t p = 0; p < nodes[n].partition_index_oids.count; ++p)
+									{
+										if (OidIsValid(poids[p]))
+											LockRelationOid(poids[p], AccessShareLock);
+									}
 								}
 							}
 						}
 					}
 				}
 			}
-		}
-		else if (stages[s].kind == OpKind::INDEX_SCAN ||
-		         stages[s].kind == OpKind::INDEX_ONLY_SCAN)
-		{
-			const IndexScanOpBody &scan = stages[s].body.index_scan;
-			if (OidIsValid(scan.relid))
-				LockRelationOid(scan.relid, AccessShareLock);
-			if (OidIsValid(scan.index_oid))
-				LockRelationOid(scan.index_oid, AccessShareLock);
-			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
+			else if (stages[s].kind == OpKind::INDEX_SCAN ||
+			         stages[s].kind == OpKind::INDEX_ONLY_SCAN)
 			{
-				const IndexScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
-				if (parts != nullptr)
+				const IndexScanOpBody &scan = stages[s].body.index_scan;
+				if (OidIsValid(scan.relid))
+					LockRelationOid(scan.relid, AccessShareLock);
+				if (OidIsValid(scan.index_oid))
+					LockRelationOid(scan.index_oid, AccessShareLock);
+				if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
 				{
-					for (uint32_t i = 0; i < scan.n_partitions; ++i)
+					const IndexScanPartitionDesc *parts = scan.partitions.Resolve(plan_data, plan_bytes);
+					if (parts != nullptr)
 					{
-						if (OidIsValid(parts[i].relid))
-							LockRelationOid(parts[i].relid, AccessShareLock);
-						if (OidIsValid(parts[i].index_oid))
-							LockRelationOid(parts[i].index_oid, AccessShareLock);
+						for (uint32_t i = 0; i < scan.n_partitions; ++i)
+						{
+							if (OidIsValid(parts[i].relid))
+								LockRelationOid(parts[i].relid, AccessShareLock);
+							if (OidIsValid(parts[i].index_oid))
+								LockRelationOid(parts[i].index_oid, AccessShareLock);
+						}
 					}
 				}
 			}
 		}
-	}
+	});
 }
 
 const void *
@@ -207,11 +217,13 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	if (hdr == nullptr || hdr->magic != yaap::core::kCompiledPlanMagic ||
 	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
 	    hdr->total_bytes != plan.size())
-		elog(ERROR, "pg_yaap: invalid CompiledPlanHeader during PublishPlanImage");
+		YAAP_ERROR("pg_yaap: invalid CompiledPlanHeader during PublishPlanImage");
 
 	/* Single 64B-aligned DSA allocation + memcpy so all RelOffset/RelSlice resolve uniformly. */
 	const size_t alloc_bytes = static_cast<size_t>(plan.size()) + yaap::core::kCompiledPlanAlignment;
-	const dsa_pointer raw_dp = dsa_allocate(dsa, alloc_bytes);
+	const dsa_pointer raw_dp = yaap::postgres::InvokePgKernelCall([&]() {
+		return dsa_allocate(dsa, alloc_bytes);
+	});
 	auto *raw_ptr = static_cast<uint8_t *>(dsa_get_address(dsa, raw_dp));
 	const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw_ptr);
 	const uint32_t pad = static_cast<uint32_t>(
@@ -227,7 +239,9 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	const RuntimeFilterSpec *rf_specs = hdr->runtime_filters.Resolve(aligned_dst, plan.size());
 
 	dsa_pointer stage_slots_dp = (hdr->num_stages > 0)
-		? dsa_allocate0(dsa, sizeof(StageExecSlot) * hdr->num_stages)
+		? yaap::postgres::InvokePgKernelCall([&]() {
+			  return dsa_allocate0(dsa, sizeof(StageExecSlot) * hdr->num_stages);
+		  })
 		: InvalidDsaPointer;
 	auto *stage_slots = DsaPointerIsValid(stage_slots_dp)
 		? static_cast<StageExecSlot *>(dsa_get_address(dsa, stage_slots_dp))
@@ -252,7 +266,9 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	}
 
 	dsa_pointer rf_root_dp = (hdr->num_runtime_filters > 0)
-		? dsa_allocate0(dsa, sizeof(dsa_pointer) * hdr->num_runtime_filters)
+		? yaap::postgres::InvokePgKernelCall([&]() {
+			  return dsa_allocate0(dsa, sizeof(dsa_pointer) * hdr->num_runtime_filters);
+		  })
 		: InvalidDsaPointer;
 	auto *rf_dps = DsaPointerIsValid(rf_root_dp)
 		? static_cast<dsa_pointer *>(dsa_get_address(dsa, rf_root_dp))
@@ -261,8 +277,10 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	{
 		for (uint32_t f = 0; f < hdr->num_runtime_filters; ++f)
 		{
-			const dsa_pointer rf_dp = dsa_allocate_extended(
-				dsa, sizeof(HashJoinRuntimeFilter), DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
+			const dsa_pointer rf_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return dsa_allocate_extended(
+					dsa, sizeof(HashJoinRuntimeFilter), DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
+			});
 			if (DsaPointerIsValid(rf_dp))
 			{
 				auto *rf = static_cast<HashJoinRuntimeFilter *>(dsa_get_address(dsa, rf_dp));
@@ -279,7 +297,9 @@ PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
 	}
 
 	dsa_pointer channels_dp = (hdr->num_shared_channels > 0)
-		? dsa_allocate0(dsa, sizeof(SharedChannelState) * hdr->num_shared_channels)
+		? yaap::postgres::InvokePgKernelCall([&]() {
+			  return dsa_allocate0(dsa, sizeof(SharedChannelState) * hdr->num_shared_channels);
+		  })
 		: InvalidDsaPointer;
 	auto *channels = DsaPointerIsValid(channels_dp)
 		? static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_dp))
@@ -411,10 +431,12 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 	ctl->runtime_filters_root = InvalidDsaPointer;
 	ctl->num_runtime_filters = 0;
 
-	std::unordered_set<dsa_pointer> to_free;
+	PgVector<dsa_pointer> to_free;
+	to_free.reserve(static_cast<size_t>(num_stages) + num_channels +
+	                static_cast<size_t>(num_rfs) * 2u + 4u);
 	auto mark = [&](dsa_pointer dp) {
 		if (DsaPointerIsValid(dp))
-			to_free.insert(dp);
+			to_free.push_back(dp);
 	};
 
 	if (DsaPointerIsValid(stage_slots_root))
@@ -468,8 +490,14 @@ FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
 
 	mark(plan_image_root);
 
+	std::sort(to_free.begin(), to_free.end());
+	to_free.erase(std::unique(to_free.begin(), to_free.end()), to_free.end());
 	for (dsa_pointer dp : to_free)
-		dsa_free(dsa, dp);
+	{
+		yaap::postgres::InvokePgKernelCall([&]() {
+			dsa_free(dsa, dp);
+		});
+	}
 }
 
 void

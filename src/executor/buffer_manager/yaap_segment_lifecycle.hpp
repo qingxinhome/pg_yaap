@@ -42,6 +42,14 @@ uint64_t YaapSegmentEvictFromArenas(dsa_area *dsa,
                                     const YaapSegmentHandle &exclude = YaapSegmentHandle{},
                                     uint64_t owner_tag = 0);
 
+bool YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
+                                       YaapBufferSharedState *buffer_state,
+                                       dsa_pointer arena_dp,
+                                       YaapSharedSegmentDesc *segment,
+                                       SharedFileSet *spill_fileset,
+                                       MemoryContext mcxt,
+                                       const char *file_prefix_tag = "seg");
+
 uint32_t YaapSegmentSpillPublishedChain(dsa_area *dsa,
                                         YaapBufferSharedState *buffer_state,
                                         dsa_pointer arena_dp,
@@ -64,7 +72,8 @@ void YaapSegmentAcquireReadOrReload(dsa_area *dsa,
                                     YaapSharedSegmentReadLease *lease,
                                     const std::function<void()> &on_wait_poll,
                                     const char *err_ctx,
-                                    uint32_t max_attempts = 50000);
+                                    uint32_t max_attempts = 50000,
+                                    const std::function<bool()> &on_try_evict = {});
 
 void YaapSegmentRetireChain(dsa_area *dsa,
                             YaapBufferSharedState *buffer_state,

@@ -444,8 +444,7 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.range_join.max_rows);
 	}
 
-	elog(ERROR, "pg_yaap: unknown OpKind %u during reconstruction", (unsigned) op.kind);
-	return nullptr;
+	YAAP_ERROR("pg_yaap: unknown OpKind %u during reconstruction", (unsigned) op.kind);
 }
 
 static void
@@ -552,13 +551,17 @@ CreateRecursiveMaterializeSpoolOps()
 			: 0;
 	};
 	ops.append_chains_copy = [](dsa_area *dsa, dsa_pointer dst_dp, dsa_pointer src_dp) {
-		AppendMaterializeChainsCopy(dsa, dst_dp, src_dp);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			AppendMaterializeChainsCopy(dsa, dst_dp, src_dp);
+		});
 	};
 	ops.retire_spool_segments = [](ExecCtx &ctx, dsa_pointer spool_dp) {
 		RetireMaterializeShared(ctx, spool_dp);
 	};
 	ops.free_chain_nodes_only = [](dsa_area *dsa, dsa_pointer spool_dp) {
-		FreeMaterializeChainNodesOnly(dsa, spool_dp);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			FreeMaterializeChainNodesOnly(dsa, spool_dp);
+		});
 	};
 	ops.create_lazy_writer = [](ExecCtx &ctx,
 	                            const TupleDataLayout &layout,
@@ -609,7 +612,11 @@ dsa_pointer
 AllocateStageAuxState(OpKind kind, bool is_source_stage, dsa_area *dsa)
 {
 	if (is_source_stage && kind == OpKind::MATERIALIZE)
-		return CreateMaterializeScan(dsa);
+	{
+		return yaap::postgres::InvokePgKernelCall([&]() {
+			return CreateMaterializeScan(dsa);
+		});
+	}
 	return InvalidDsaPointer;
 }
 
@@ -617,7 +624,7 @@ dsa_pointer
 AllocateChannelSharedPayload(
 	const SharedChannelSpec &spec,
 	dsa_area *dsa,
-	const std::unordered_map<uint64_t, dsa_pointer> *external_spools,
+	const ExternalSpoolMap *external_spools,
 	uint32_t &out_borrowed)
 {
 	out_borrowed = 0;
@@ -628,7 +635,9 @@ AllocateChannelSharedPayload(
 
 		case SharedPayloadKind::MATERIALIZE:
 		{
-			const dsa_pointer payload_dp = CreateMaterializeShared(dsa);
+			const dsa_pointer payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return CreateMaterializeShared(dsa);
+			});
 			auto *sh = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
 			pg_atomic_write_u32(&sh->remaining_consumers, spec.consumer_count);
 			return payload_dp;
@@ -637,11 +646,11 @@ AllocateChannelSharedPayload(
 		case SharedPayloadKind::EXTERNAL_MATERIALIZE:
 		{
 			if (external_spools == nullptr)
-				elog(ERROR, "pg_yaap: external_spools map missing for EXTERNAL_MATERIALIZE channel");
+				YAAP_ERROR("pg_yaap: external_spools map missing for EXTERNAL_MATERIALIZE channel");
 			const auto it = external_spools->find(spec.external_key);
 			if (it == external_spools->end() || !DsaPointerIsValid(it->second))
-				elog(ERROR, "pg_yaap: missing external materialize spool for key %llu",
-				     (unsigned long long) spec.external_key);
+				YAAP_ERROR("pg_yaap: missing external materialize spool for key %llu",
+				           (unsigned long long) spec.external_key);
 			const dsa_pointer payload_dp = it->second;
 			out_borrowed = 1;
 			if (spec.consumer_count > 0)
@@ -654,7 +663,9 @@ AllocateChannelSharedPayload(
 
 		case SharedPayloadKind::OUTPUT:
 		{
-			const dsa_pointer payload_dp = dsa_allocate0(dsa, sizeof(OutputSharedPayload));
+			const dsa_pointer payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return dsa_allocate0(dsa, sizeof(OutputSharedPayload));
+			});
 			auto *op = static_cast<OutputSharedPayload *>(dsa_get_address(dsa, payload_dp));
 			LWLockInitialize(&op->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
 			pg_atomic_init_u32(&op->ready_slots_approx, 0);
@@ -669,17 +680,20 @@ void
 AppendOperatorCustomStats(OpKind kind,
                           dsa_area *dsa,
                           dsa_pointer payload_dp,
-                          std::string &out)
+                          PgString &out)
 {
 	if (dsa == nullptr || !DsaPointerIsValid(payload_dp))
 		return;
+	char buf[96];
 	if (kind == OpKind::BITMAP_HEAP_SCAN)
 	{
 		auto *bp = static_cast<BitmapScanSharedPayload *>(dsa_get_address(dsa, payload_dp));
 		if (bp != nullptr)
 		{
-			out += ", exact_pages=" + std::to_string(pg_atomic_read_u64(&bp->exact_pages)) +
-			       ", lossy_pages=" + std::to_string(pg_atomic_read_u64(&bp->lossy_pages));
+			std::snprintf(buf, sizeof(buf), ", exact_pages=%llu, lossy_pages=%llu",
+			              static_cast<unsigned long long>(pg_atomic_read_u64(&bp->exact_pages)),
+			              static_cast<unsigned long long>(pg_atomic_read_u64(&bp->lossy_pages)));
+			out += buf;
 		}
 	}
 	else if (kind == OpKind::INDEX_ONLY_SCAN)
@@ -687,7 +701,9 @@ AppendOperatorCustomStats(OpKind kind,
 		auto *ip = static_cast<IndexScanSharedPayload *>(dsa_get_address(dsa, payload_dp));
 		if (ip != nullptr)
 		{
-			out += ", heap_fetches=" + std::to_string(pg_atomic_read_u64(&ip->heap_fetches));
+			std::snprintf(buf, sizeof(buf), ", heap_fetches=%llu",
+			              static_cast<unsigned long long>(pg_atomic_read_u64(&ip->heap_fetches)));
+			out += buf;
 		}
 	}
 }
@@ -702,21 +718,21 @@ AttachOperatorKernels(const void *plan_image_base,
 	if (plan_image_base == nullptr || plan_image_bytes < sizeof(CompiledPlanHeader) || ctl == nullptr)
 		return;
 	if (reinterpret_cast<uintptr_t>(plan_image_base) % yaap::core::kCompiledPlanAlignment != 0)
-		elog(ERROR, "pg_yaap: CompiledPlanImage base is not 64-byte aligned");
+		YAAP_ERROR("pg_yaap: CompiledPlanImage base is not 64-byte aligned");
 
 	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_image_base);
 	if (hdr->magic != yaap::core::kCompiledPlanMagic ||
 	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
 	    hdr->max_alignment != yaap::core::kCompiledPlanAlignment ||
 	    hdr->total_bytes != plan_image_bytes)
-		elog(ERROR, "pg_yaap: CompiledPlanImage header validation failed");
+		YAAP_ERROR("pg_yaap: CompiledPlanImage header validation failed");
 	if (hdr->num_pipelines == 0)
 		return;
 
 	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
 	const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
 	if (pipelines == nullptr || stages == nullptr)
-		elog(ERROR, "pg_yaap: CompiledPlanImage missing pipelines or stages slice");
+		YAAP_ERROR("pg_yaap: CompiledPlanImage missing pipelines or stages slice");
 
 	const auto *stage_slots = (exec_ctx.dsa != nullptr && DsaPointerIsValid(ctl->stage_slots_root))
 		? static_cast<const StageExecSlot *>(dsa_get_address(exec_ctx.dsa, ctl->stage_slots_root))
@@ -748,7 +764,7 @@ AttachOperatorKernels(const void *plan_image_base,
 	{
 		const PipelineSpec &ps = pipelines[idx];
 		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
-			elog(ERROR, "pg_yaap: invalid PipelineSpec stage bounds");
+			YAAP_ERROR("pg_yaap: invalid PipelineSpec stage bounds");
 
 		auto pipeline = std::make_unique<Pipeline>();
 		pipeline->id = static_cast<PipelineId>(ps.pipeline_id);

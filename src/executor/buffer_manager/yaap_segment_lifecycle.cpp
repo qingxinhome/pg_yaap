@@ -68,6 +68,46 @@ YaapSegmentEvictFromArenas(dsa_area *dsa,
 	return freed;
 }
 
+bool
+YaapSegmentSpillSingleIfPublished(dsa_area *dsa,
+                                  YaapBufferSharedState *buffer_state,
+                                  dsa_pointer arena_dp,
+                                  YaapSharedSegmentDesc *segment,
+                                  SharedFileSet *spill_fileset,
+                                  MemoryContext mcxt,
+                                  const char *file_prefix_tag)
+{
+	if (dsa == nullptr || buffer_state == nullptr || segment == nullptr ||
+	    !DsaPointerIsValid(arena_dp))
+		return false;
+	if (pg_atomic_read_u32(&segment->state) !=
+	    static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED))
+		return false;
+
+	const char *tag = (file_prefix_tag != nullptr && file_prefix_tag[0] != '\0')
+		? file_prefix_tag
+		: "seg";
+	YaapSpillStore spill(mcxt);
+	YaapSpillStore *spill_ptr = nullptr;
+	if (segment->spill_extent.file_name[0] == '\0')
+	{
+		if (spill_fileset == nullptr)
+			return false;
+		char prefix[96];
+		std::snprintf(prefix, sizeof(prefix), "pg_yaap_%s_%u_%u",
+		              tag, segment->segment_id, segment->generation);
+		spill.AttachSharedFileSet(spill_fileset, prefix);
+		spill_ptr = &spill;
+	}
+	const YaapSegmentHandle handle{
+		segment->arena_id, segment->segment_id, segment->generation};
+	YaapSpillExtent extent{};
+	return yaap::postgres::InvokePgKernelCall([&]() {
+		return YaapSharedSegmentSpill(
+			dsa, buffer_state, handle, arena_dp, spill_ptr, &extent);
+	});
+}
+
 uint32_t
 YaapSegmentSpillPublishedChain(dsa_area *dsa,
                                YaapBufferSharedState *buffer_state,
@@ -79,15 +119,12 @@ YaapSegmentSpillPublishedChain(dsa_area *dsa,
                                bool force,
                                bool stop_when_under_soft_limit)
 {
-	if (dsa == nullptr || buffer_state == nullptr || spill_fileset == nullptr ||
+	if (dsa == nullptr || buffer_state == nullptr ||
 	    !DsaPointerIsValid(arena_dp) || !DsaPointerIsValid(first_desc_dp))
 		return 0;
 	if (!force && !YaapBufferOverSoftLimit(buffer_state))
 		return 0;
 
-	const char *tag = (file_prefix_tag != nullptr && file_prefix_tag[0] != '\0')
-		? file_prefix_tag
-		: "seg";
 	uint32_t spilled_count = 0;
 	for (dsa_pointer dp = first_desc_dp; DsaPointerIsValid(dp);)
 	{
@@ -98,18 +135,8 @@ YaapSegmentSpillPublishedChain(dsa_area *dsa,
 		if (pg_atomic_read_u32(&segment->state) ==
 		    static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED))
 		{
-			YaapSpillStore spill(mcxt);
-			char prefix[96];
-			std::snprintf(prefix, sizeof(prefix), "pg_yaap_%s_%u_%u",
-			              tag, segment->segment_id, segment->generation);
-			spill.AttachSharedFileSet(spill_fileset, prefix);
-			const YaapSegmentHandle handle{
-				segment->arena_id, segment->segment_id, segment->generation};
-			YaapSpillExtent extent{};
-			if (!yaap::postgres::InvokePgKernelCall([&]() {
-					return YaapSharedSegmentSpill(
-						dsa, buffer_state, handle, arena_dp, &spill, &extent);
-				}))
+			if (!YaapSegmentSpillSingleIfPublished(
+					dsa, buffer_state, arena_dp, segment, spill_fileset, mcxt, file_prefix_tag))
 				break;
 			++spilled_count;
 			if (!force && stop_when_under_soft_limit && !YaapBufferOverSoftLimit(buffer_state))
@@ -133,7 +160,8 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
                                YaapSharedSegmentReadLease *lease,
                                const std::function<void()> &on_wait_poll,
                                const char *err_ctx,
-                               uint32_t max_attempts)
+                               uint32_t max_attempts,
+                               const std::function<bool()> &on_try_evict)
 {
 	const char *ctx_label = (err_ctx != nullptr) ? err_ctx : "segment";
 	if (dsa == nullptr || segment == nullptr || !DsaPointerIsValid(arena_dp) ||
@@ -160,6 +188,28 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 						&spill, segment->spill_extent, lease);
 				}))
 				return;
+			if (buffer_state != nullptr)
+			{
+				uint64_t released_free = 0;
+				if (DsaPointerIsValid(std_arena_dp))
+				{
+					released_free += yaap::postgres::InvokePgKernelCall([&]() {
+						return YaapSharedSegmentArenaReleaseFreePayloads(
+							dsa, buffer_state, std_arena_dp);
+					});
+				}
+				if (DsaPointerIsValid(large_arena_dp))
+				{
+					released_free += yaap::postgres::InvokePgKernelCall([&]() {
+						return YaapSharedSegmentArenaReleaseFreePayloads(
+							dsa, buffer_state, large_arena_dp);
+					});
+				}
+				if (released_free > 0)
+					continue;
+				if (on_try_evict && on_try_evict())
+					continue;
+			}
 			if (YaapSegmentEvictFromArenas(dsa, buffer_state, large_arena_dp, std_arena_dp,
 			                               spill_fileset, mcxt, segment->capacity, handle) > 0)
 				continue;
@@ -168,6 +218,11 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 		{
 			YaapSegmentSealPublishIfWritable(segment);
 			continue;
+		}
+		else if (st == static_cast<uint32_t>(YaapSharedSegmentState::FREE) ||
+		         st == static_cast<uint32_t>(YaapSharedSegmentState::RETIRED))
+		{
+			YAAP_ERROR("pg_yaap: %s in unexpected retired/free state %u", ctx_label, st);
 		}
 
 		if (on_wait_poll)

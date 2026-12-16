@@ -20,8 +20,8 @@ extern "C" {
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <vector>
 
+#include "common/memory.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
@@ -436,11 +436,11 @@ static void
 AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
                            uint64_t count,
                            ProcessProfileStats &proc_stats,
-                           std::vector<PipelineProfileStats> &pipeline_stats)
+                           PgVector<PipelineProfileStats> &pipeline_stats)
 {
-	std::vector<uint64_t> task_indices;
-	std::vector<uint64_t> emit_indices;
-	std::vector<WaitInterval> all_waits;
+	PgVector<uint64_t> task_indices;
+	PgVector<uint64_t> emit_indices;
+	PgVector<WaitInterval> all_waits;
 
 	for (uint64_t i = 0; i < count; ++i)
 	{
@@ -532,8 +532,8 @@ AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
 		          return a.event_idx > b.event_idx;
 	          });
 
-	std::vector<WaitInterval> task_waits;
-	std::vector<size_t> parent_stack;
+	PgVector<WaitInterval> task_waits;
+	PgVector<size_t> parent_stack;
 
 	for (uint64_t idx : task_indices)
 	{
@@ -889,16 +889,16 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 
 	const uint32_t num_pipelines = control->num_pipelines > 0
 		? static_cast<uint32_t>(control->num_pipelines) : 0u;
-	std::vector<PipelineProfileStats> pipeline_stats(num_pipelines);
+	PgVector<PipelineProfileStats> pipeline_stats(num_pipelines);
 	for (uint32_t p = 0; p < num_pipelines; ++p)
 		pipeline_stats[p].pipeline_id = p;
 
-	std::vector<ProcessProfileStats> proc_stats(shared->num_slots);
+	PgVector<ProcessProfileStats> proc_stats(shared->num_slots);
 
 	uint64_t total_events = 0;
 	uint64_t dropped_events = 0;
 	uint32_t abnormal_processes = 0;
-	std::vector<int32_t> abnormal_pids;
+	PgVector<int32_t> abnormal_pids;
 	bool cpu_time_available = false;
 
 	for (uint32_t slot = 0; slot < shared->num_slots; ++slot)

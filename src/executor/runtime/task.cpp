@@ -9,6 +9,7 @@ extern "C" {
 #include "storage/s_lock.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "vector/pg_data_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
@@ -26,8 +27,7 @@ namespace {
 RaiseBlockedForbidden()
 {
 	Assert(false);
-	ereport(ERROR,
-	        (errmsg("pg_yaap pipeline returned BLOCKED (forbidden)")));
+	YAAP_ERROR("pg_yaap pipeline returned BLOCKED (forbidden)");
 }
 
 bool
@@ -97,7 +97,9 @@ EnsureRunChunks(WorkerTaskRuntime &rt, RunTaskExecState &run, Pipeline &pipeline
 		if (non_inplace_count > 0)
 		{
 			const uint64_t bytes = non_inplace_count * sizeof(PipelineChunk);
-			RuntimeAcquireExternalBytes(rt.exec_ctx, bytes, "pipeline operator output chunks");
+			yaap::postgres::InvokePgKernelCall([&]() {
+				RuntimeAcquireExternalBytes(rt.exec_ctx, bytes, "pipeline operator output chunks");
+			});
 			run.run_op_output_bytes = bytes;
 		}
 		run.run_op_outputs.resize(n_ops);
@@ -215,7 +217,7 @@ public:
 				}
 				if (acquired)
 					break;
-				CHECK_FOR_INTERRUPTS();
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				pg_spin_delay();
 			}
 			uint32_t cur_used = pg_atomic_read_u32(&meta.used_slot_count);

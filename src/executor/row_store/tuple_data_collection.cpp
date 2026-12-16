@@ -7,6 +7,7 @@
 
 #include "row_store/tuple_data_collection.hpp"
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
 extern "C" {
@@ -40,7 +41,7 @@ TupleDataCollectionInit(TupleDataCollection *tdc,
 						uint32_t heap_capacity)
 {
 	if (tdc == nullptr)
-		elog(ERROR, "pg_yaap: TupleDataCollectionInit called with null pointer");
+		YAAP_ERROR("pg_yaap: TupleDataCollectionInit called with null pointer");
 	Assert(row_capacity > 0);
 	Assert(row_width > 0);
 	Assert(row_width % 8 == 0);  /* TupleDataLayoutSeal post-condition */
@@ -99,13 +100,13 @@ TupleDataCollectionCheckFlatAllocSize(uint32_t row_capacity,
 		static_cast<uint64_t>(row_capacity) * static_cast<uint64_t>(row_width) +
 		static_cast<uint64_t>(heap_capacity);
 	if (alloc_size >= kTupleDataCollectionMaxFlatAllocBytes)
-		elog(ERROR,
-			 "pg_yaap: TDC flat allocation exceeds limit (rows=%u row_width=%u heap=%u size=%llu limit=%llu)",
-			 row_capacity,
-			 row_width,
-			 heap_capacity,
-			 static_cast<unsigned long long>(alloc_size),
-			 static_cast<unsigned long long>(kTupleDataCollectionMaxFlatAllocBytes));
+		YAAP_ERROR(
+			"pg_yaap: TDC flat allocation exceeds limit (rows=%u row_width=%u heap=%u size=%llu limit=%llu)",
+			row_capacity,
+			row_width,
+			heap_capacity,
+			static_cast<unsigned long long>(alloc_size),
+			static_cast<unsigned long long>(kTupleDataCollectionMaxFlatAllocBytes));
 }
 
 size_t
@@ -126,7 +127,9 @@ TupleDataCollectionAllocate(dsa_area *dsa,
 	const size_t alloc_size = TupleDataCollectionCheckedAllocSize(row_capacity,
 		row_width,
 		heap_capacity);
-	return YaapDsaAllocateZero(dsa, alloc_size);
+	return yaap::postgres::InvokePgKernelCall([&]() {
+		return YaapDsaAllocateZero(dsa, alloc_size);
+	});
 }
 
 uint32_t
@@ -159,11 +162,11 @@ TupleDataCollectionGrowHeapCapacity(const TupleDataLayout *layout,
 	const uint64_t row_bytes = TupleDataCollectionRowBytes(new_row_capacity,
 		old_tdc->row_width);
 	if (row_bytes + offsetof(TupleDataCollection, rows) >= kTupleDataCollectionMaxFlatAllocBytes)
-		elog(ERROR, "pg_yaap: TDC row buffer exceeds flat allocation limit");
+		YAAP_ERROR("pg_yaap: TDC row buffer exceeds flat allocation limit");
 	const uint64_t max_heap_capacity = kTupleDataCollectionMaxFlatAllocBytes -
 		row_bytes - offsetof(TupleDataCollection, rows);
 	if (min_required > max_heap_capacity)
-		elog(ERROR, "pg_yaap: TDC string heap exceeds flat allocation limit");
+		YAAP_ERROR("pg_yaap: TDC string heap exceeds flat allocation limit");
 	if (next_capacity > max_heap_capacity)
 		next_capacity = max_heap_capacity;
 	return next_capacity > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(next_capacity);
@@ -181,18 +184,18 @@ TupleDataCollectionClampRowCapacity(uint32_t proposed_row_capacity,
 	 * as if a row were one byte wide instead of failing to grow. */
 	const uint32_t limit_row_width = row_width == 0 ? 1u : row_width;
 	if (required_heap_bytes >= kTupleDataCollectionMaxFlatAllocBytes)
-		elog(ERROR, "pg_yaap: TDC required heap exceeds flat allocation limit");
+		YAAP_ERROR("pg_yaap: TDC required heap exceeds flat allocation limit");
 	const uint64_t max_row_bytes = kTupleDataCollectionMaxFlatAllocBytes -
 		offsetof(TupleDataCollection, rows) -
 		static_cast<uint64_t>(required_heap_bytes);
 	const uint64_t max_rows = max_row_bytes / static_cast<uint64_t>(limit_row_width);
 	if (max_rows < minimum_row_capacity)
-		elog(ERROR,
-			 "pg_yaap: TDC row buffer exceeds flat allocation limit (min_rows=%u row_width=%u required_heap=%u max_rows=%llu)",
-			 minimum_row_capacity,
-			 row_width,
-			 required_heap_bytes,
-			 static_cast<unsigned long long>(max_rows));
+		YAAP_ERROR(
+			"pg_yaap: TDC row buffer exceeds flat allocation limit (min_rows=%u row_width=%u required_heap=%u max_rows=%llu)",
+			minimum_row_capacity,
+			row_width,
+			required_heap_bytes,
+			static_cast<unsigned long long>(max_rows));
 	return proposed_row_capacity > max_rows ? static_cast<uint32_t>(max_rows) : proposed_row_capacity;
 }
 
@@ -294,7 +297,7 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 		const char *ptr = TdcStringRefDataPtr(ref,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (ref.len != 0 && ptr == nullptr)
-			elog(ERROR, "pg_yaap: STRING_REF row-store copy missing heap backing");
+			YAAP_ERROR("pg_yaap: STRING_REF row-store copy missing heap backing");
 		required += TdcStringRefHeapBytes(ref.len);
 	}
 	const TdcAggregateDesc *aggs = layout->aggregates();
@@ -311,7 +314,7 @@ TupleDataCollectionRequiredHeapBytesForRow(const TupleDataLayout *layout,
 		const char *ptr = TdcStringRefDataPtr(ref,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (ref.len != 0 && ptr == nullptr)
-			elog(ERROR, "pg_yaap: MIN/MAX STRING_REF row-store copy missing heap backing");
+			YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF row-store copy missing heap backing");
 		required += TdcStringRefHeapBytes(ref.len);
 	}
 

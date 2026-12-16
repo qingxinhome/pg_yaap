@@ -103,10 +103,14 @@ TaskScheduler::BuildEvents(const void *plan_image_base,
 		const uint32_t meta_count = hdr->num_meta_pipelines;
 		const uint32_t slot_cap = std::max<uint32_t>(1u, ExecutionWorkerCount(ctx));
 		control->meta_pipeline_count = meta_count;
-		control->meta_pipeline_states_root = dsa_allocate0(
-			ctx.dsa, static_cast<size_t>(meta_count) * sizeof(MetaPipelineShmState));
-		control->meta_slot_locks_root = dsa_allocate0(
-			ctx.dsa, static_cast<size_t>(meta_count) * slot_cap * sizeof(pg_atomic_uint32));
+		control->meta_pipeline_states_root = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(
+				ctx.dsa, static_cast<size_t>(meta_count) * sizeof(MetaPipelineShmState));
+		});
+		control->meta_slot_locks_root = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(
+				ctx.dsa, static_cast<size_t>(meta_count) * slot_cap * sizeof(pg_atomic_uint32));
+		});
 		auto *metas = static_cast<MetaPipelineShmState *>(
 			dsa_get_address(ctx.dsa, control->meta_pipeline_states_root));
 		auto *slot_locks = static_cast<pg_atomic_uint32 *>(
@@ -145,12 +149,17 @@ TaskScheduler::BuildEvents(const void *plan_image_base,
 			total_edges += es.successors.count;
 		}
 
-		control->event_states_root = dsa_allocate0(ctx.dsa, static_cast<size_t>(count) * sizeof(EventShmState));
+		control->event_states_root = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, static_cast<size_t>(count) * sizeof(EventShmState));
+		});
 		auto *events = static_cast<EventShmState *>(dsa_get_address(ctx.dsa, control->event_states_root));
-		control->event_successors_root = dsa_allocate(
-			ctx.dsa, std::max<size_t>(1u, total_edges) * sizeof(EventId));
+		control->event_successors_root = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate(ctx.dsa, std::max<size_t>(1u, total_edges) * sizeof(EventId));
+		});
 		auto *successors = static_cast<EventId *>(dsa_get_address(ctx.dsa, control->event_successors_root));
-		control->event_drain_order_root = dsa_allocate(ctx.dsa, static_cast<size_t>(count) * sizeof(EventId));
+		control->event_drain_order_root = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate(ctx.dsa, static_cast<size_t>(count) * sizeof(EventId));
+		});
 		auto *drain_order = static_cast<EventId *>(dsa_get_address(ctx.dsa, control->event_drain_order_root));
 
 		uint32_t edge_cursor = 0;

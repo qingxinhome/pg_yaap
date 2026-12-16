@@ -93,7 +93,6 @@ struct ProbePayload {
 	dsa_pointer      layout_dp;
 	uint32_t         slots;
 	uint32_t         partitions;
-	uint32_t         null_offset;
 	uint64_t         budget;
 	uint32_t         active_pairs;
 	uint32_t         participants;

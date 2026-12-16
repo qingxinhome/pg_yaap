@@ -48,6 +48,25 @@ char *pg_yaap_trace_output_dir = const_cast<char *>("");
 
 void *palloc(Size size) { return std::malloc(size ? size : 1); }
 void pfree(void *ptr) { std::free(ptr); }
+void *MemoryContextAlloc(MemoryContext, Size size) { return std::malloc(size ? size : 1); }
+void *MemoryContextAllocZero(MemoryContext, Size size) { return std::calloc(1, size ? size : 1); }
+void *MemoryContextAllocExtended(MemoryContext, Size size, int flags)
+{
+	if (flags & MCXT_ALLOC_ZERO)
+		return std::calloc(1, size ? size : 1);
+	return std::malloc(size ? size : 1);
+}
+void *MemoryContextAllocAligned(MemoryContext, Size size, Size alignto, int flags)
+{
+	const size_t align = alignto < sizeof(void *) ? sizeof(void *) : alignto;
+	const size_t rounded = ((size ? size : 1) + align - 1) & ~(align - 1);
+	void *ptr = nullptr;
+	if (posix_memalign(&ptr, align, rounded) != 0)
+		return (flags & MCXT_ALLOC_NO_OOM) ? nullptr : (std::abort(), nullptr);
+	if (flags & MCXT_ALLOC_ZERO)
+		std::memset(ptr, 0, rounded);
+	return ptr;
+}
 char *pstrdup(const char *in)
 {
 	const size_t n = std::strlen(in) + 1;

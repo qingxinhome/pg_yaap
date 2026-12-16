@@ -15,13 +15,12 @@ extern "C" {
 
 #include <cstdint>
 #include <memory>
-#include <string>
-#include <unordered_map>
 
 #include "common/memory.hpp"
 #include "runtime/leader_output_session.hpp"
 #include "runtime/plan/operator_descriptor.hpp"
 #include "runtime/plan/pipeline_spec.hpp"
+#include "runtime/plan_publication.hpp"
 
 namespace pg_yaap::pipeline {
 
@@ -44,13 +43,13 @@ dsa_pointer AllocateStageAuxState(OpKind kind,
 dsa_pointer AllocateChannelSharedPayload(
 	const SharedChannelSpec &spec,
 	dsa_area *dsa,
-	const std::unordered_map<uint64_t, dsa_pointer> *external_spools,
+	const ExternalSpoolMap *external_spools,
 	uint32_t &out_borrowed);
 
 void AppendOperatorCustomStats(OpKind kind,
                                dsa_area *dsa,
                                dsa_pointer payload_dp,
-                               std::string &out);
+                               PgString &out);
 
 /* Symmetric Leader & Background Worker kernel attachment entry point. */
 void AttachOperatorKernels(const void                          *plan_image_base,

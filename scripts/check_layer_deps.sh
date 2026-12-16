@@ -186,7 +186,7 @@ check_zero_matches \
 
 check_zero_matches \
   "src/executor/ runtime & kernel modules (excluding compiler/) must not depend on compiler/ or optimizer/" \
-  '#include\s+"(compiler|optimizer)/' \
+  '#include\s+"(executor/)?(compiler|optimizer)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/compiler/**' \
   src/executor/

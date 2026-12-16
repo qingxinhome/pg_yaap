@@ -266,12 +266,6 @@ bool ReadProbeChunk(ExecCtx &ctx, ExecHashJoin &join, ProbeSourceGlobal &global,
 		const uint8_t *row = TupleDataCollectionGetRowConst(tdc, local.row++);
 		const uint16_t out_row = local.chunk->count;
 		Gather(global.layout, tdc, row, *local.chunk, out_row);
-		if (global.layout->validity_width == 0) {
-			for (uint16_t i = 0; i < global.layout->column_count; ++i) {
-				const uint16_t slot = global.layout->columns[i].src_col_idx;
-				local.chunk->set_row_null(slot, out_row, row[p->null_offset + i] != 0);
-			}
-		}
 		++local.chunk->count;
 	}
 	if (local.chunk->count != 0) {
@@ -317,7 +311,7 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 	for (uint16_t item = 0; item < item_count; ++item) {
 		const uint16_t row_idx = local.selected ? local.selection[item] : in.physical_row(item);
 		if ((item & 1023u) == 0)
-			CHECK_FOR_INTERRUPTS();
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		const uint64_t hash = use_batch_hashes
 			? batch_hashes[item]
 			: HashGroup(global.keys, in, row_idx);
@@ -366,7 +360,7 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 					oldest = i;
 			}
 			if (oldest == UINT32_MAX)
-				elog(ERROR, "pg_yaap: probe tail accounting mismatch");
+				YAAP_ERROR("pg_yaap: probe tail accounting mismatch");
 			auto &victim = local.writers[oldest];
 			auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, victim.arena_dp, victim.active);
 			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &victim);
@@ -379,34 +373,38 @@ void AppendDeferredProbeRows(ExecCtx &ctx,
 				buffer::YaapBufferEffectiveHardLimit(budget)) {
 				uint64_t freed = 0;
 				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-					freed += buffer::YaapSharedSegmentArenaEvictPublished(
-						ctx.dsa, budget, ctx.control->large_shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom);
+					freed += yaap::postgres::InvokePgKernelCall([&]() {
+						return buffer::YaapSharedSegmentArenaEvictPublished(
+							ctx.dsa, budget, ctx.control->large_shared_segment_arena_root,
+							&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom);
+					});
 				if (freed < allocation_headroom && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-					freed += buffer::YaapSharedSegmentArenaEvictPublished(
-						ctx.dsa, budget, ctx.control->shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
+					freed += yaap::postgres::InvokePgKernelCall([&]() {
+						return buffer::YaapSharedSegmentArenaEvictPublished(
+							ctx.dsa, budget, ctx.control->shared_segment_arena_root,
+							&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
+					});
 				if (freed < allocation_headroom && DsaPointerIsValid(writer.arena_dp))
-					(void) buffer::YaapSharedSegmentArenaEvictPublished(
-						ctx.dsa, budget, writer.arena_dp,
-						&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
+					(void) yaap::postgres::InvokePgKernelCall([&]() {
+						return buffer::YaapSharedSegmentArenaEvictPublished(
+							ctx.dsa, budget, writer.arena_dp,
+							&ctx.control->spill_fileset, ctx.mcxt, allocation_headroom - freed);
+					});
 			}
 		}
 		buffer::YaapSegmentedRowHandle handle;
 		TupleDataCollection *tdc = nullptr;
 		uint8_t *row = nullptr;
-		if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, Budget(ctx), &writer, heap, &handle, &tdc, &row))
-			elog(ERROR, "pg_yaap: probe partition append failed");
+		const bool appended = yaap::postgres::InvokePgKernelCall([&]() {
+			return buffer::YaapSegmentedTdcAppendWithHeap(
+				ctx.dsa, Budget(ctx), &writer, heap, &handle, &tdc, &row);
+		});
+		if (!appended)
+			YAAP_ERROR("pg_yaap: probe partition append failed");
 		if (needs_segment)
 			++local.active_tails;
 		local.last_used[part] = ++local.clock;
 		ScatterGroupOnly(global.layout, tdc, row, in, row_idx);
-		if (global.layout->validity_width == 0) {
-			for (uint16_t i = 0; i < global.layout->column_count; ++i) {
-				const uint16_t slot = global.layout->columns[i].src_col_idx;
-				row[global.payload->null_offset + i] = in.is_null(slot, row_idx) ? 1 : 0;
-			}
-		}
 	}
 }
 
@@ -457,7 +455,9 @@ struct HybridProbeState final : OperatorState {
 		const uint64_t all = p->partitions == 64 ? UINT64_MAX : (UINT64_C(1) << p->partitions) - 1;
 		if (p->initial_mask != 0 && p->initial_mask != all) {
 			const uint64_t need = sizeof(PipelineChunk);
-			RuntimeAcquireExternalBytes(ctx, need, "hybrid input chunk");
+			yaap::postgres::InvokePgKernelCall([&]() {
+				RuntimeAcquireExternalBytes(ctx, need, "hybrid input chunk");
+			});
 			chunk_charged_bytes = need;
 			stream_chunk = std::make_unique<PipelineChunk>();
 		}
@@ -494,7 +494,9 @@ void CopyHybridInputRow(ExecCtx &ctx, ExecHashJoin &join, HybridProbeState &stat
 					if (!ref.is_inline()) {
 						const uint64_t charge = static_cast<uint64_t>(ref.len);
 						(void) join;
-						RuntimeAcquireExternalBytes(ctx, charge, "hybrid string chunk");
+						yaap::postgres::InvokePgKernelCall([&]() {
+							RuntimeAcquireExternalBytes(ctx, charge, "hybrid string chunk");
+						});
 						state.chunk_charged_bytes += charge;
 					}
 					out.string_col(slot)[dst] = out.store_column_string_bytes(
@@ -520,7 +522,7 @@ std::unique_ptr<OperatorState> ExecHashJoinProbe::GetOperatorState(ExecCtx &ctx)
 	auto *p = PayloadFromOp(ctx, *this);
 	auto *build = BuildPayload(ctx, *join_);
 	if (p == nullptr || !p->hybrid || build == nullptr || !build->finalized)
-		elog(ERROR, "pg_yaap: hybrid hash join probe ran before build preparation completed");
+		YAAP_ERROR("pg_yaap: hybrid hash join probe ran before build preparation completed");
 	auto state = std::make_unique<HybridProbeState>(ctx, *join_, build, p);
 	state->stream_join = join_->GetOperatorState(ctx);
 	if (DsaPointerIsValid(p->initial_batch_dp))
@@ -572,7 +574,7 @@ OperatorResultType ExecHashJoinProbe::Execute(ExecCtx &ctx, PipelineChunk &in,
 				for (uint16_t lrow = 0; lrow < in_logical; ++lrow) {
 					const uint16_t prow = in.physical_row(lrow);
 					if ((lrow & 1023u) == 0)
-						CHECK_FOR_INTERRUPTS();
+						yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 					const uint32_t part = Partition(batch_hashes[lrow], global.build);
 					if ((p->initial_mask >> part) & 1u)
 						CopyHybridInputRow(ctx, *join_, state, global.layout, in, prow, *state.stream_chunk);
@@ -617,7 +619,7 @@ OperatorResultType ExecHashJoinProbe::FinalExecute(ExecCtx &ctx, PipelineChunk &
 		return OperatorResultType::FINISHED;
 	if (!state.eof_published) {
 		if (state.have_stream_input)
-			elog(ERROR, "pg_yaap: hybrid EOF reached with resumable output pending");
+			YAAP_ERROR("pg_yaap: hybrid EOF reached with resumable output pending");
 		PublishLocalDeferredProbeChains(ctx, state.writer_global, state.writer_local);
 		state.stream_join.reset();
 		state.stream_chunk.reset();
@@ -678,7 +680,7 @@ std::unique_ptr<GlobalSourceState> ExecHashJoinSource::GetGlobalSourceState(Exec
 	global->build = BuildPayload(ctx, *join_);
 	if (global->payload == nullptr ||
 	    (!global->payload->consumed && global->build == nullptr))
-		elog(ERROR, "pg_yaap: hybrid hash join source ran before probe state initialization");
+		YAAP_ERROR("pg_yaap: hybrid hash join source ran before probe state initialization");
 	global->layout = DsaPointerIsValid(global->payload->layout_dp)
 		? static_cast<const TupleDataLayout *>(dsa_get_address(ctx.dsa, global->payload->layout_dp))
 		: nullptr;

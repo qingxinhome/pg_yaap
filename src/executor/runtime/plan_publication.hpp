@@ -13,8 +13,8 @@ extern "C" {
 }
 
 #include <cstdint>
-#include <unordered_map>
 
+#include "common/memory.hpp"
 #include "plan/compiled_plan_arena.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "runtime/plan/compiled_plan_header.hpp"
@@ -24,7 +24,7 @@ namespace pg_yaap::pipeline {
 class ExecOperator;
 struct PipelineSharedControl;
 
-using ExternalSpoolMap = std::unordered_map<uint64_t, dsa_pointer>;
+using ExternalSpoolMap = PgUnorderedMap<uint64_t, dsa_pointer>;
 
 void        StoreSharedPayloadOnDescriptor(const ExecOperator *op, dsa_pointer dp);
 dsa_pointer LoadSharedPayloadFromDescriptor(const ExecOperator *op);
