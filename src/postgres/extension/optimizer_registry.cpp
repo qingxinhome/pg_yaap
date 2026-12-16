@@ -25,9 +25,9 @@ extern "C" {
 #include "postgres/binding/query_binder.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "optimizer/rules/optimizer_core.hpp"
-#include "physical/physical_planner.hpp"
-#include "planner/logical_planner.hpp"
+#include "optimizer/physical/physical_planner.hpp"
+#include "optimizer/planner/logical_planner.hpp"
+#include "optimizer/rules/logical_optimizer.hpp"
 #include "compiler/pipeline_compiler.hpp"
 
 #include "optimizer_registry.hpp"

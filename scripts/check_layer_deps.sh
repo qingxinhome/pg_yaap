@@ -209,4 +209,64 @@ check_zero_matches \
   --glob '!src/postgres/extension/**' \
   src/
 
-echo "OK: Core, Executor, and Postgres host layer boundaries are clean."
+check_zero_matches \
+  "Removed src/optimizer/logical/ directory must not be included anywhere" \
+  '#include\s+[<"](\.\./)*(optimizer/)?logical/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/ tests/
+
+check_zero_matches \
+  "Root src/optimizer/ base headers must not depend on internal optimizer sublayers" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(analysis|rewrite|statistics|rules|planner|physical)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/optimizer/analysis/**' \
+  --glob '!src/optimizer/rewrite/**' \
+  --glob '!src/optimizer/statistics/**' \
+  --glob '!src/optimizer/rules/**' \
+  --glob '!src/optimizer/planner/**' \
+  --glob '!src/optimizer/physical/**' \
+  src/optimizer/
+
+check_zero_matches \
+  "src/optimizer/analysis/ (Layer 1, read-only) must not depend on rewrite/, statistics/, rules/, planner/, or physical/" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(rewrite|statistics|rules|planner|physical)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/optimizer/analysis/
+
+check_zero_matches \
+  "src/optimizer/rewrite/ (Layer 2a, shared IR rewriters) must not depend on statistics/, rules/, planner/, or physical/" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(statistics|rules|planner|physical)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/optimizer/rewrite/
+
+check_zero_matches \
+  "src/optimizer/statistics/ (Layer 2b) must not depend on rewrite/, rules/, planner/, or physical/" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(rewrite|rules|planner|physical)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/optimizer/statistics/
+
+check_zero_matches \
+  "src/optimizer/rules/ (Layer 3a) must not depend on planner/ or physical/" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(planner|physical)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/optimizer/rules/
+
+check_zero_matches \
+  "src/optimizer/planner/ (Layer 3b) must not depend on rules/ or physical/" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(rules|physical)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/optimizer/planner/
+
+check_zero_matches \
+  "src/optimizer/physical/ (Layer 4) must only depend on root optimizer interfaces and analysis/ (not rewrite/, statistics/, rules/, or planner/)" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(rewrite|statistics|rules|planner)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/optimizer/physical/
+
+check_zero_matches \
+  "Removed optimizer compatibility forwarding headers and rules/expression/ paths must not be included anywhere" \
+  '#include\s+[<"](\.\./)*(optimizer/)?(planner/decorrelate_dependent_join\.hpp|rules/optimizer_stats\.hpp|rules/optimizer_core\.hpp|rules/expression/)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/ tests/
+
+echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

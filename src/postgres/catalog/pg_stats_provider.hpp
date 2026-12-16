@@ -1,12 +1,22 @@
 #pragma once
 
+#include "optimizer/access_path_provider.hpp"
 #include "optimizer/stats_provider.hpp"
+
+#include <cstddef>
+#include <cstdint>
 
 namespace yaap::postgres {
 
-class PgStatsProvider final : public yaap::StatsProvider {
+class PgStatsProvider final : public yaap::StatsProvider, public yaap::AccessPathProvider {
 public:
 	static const PgStatsProvider &Instance() noexcept;
+
+	static size_t EstimateBaseRelationCardinality(
+		uint32_t relid,
+		size_t fallback = 0);
+
+	static size_t EstimatePartitionLeafCardinality(uint32_t relid);
 
 	bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out_stats) const override;
 
@@ -23,7 +33,5 @@ public:
 		const yaap::TableAccessPathRequest &request,
 		yaap::TableAccessPath &out_path) const override;
 };
-
-void RegisterPgStatsProvider();
 
 }  // namespace yaap::postgres

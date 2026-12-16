@@ -3,7 +3,12 @@
 #include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
 #include "optimizer/logical_operator.hpp"
-#include "rules/optimizer_core.hpp"
+#include "optimizer/rules/aggregation/scalar_aggregate_fusion.hpp"
+#include "optimizer/rules/common_subplan/common_subplan_elimination.hpp"
+#include "optimizer/rules/logical_optimizer.hpp"
+#include "optimizer/rules/predicate/predicate_propagation.hpp"
+#include "optimizer/rules/predicate/scan_filter_folding.hpp"
+#include "optimizer/statistics/relation_statistics.hpp"
 #include "expression/host_runtime_bridge.hpp"
 #include "functions/function_registry.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
@@ -4267,7 +4272,7 @@ TestOptimizerExplicitStatsProvider()
 	};
 
 	auto get = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 1001, "t");
-	get->estimated_cardinality = 10;
+	get->SetBaseCardinality(10);
 	get->output_names = {"k"};
 	get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 	get->projected_columns = {yaap::ProjectionIndex{0}};
@@ -4284,14 +4289,12 @@ TestOptimizerExplicitStatsProvider()
 	filter->children.push_back(std::move(get));
 
 	MockStatsProvider mock;
-	assert(yaap::GetOptimizerStatsProvider() == nullptr);
 	yaap::LogicalOptimizer opt(&mock);
 	auto optimized = opt.Optimize(std::move(filter));
 	assert(optimized != nullptr);
 	assert(mock.populate_calls > 0);
 	assert(mock.sel_calls > 0);
 	assert(optimized->estimated_cardinality == 420);
-	assert(yaap::GetOptimizerStatsProvider() == nullptr);
 }
 
 void
@@ -5657,7 +5660,7 @@ TestReviewFixesPass0FusionAndNonThrowing()
 	auto make_sales_get = [](size_t tidx) {
 		auto g = std::make_unique<yaap::LogicalGet>(
 			yaap::TableIndex{tidx}, static_cast<int>(tidx), 2001U, "sales");
-		g->estimated_cardinality = 100000;
+		g->SetBaseCardinality(100000);
 		g->output_names = {"tag", "qty", "price"};
 		g->output_types = {
 			yaap::ColumnTypeInfo{LogicalType::Integer()},
@@ -5710,7 +5713,7 @@ TestReviewFixesPass0FusionAndNonThrowing()
 		size_t next_ti = 1;
 		auto base = std::make_unique<yaap::LogicalGet>(
 			yaap::TableIndex{next_ti++}, 1, 3001U, "reason");
-		base->estimated_cardinality = 1;
+		base->SetBaseCardinality(1);
 		base->output_names = {"r_sk"};
 		base->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		base->projected_columns = {yaap::ProjectionIndex{0}};
@@ -5765,8 +5768,8 @@ TestReviewFixesPass0FusionAndNonThrowing()
 		}
 		top_proj->children.push_back(std::move(spine));
 
-		yaap::CommonSubplanElimination cse;
-		auto out = cse.Optimize(std::move(top_proj));
+		yaap::ScalarAggregateFusion fusion;
+		auto out = fusion.Optimize(std::move(top_proj));
 		assert(out != nullptr);
 		size_t sales_gets = 0;
 		size_t sales_gets_with_or = 0;
@@ -5831,8 +5834,8 @@ TestReviewFixesPass0FusionAndNonThrowing()
 		}
 		top_proj->children.push_back(std::move(cp_tree));
 
-		yaap::CommonSubplanElimination cse;
-		auto out = cse.Optimize(std::move(top_proj));
+		yaap::ScalarAggregateFusion fusion;
+		auto out = fusion.Optimize(std::move(top_proj));
 		assert(out != nullptr);
 		size_t sales_gets = 0;
 		size_t sales_gets_with_or = 0;
@@ -5930,8 +5933,8 @@ TestReviewFixesPass0FusionAndNonThrowing()
 		lim->estimated_cardinality = 1;
 		lim->children.push_back(std::move(top_proj));
 
-		yaap::CommonSubplanElimination cse;
-		auto out = cse.Optimize(std::move(lim));
+		yaap::ScalarAggregateFusion fusion;
+		auto out = fusion.Optimize(std::move(lim));
 		assert(out != nullptr && out->type == yaap::LogicalOperatorType::LOGICAL_LIMIT);
 		size_t sales_gets = 0;
 		size_t sales_gets_with_or = 0;
@@ -5981,7 +5984,7 @@ TestReviewFixesPass0FusionAndNonThrowing()
 		ord->orders.push_back(yaap::OrderByNode{col_ref(12, 0, "agg", "ca", LogicalType::Bigint()), true, false});
 		ord->children.push_back(std::move(bare_cp));
 
-		auto out_pos = cse.Optimize(std::move(ord));
+		auto out_pos = fusion.Optimize(std::move(ord));
 		assert(out_pos != nullptr);
 		assert(out_pos->children.size() == 1 &&
 			   out_pos->children[0]->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT);

@@ -402,6 +402,18 @@ public:
 	bool is_partitioned = false;
 	std::vector<PartitionLeafSpec> partitions;
 	TableSampleSpec tablesample;
+	/*
+	 * Unfiltered, unsampled base relation/partition row count seeded at bind
+	 * time. Distinct from LogicalOperator::estimated_cardinality, which holds
+	 * the post-filter, post-TABLESAMPLE output cardinality estimate.
+	 */
+	size_t base_cardinality = 0;
+
+	void SetBaseCardinality(size_t rows) noexcept
+	{
+		base_cardinality = rows;
+		estimated_cardinality = rows;
+	}
 
 	LogicalGet(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_GET),

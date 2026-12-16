@@ -1,6 +1,5 @@
 #pragma once
 
-#include "optimizer/access_path.hpp"
 #include "optimizer/logical_operator.hpp"
 
 #include <memory>
@@ -18,6 +17,11 @@ struct ColumnFilterConstraint {
 	Expression *expression = nullptr;
 };
 
+/*
+ * Pure catalog statistics & predicate selectivity interface for logical
+ * optimization (Layer 2). Orthogonal to physical AccessPathProvider (Layer 4);
+ * host adapters such as PgStatsProvider implement both interfaces separately.
+ */
 class StatsProvider {
 public:
 	virtual ~StatsProvider() = default;
@@ -32,18 +36,6 @@ public:
 	virtual double EstimateCombinedSelectivity(
 		const ColumnStats &column,
 		const std::vector<ColumnFilterConstraint> &constraints) const = 0;
-
-	virtual bool SelectTableAccessPath(
-		const TableAccessPathRequest &request,
-		TableAccessPath &out_path) const
-	{
-		(void) request;
-		(void) out_path;
-		return false;
-	}
 };
-
-void RegisterOptimizerStatsProvider(const StatsProvider *provider) noexcept;
-const StatsProvider *GetOptimizerStatsProvider() noexcept;
 
 }  // namespace yaap

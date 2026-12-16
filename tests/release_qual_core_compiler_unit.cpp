@@ -27,6 +27,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -36,14 +37,31 @@
 #include "expression/expression.hpp"
 #include "functions/function_registry.hpp"
 #include "functions/kernels/agg_state_kernels.hpp"
-#include "optimizer/logical/constant_null_folding.hpp"
-#include "optimizer/logical/logical_utils.hpp"
+#include "optimizer/access_path_provider.hpp"
+#include "optimizer/rewrite/binding_remapper.hpp"
+#include "optimizer/analysis/expression_identity.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/physical/physical_plan_generator.hpp"
-#include "optimizer/planner/decorrelate_dependent_join.hpp"
+#include "optimizer/physical/physical_planner.hpp"
+#include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
 #include "optimizer/planner/planner_normalizer.hpp"
+#include "optimizer/rewrite/constant_null_folding.hpp"
+#include "optimizer/rules/aggregation/correlated_aggregate_reuse.hpp"
+#include "optimizer/rules/aggregation/eager_aggregation.hpp"
+#include "optimizer/rules/aggregation/scalar_aggregate_fusion.hpp"
+#include "optimizer/rules/aggregation/self_join_aggregate_rewrite.hpp"
+#include "optimizer/rules/column_pruning.hpp"
+#include "optimizer/rules/common_subplan/common_subplan_elimination.hpp"
+#include "optimizer/rules/join_order/join_order_optimizer.hpp"
+#include "optimizer/rules/logical_optimizer.hpp"
+#include "optimizer/rules/predicate/filter_pushdown.hpp"
+#include "optimizer/rules/predicate/predicate_ordering.hpp"
+#include "optimizer/rules/predicate/scan_filter_folding.hpp"
+#include "optimizer/statistics/cardinality_estimator.hpp"
+#include "optimizer/statistics/relation_statistics.hpp"
 #include "plan/compiled_plan_arena.hpp"
-#include "rules/optimizer_core.hpp"
 #include "types/decimal.hpp"
 #include "types/logical_type.hpp"
 #include "vector/data_chunk.hpp"
@@ -1740,7 +1758,7 @@ TestKernelReviewOptimizerFixes()
 			auto make_branch = [&](size_t tid, size_t agg_g, size_t agg_a) {
 				auto g = make_int_get(tid, "big_a", 2);
 				g->relid = 5001u;
-				g->estimated_cardinality = 50000;
+				g->SetBaseCardinality(50000);
 				auto call = std::make_unique<yaap::BoundFunctionExpression>(
 					"custom_fn", volatile_fn, LogicalType::Integer());
 				call->children.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
@@ -2343,9 +2361,9 @@ TestSqlsmithBugfixRegressions()
 	 *    WITHOUT emitting LOGICAL_WINDOW, and clamps CrossProduct cardinality by LIMIT count. */
 	{
 		auto outer_g = make_int_get(1, "outer_t", 1);
-		outer_g->estimated_cardinality = 100;
+		outer_g->SetBaseCardinality(100);
 		auto inner_g = make_int_get(2, "inner_t", 1);
-		inner_g->estimated_cardinality = 50000;
+		inner_g->SetBaseCardinality(50000);
 
 		auto inner_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{3});
 		inner_proj->estimated_cardinality = 50000;
@@ -2532,7 +2550,7 @@ TestSqlsmithArchitecturalRemediation20261214()
 
 	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
 		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 9000u + tid, name);
-		g->estimated_cardinality = 256;
+		g->SetBaseCardinality(256);
 		for (size_t c = 0; c < ncols; ++c)
 		{
 			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
@@ -3018,7 +3036,7 @@ TestSqlsmithRun49334757102Remediation()
 
 	auto make_int_get = [](size_t tid, const char *name, size_t ncols = 2) {
 		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, tid, 9500u + tid, name);
-		g->estimated_cardinality = 512;
+		g->SetBaseCardinality(512);
 		for (size_t c = 0; c < ncols; ++c)
 		{
 			g->output_names.push_back(std::string(name) + "_c" + std::to_string(c));
@@ -3452,7 +3470,7 @@ TestConstantOrderPruningAndDistinctProp()
 	auto make_proj_with_const = [](size_t get_tid, size_t proj_tid) {
 		auto get = std::make_unique<yaap::LogicalGet>(
 			yaap::TableIndex{get_tid}, get_tid, 9800u + get_tid, "const_ord_src");
-		get->estimated_cardinality = 1000;
+		get->SetBaseCardinality(1000);
 		get->output_names = {"k"};
 		get->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
 		get->projected_columns = {yaap::ProjectionIndex{0}};

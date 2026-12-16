@@ -1,0 +1,861 @@
+#include "optimizer/rewrite/constant_null_folding.hpp"
+
+#include "optimizer/analysis/expression_properties.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace yaap {
+
+namespace {
+
+bool
+IsNonVolatileFunction(const BoundFunctionExpression *fn)
+{
+	if (!fn || !fn->bound_fn.IsValid())
+		return true;
+	return fn->bound_fn.properties.deterministic ||
+		   (fn->bound_fn.properties.env_deps & core::kFuncEnvDepSessionGuc) != 0;
+}
+
+bool
+MayTriggerProsupportOnConstArg(const BoundFunctionExpression *fn)
+{
+	if (!fn || !fn->bound_fn.IsValid() || !fn->bound_fn.properties.has_support_fn)
+		return false;
+	auto unwrap_const = [](const Expression *e) -> const BoundConstantExpression * {
+		while (e && e->type == ExpressionType::BOUND_CAST)
+		{
+			const auto &cast = static_cast<const BoundCastExpression &>(*e);
+			if (cast.bound_fn.IsNative() &&
+				(cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastReinterpret ||
+				 (cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastIntToInt &&
+				  cast.child &&
+				  cast.child->return_type.StoragePhysicalType() <=
+					  cast.return_type.StoragePhysicalType())))
+			{
+				e = cast.child.get();
+			}
+			else
+			{
+				break;
+			}
+		}
+		if (e && e->type == ExpressionType::BOUND_CONSTANT)
+			return static_cast<const BoundConstantExpression *>(e);
+		return nullptr;
+	};
+	for (const auto &ch : fn->children)
+	{
+		const auto *c = unwrap_const(ch.get());
+		if (!c)
+			continue;
+		if (!IsParamConstant(c) && !c->IsNull() &&
+			(c->return_type.IsIntegral() || c->return_type.id == core::LogicalTypeId::BOOLEAN))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+IsPureFoldableExpr(const Expression *expr)
+{
+	if (!expr)
+		return true;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_COLUMN_REF:
+			return true;
+		case ExpressionType::BOUND_CAST:
+			return IsPureFoldableExpr(static_cast<const BoundCastExpression *>(expr)->child.get());
+		case ExpressionType::BOUND_CONJUNCTION: {
+			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+			for (const auto &ch : conj->children)
+			{
+				if (!IsPureFoldableExpr(ch.get()))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				if (!IsPureFoldableExpr(chk.when_expr.get()) ||
+					!IsPureFoldableExpr(chk.then_expr.get()))
+				{
+					return false;
+				}
+			}
+			return IsPureFoldableExpr(c->else_expr.get());
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			if (fn->winref != 0 || fn->filter_expr != nullptr)
+				return false;
+			if (MayTriggerProsupportOnConstArg(fn) || !IsNonVolatileFunction(fn))
+				return false;
+			for (const auto &ch : fn->children)
+			{
+				if (!IsPureFoldableExpr(ch.get()))
+					return false;
+			}
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
+IsBoolNotFunction(const BoundFunctionExpression *fn)
+{
+	if (!fn || fn->children.size() != 1 || fn->winref != 0 || fn->filter_expr != nullptr)
+		return false;
+	if (fn->bound_fn.IsValid() &&
+		fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
+		fn->bound_fn.native_kernel_id == core::NativeKernelId::kBoolNot)
+	{
+		return true;
+	}
+	return fn->function_name == "bool_not" || fn->function_name == "not";
+}
+
+bool
+IsNonStrictFunctionName(const std::string &raw_name)
+{
+	std::string name = raw_name;
+	std::transform(name.begin(), name.end(), name.begin(),
+				   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return name == "is_null" || name == "is_not_null" ||
+		   name == "is_false" || name == "is_not_false" ||
+		   name == "is_true" || name == "is_not_true" ||
+		   name == "is_unknown" || name == "is_not_unknown" ||
+		   name == "is_distinct" || name == "is_not_distinct" ||
+		   name == "is_distinct_from" || name == "is_not_distinct_from" ||
+		   name == "coalesce" || name == "nullif" ||
+		   name == "greatest" || name == "least" ||
+		   name == "concat" || name == "concat_ws" ||
+		   name == "and" || name == "or" ||
+		   name == "in" || name == "not_in" || name == "in_const_set" ||
+		   name == "array_agg" || name == "string_agg";
+}
+
+bool
+IsStrictComparisonName(const std::string &n)
+{
+	return n == "=" || n == "<>" || n == "!=" ||
+		   n == "<" || n == "<=" || n == ">" || n == ">=";
+}
+
+bool
+IsStrictFoldableFunction(const BoundFunctionExpression *fn)
+{
+	if (!fn || fn->winref != 0 || fn->filter_expr != nullptr)
+		return false;
+	if (IsNonStrictFunctionName(fn->function_name))
+		return false;
+	if (IsStrictComparisonName(fn->function_name))
+		return IsNonVolatileFunction(fn);
+	if (!fn->return_type.IsValid())
+		return false;
+	if (fn->bound_fn.IsValid())
+	{
+		if (!IsNonVolatileFunction(fn) ||
+			!fn->bound_fn.properties.default_null_behavior ||
+			MayTriggerProsupportOnConstArg(fn))
+		{
+			return false;
+		}
+		if (fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
+			fn->bound_fn.native_kernel_id == core::NativeKernelId::kInConstSet)
+		{
+			return false;
+		}
+		return true;
+	}
+	const std::string &n = fn->function_name;
+	return n == "+" || n == "-" || n == "*" || n == "/" || n == "%" ||
+		   n == "||" || n == "unary_minus" || n == "unary_plus";
+}
+
+bool
+CanAdoptFoldedReturnType(const core::LogicalType &src, const core::LogicalType &dst)
+{
+	if (!src.IsValid() || !dst.IsValid() ||
+		src.StoragePhysicalType() != dst.StoragePhysicalType() ||
+		src.TrimsTrailingSpaces() != dst.TrimsTrailingSpaces())
+	{
+		return false;
+	}
+	if (src == dst)
+		return true;
+	return src.id == core::LogicalTypeId::DECIMAL &&
+		   dst.id == core::LogicalTypeId::DECIMAL &&
+		   src.scale == dst.scale &&
+		   src.collation_tag == dst.collation_tag;
+}
+
+void
+AdoptFoldedReturnType(std::unique_ptr<Expression> &e, const core::LogicalType &dst)
+{
+	if (!e || !dst.IsValid())
+		return;
+	e->return_type = dst;
+	if (e->type == ExpressionType::BOUND_CONSTANT)
+		static_cast<BoundConstantExpression *>(e.get())->val.SetType(dst);
+}
+
+void
+FoldNotIntoExpr(std::unique_ptr<Expression> &out_expr, std::unique_ptr<Expression> child)
+{
+	if (!child)
+		return;
+	if (IsNullConstantExpr(child.get()))
+	{
+		out_expr = std::make_unique<BoundConstantExpression>(
+			core::Value::Null(core::LogicalType::Boolean()));
+		return;
+	}
+	bool bval = false;
+	if (TryGetBoolConstantValue(child.get(), bval))
+	{
+		out_expr = std::make_unique<BoundConstantExpression>(core::Value::Boolean(!bval));
+		return;
+	}
+	if (child->type == ExpressionType::BOUND_CONJUNCTION)
+	{
+		auto *inner_conj = static_cast<BoundConjunctionExpression *>(child.get());
+		if (inner_conj->conjunction_kind == ConjunctionKind::NOT &&
+			inner_conj->children.size() == 1)
+		{
+			out_expr = std::move(inner_conj->children[0]);
+			return;
+		}
+		if ((inner_conj->conjunction_kind == ConjunctionKind::OR ||
+			 inner_conj->conjunction_kind == ConjunctionKind::AND) &&
+			!inner_conj->children.empty())
+		{
+			const ConjunctionKind flipped = (inner_conj->conjunction_kind == ConjunctionKind::OR)
+				? ConjunctionKind::AND
+				: ConjunctionKind::OR;
+			auto rebuilt = std::make_unique<BoundConjunctionExpression>(flipped);
+			rebuilt->children.reserve(inner_conj->children.size());
+			for (auto &sub : inner_conj->children)
+			{
+				auto neg = std::make_unique<BoundConjunctionExpression>(ConjunctionKind::NOT);
+				neg->children.push_back(std::move(sub));
+				rebuilt->children.push_back(std::move(neg));
+			}
+			out_expr = std::move(rebuilt);
+			FoldConstantNullExpr(out_expr, /*in_filter_truth_context=*/false);
+			return;
+		}
+	}
+	else if (child->type == ExpressionType::BOUND_FUNCTION)
+	{
+		auto *inner_fn = static_cast<BoundFunctionExpression *>(child.get());
+		if (IsBoolNotFunction(inner_fn))
+		{
+			out_expr = std::move(inner_fn->children[0]);
+			return;
+		}
+	}
+	if (out_expr && out_expr->type == ExpressionType::BOUND_CONJUNCTION)
+	{
+		auto *conj = static_cast<BoundConjunctionExpression *>(out_expr.get());
+		conj->children.clear();
+		conj->children.push_back(std::move(child));
+	}
+	else if (out_expr && out_expr->type == ExpressionType::BOUND_FUNCTION)
+	{
+		auto *fn = static_cast<BoundFunctionExpression *>(out_expr.get());
+		fn->children.clear();
+		fn->children.push_back(std::move(child));
+	}
+}
+
+}  // namespace
+
+void
+FoldConstantNullExpr(std::unique_ptr<Expression> &expr, bool in_filter_truth_context)
+{
+	if (!expr)
+		return;
+	auto finalize_truth_context = [&]() {
+		if (in_filter_truth_context && IsNullConstantExpr(expr.get()))
+			expr = std::make_unique<BoundConstantExpression>(core::Value::Boolean(false));
+	};
+	struct TruthContextGuard {
+		decltype(finalize_truth_context) &fn;
+		~TruthContextGuard() { fn(); }
+	} truth_guard{finalize_truth_context};
+
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_CAST: {
+			auto *cast = static_cast<BoundCastExpression *>(expr.get());
+			FoldConstantNullExpr(cast->child, /*in_filter_truth_context=*/false);
+			if (IsNullConstantExpr(cast->child.get()) && cast->return_type.IsValid())
+			{
+				expr = std::make_unique<BoundConstantExpression>(
+					core::Value::Null(cast->return_type));
+			}
+			return;
+		}
+		case ExpressionType::BOUND_CASE: {
+			auto *c = static_cast<BoundCaseExpression *>(expr.get());
+			for (auto &chk : c->case_checks)
+			{
+				FoldConstantNullExpr(chk.when_expr, /*in_filter_truth_context=*/true);
+				FoldConstantNullExpr(chk.then_expr, /*in_filter_truth_context=*/false);
+			}
+			FoldConstantNullExpr(c->else_expr, /*in_filter_truth_context=*/false);
+			std::vector<CaseCheck> kept_checks;
+			kept_checks.reserve(c->case_checks.size());
+			for (auto &chk : c->case_checks)
+			{
+				if (IsNullConstantExpr(chk.when_expr.get()))
+					continue;
+				bool bval = false;
+				if (TryGetBoolConstantValue(chk.when_expr.get(), bval))
+				{
+					if (!bval)
+						continue;
+					c->else_expr = std::move(chk.then_expr);
+					break;
+				}
+				kept_checks.push_back(std::move(chk));
+			}
+			if (!kept_checks.empty() && c->return_type.IsValid() &&
+				(c->else_expr == nullptr || IsNullConstantExpr(c->else_expr.get())))
+			{
+				bool all_null_non_throwing = true;
+				for (const auto &chk : kept_checks)
+				{
+					if (!IsNullConstantExpr(chk.then_expr.get()) ||
+						!IsPureFoldableExpr(chk.when_expr.get()) ||
+						!IsGuaranteedNonThrowingOptimizerExpr(chk.when_expr.get()))
+					{
+						all_null_non_throwing = false;
+						break;
+					}
+				}
+				if (all_null_non_throwing)
+				{
+					expr = std::make_unique<BoundConstantExpression>(
+						core::Value::Null(c->return_type));
+					return;
+				}
+			}
+			if (kept_checks.empty())
+			{
+				if (c->else_expr)
+				{
+					if (CanAdoptFoldedReturnType(c->else_expr->return_type, c->return_type))
+					{
+						auto folded = std::move(c->else_expr);
+						AdoptFoldedReturnType(folded, c->return_type);
+						expr = std::move(folded);
+						return;
+					}
+					if (IsNullConstantExpr(c->else_expr.get()) && c->return_type.IsValid())
+					{
+						expr = std::make_unique<BoundConstantExpression>(
+							core::Value::Null(c->return_type));
+						return;
+					}
+					if (c->return_type.IsValid())
+					{
+						kept_checks.push_back(CaseCheck{
+							std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)),
+							std::make_unique<BoundConstantExpression>(
+								core::Value::Null(c->return_type))});
+					}
+				}
+				else if (c->return_type.IsValid())
+				{
+					expr = std::make_unique<BoundConstantExpression>(
+						core::Value::Null(c->return_type));
+					return;
+				}
+			}
+			c->case_checks = std::move(kept_checks);
+			return;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			auto *agg = static_cast<BoundAggregateExpression *>(expr.get());
+			for (auto &ch : agg->children)
+				FoldConstantNullExpr(ch, /*in_filter_truth_context=*/false);
+			FoldConstantNullExpr(agg->filter_expr, /*in_filter_truth_context=*/true);
+			return;
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			auto *fn = static_cast<BoundFunctionExpression *>(expr.get());
+			if (fn->winref != 0 || fn->filter_expr != nullptr)
+				return;
+			for (auto &ch : fn->children)
+				FoldConstantNullExpr(ch, /*in_filter_truth_context=*/false);
+			const bool is_coalesce =
+				(fn->function_name == "coalesce") ||
+				(fn->bound_fn.IsValid() &&
+				 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
+				 fn->bound_fn.native_kernel_id == core::NativeKernelId::kCoalesce);
+			if (is_coalesce)
+			{
+				std::vector<std::unique_ptr<Expression>> kept;
+				kept.reserve(fn->children.size());
+				for (auto &ch : fn->children)
+				{
+					if (IsNullConstantExpr(ch.get()))
+						continue;
+					const bool is_non_null_const =
+						ch && ch->type == ExpressionType::BOUND_CONSTANT &&
+						!IsParamConstant(static_cast<const BoundConstantExpression *>(ch.get()));
+					kept.push_back(std::move(ch));
+					if (is_non_null_const)
+						break;
+				}
+				if (kept.empty())
+				{
+					if (fn->return_type.IsValid())
+					{
+						expr = std::make_unique<BoundConstantExpression>(
+							core::Value::Null(fn->return_type));
+					}
+					return;
+				}
+				if (kept.size() == 1 && kept[0] &&
+					CanAdoptFoldedReturnType(kept[0]->return_type, fn->return_type))
+				{
+					auto folded = std::move(kept[0]);
+					AdoptFoldedReturnType(folded, fn->return_type);
+					expr = std::move(folded);
+					return;
+				}
+				const bool shrunk = (kept.size() != fn->children.size());
+				fn->children = std::move(kept);
+				if (shrunk && !fn->bound_fn.signature.arg_types.empty())
+				{
+					fn->bound_fn.signature.arg_types.clear();
+					fn->bound_fn.signature.arg_types.reserve(fn->children.size());
+					for (const auto &ch : fn->children)
+					{
+						fn->bound_fn.signature.arg_types.push_back(
+							ch ? ch->return_type : core::LogicalType::Invalid());
+					}
+				}
+				return;
+			}
+			if (fn->children.size() == 1 && fn->children[0])
+			{
+				if (IsBoolNotFunction(fn))
+				{
+					auto child = std::move(fn->children[0]);
+					FoldNotIntoExpr(expr, std::move(child));
+					return;
+				}
+				if (fn->children[0]->type == ExpressionType::BOUND_CONSTANT)
+				{
+					const auto *c =
+						static_cast<const BoundConstantExpression *>(fn->children[0].get());
+					if (!IsParamConstant(c))
+					{
+						if (fn->function_name == "is_null" || fn->function_name == "is_unknown")
+						{
+							expr = std::make_unique<BoundConstantExpression>(
+								core::Value::Boolean(c->IsNull()));
+							return;
+						}
+						if (fn->function_name == "is_not_null" ||
+							fn->function_name == "is_not_unknown")
+						{
+							expr = std::make_unique<BoundConstantExpression>(
+								core::Value::Boolean(!c->IsNull()));
+							return;
+						}
+						if (fn->function_name == "is_false" || fn->function_name == "is_not_false")
+						{
+							const bool invert = (fn->function_name == "is_not_false");
+							if (c->IsNull())
+							{
+								expr = std::make_unique<BoundConstantExpression>(
+									core::Value::Boolean(invert));
+								return;
+							}
+							bool bval = false;
+							if (TryGetBoolConstantValue(c, bval))
+							{
+								expr = std::make_unique<BoundConstantExpression>(
+									core::Value::Boolean(invert ? bval : !bval));
+								return;
+							}
+						}
+						if (fn->function_name == "is_true" || fn->function_name == "is_not_true")
+						{
+							const bool invert = (fn->function_name == "is_not_true");
+							if (c->IsNull())
+							{
+								expr = std::make_unique<BoundConstantExpression>(
+									core::Value::Boolean(invert));
+								return;
+							}
+							bool bval = false;
+							if (TryGetBoolConstantValue(c, bval))
+							{
+								expr = std::make_unique<BoundConstantExpression>(
+									core::Value::Boolean(invert ? !bval : bval));
+								return;
+							}
+						}
+					}
+				}
+			}
+			if (IsStrictFoldableFunction(fn))
+			{
+				bool has_null_arg = false;
+				for (const auto &ch : fn->children)
+				{
+					if (IsNullConstantExpr(ch.get()))
+					{
+						has_null_arg = true;
+						break;
+					}
+				}
+				if (has_null_arg && IsPureFoldableExpr(fn))
+				{
+					const core::LogicalType null_type = fn->return_type.IsValid()
+						? fn->return_type
+						: core::LogicalType::Boolean();
+					expr = std::make_unique<BoundConstantExpression>(
+						core::Value::Null(null_type));
+					return;
+				}
+			}
+			return;
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			auto *conj = static_cast<BoundConjunctionExpression *>(expr.get());
+			if (conj->conjunction_kind == ConjunctionKind::NOT)
+			{
+				for (auto &ch : conj->children)
+					FoldConstantNullExpr(ch, /*in_filter_truth_context=*/false);
+				if (conj->children.size() == 1)
+				{
+					auto child = std::move(conj->children[0]);
+					FoldNotIntoExpr(expr, std::move(child));
+				}
+				return;
+			}
+			for (auto &ch : conj->children)
+				FoldConstantNullExpr(ch, in_filter_truth_context);
+			const bool is_and = (conj->conjunction_kind == ConjunctionKind::AND);
+			const bool short_circuit_val = !is_and;
+			const bool identity_val = is_and;
+			std::vector<std::unique_ptr<Expression>> flattened;
+			flattened.reserve(conj->children.size());
+			for (auto &ch : conj->children)
+			{
+				if (ch && ch->type == ExpressionType::BOUND_CONJUNCTION &&
+					static_cast<BoundConjunctionExpression *>(ch.get())->conjunction_kind ==
+						conj->conjunction_kind)
+				{
+					auto *sub = static_cast<BoundConjunctionExpression *>(ch.get());
+					for (auto &gch : sub->children)
+						flattened.push_back(std::move(gch));
+				}
+				else
+				{
+					flattened.push_back(std::move(ch));
+				}
+			}
+			if (in_filter_truth_context)
+			{
+				for (auto &ch : flattened)
+				{
+					if (IsNullConstantExpr(ch.get()))
+						ch = std::make_unique<BoundConstantExpression>(core::Value::Boolean(false));
+				}
+			}
+			bool saw_short_circuit = false;
+			bool all_pure = true;
+			for (const auto &ch : flattened)
+			{
+				bool bval = false;
+				if (TryGetBoolConstantValue(ch.get(), bval) && bval == short_circuit_val)
+					saw_short_circuit = true;
+				if (!IsPureFoldableExpr(ch.get()))
+					all_pure = false;
+			}
+			if (saw_short_circuit && all_pure)
+			{
+				expr = std::make_unique<BoundConstantExpression>(
+					core::Value::Boolean(short_circuit_val));
+				return;
+			}
+			std::vector<std::unique_ptr<Expression>> kept;
+			kept.reserve(flattened.size());
+			bool kept_null = false;
+			for (auto &ch : flattened)
+			{
+				bool bval = false;
+				if (TryGetBoolConstantValue(ch.get(), bval) && bval == identity_val)
+					continue;
+				if (IsNullConstantExpr(ch.get()))
+				{
+					if (kept_null)
+						continue;
+					kept_null = true;
+				}
+				kept.push_back(std::move(ch));
+			}
+			if (kept.empty())
+			{
+				expr = std::make_unique<BoundConstantExpression>(
+					core::Value::Boolean(identity_val));
+				return;
+			}
+			if (kept.size() == 1)
+			{
+				expr = std::move(kept[0]);
+				return;
+			}
+			conj->children = std::move(kept);
+			return;
+		}
+		default:
+			return;
+	}
+}
+
+void
+FoldConstantNullExpressionsInPlan(LogicalOperator *op)
+{
+	if (!op)
+		return;
+	switch (op->type)
+	{
+		case LogicalOperatorType::LOGICAL_FILTER:
+			for (auto &e : static_cast<LogicalFilter *>(op)->expressions)
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/true);
+			break;
+		case LogicalOperatorType::LOGICAL_GET:
+			for (auto &e : static_cast<LogicalGet *>(op)->filters)
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/true);
+			break;
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			for (auto &e : static_cast<LogicalProjection *>(op)->expressions)
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			auto *j = static_cast<LogicalComparisonJoin *>(op);
+			if (j->join_type == JOIN_INNER && !j->null_aware_mark)
+			{
+				for (auto &e : j->conditions)
+					FoldConstantNullExpr(e, /*in_filter_truth_context=*/true);
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			auto *agg = static_cast<LogicalAggregate *>(op);
+			for (auto &e : agg->groups)
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+			for (auto &e : agg->expressions)
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_ORDER:
+			for (auto &node : static_cast<LogicalOrder *>(op)->orders)
+				FoldConstantNullExpr(node.expression, /*in_filter_truth_context=*/false);
+			break;
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			auto *win = static_cast<LogicalWindow *>(op);
+			for (auto &e : win->partitions)
+				FoldConstantNullExpr(e, /*in_filter_truth_context=*/false);
+			for (auto &node : win->orders)
+				FoldConstantNullExpr(node.expression, /*in_filter_truth_context=*/false);
+			for (auto &wexpr : win->window_exprs)
+			{
+				for (auto &arg : wexpr.args)
+					FoldConstantNullExpr(arg, /*in_filter_truth_context=*/false);
+				FoldConstantNullExpr(wexpr.filter_expr, /*in_filter_truth_context=*/true);
+			}
+			break;
+		}
+		default:
+			break;
+	}
+	for (auto &ch : op->children)
+		FoldConstantNullExpressionsInPlan(ch.get());
+}
+
+void
+PruneConstantOrderKeysInPlan(std::unique_ptr<LogicalOperator> &plan, bool under_limit_with_ties)
+{
+	if (!plan)
+		return;
+
+	auto is_pure_constant_order_expr = [](const Expression *e) -> bool {
+		if (!e || e->type != ExpressionType::BOUND_CONSTANT)
+			return false;
+		return !IsParamConstant(static_cast<const BoundConstantExpression *>(e));
+	};
+
+	auto try_extract_static_limit_count = [](const Expression *e,
+											 bool &out_unbounded,
+											 int64_t &out_count) -> bool {
+		out_unbounded = false;
+		out_count = 0;
+		if (!e)
+		{
+			out_unbounded = true;
+			return true;
+		}
+		while (e && e->type == ExpressionType::BOUND_CAST)
+		{
+			const auto &cast = static_cast<const BoundCastExpression &>(*e);
+			if (cast.bound_fn.IsNative() &&
+				(cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastReinterpret ||
+				 (cast.bound_fn.native_kernel_id == core::NativeKernelId::kCastIntToInt &&
+                  cast.child &&
+				  cast.child->return_type.IsIntegral() &&
+				  cast.return_type.IsIntegral() &&
+				  cast.child->return_type.StoragePhysicalType() <=
+					  cast.return_type.StoragePhysicalType())))
+			{
+				e = cast.child.get();
+			}
+			else
+			{
+				break;
+			}
+		}
+		if (!e || e->type != ExpressionType::BOUND_CONSTANT)
+			return false;
+		const auto *c = static_cast<const BoundConstantExpression *>(e);
+		if (IsParamConstant(c))
+			return false;
+		if (c->IsNull())
+		{
+			out_unbounded = true;
+			return true;
+		}
+		if (!c->return_type.IsIntegral() || !c->val.HasInt64())
+			return false;
+		out_count = c->val.GetInt64();
+		return true;
+	};
+
+	if (plan->type == LogicalOperatorType::LOGICAL_LIMIT)
+	{
+		auto *lim = static_cast<LogicalLimit *>(plan.get());
+		if (!lim->children.empty())
+			PruneConstantOrderKeysInPlan(lim->children[0], lim->limit_with_ties);
+		for (size_t i = 1; i < lim->children.size(); ++i)
+			PruneConstantOrderKeysInPlan(lim->children[i], false);
+		if (lim->limit_with_ties && !lim->children.empty() && lim->children[0] != nullptr)
+		{
+			std::unique_ptr<LogicalOperator> *ord_slot = &lim->children[0];
+			while (*ord_slot &&
+				   (*ord_slot)->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+				   (*ord_slot)->children.size() == 1 &&
+				   (*ord_slot)->children[0] != nullptr)
+			{
+				ord_slot = &(*ord_slot)->children[0];
+			}
+			if (*ord_slot &&
+				(*ord_slot)->type == LogicalOperatorType::LOGICAL_ORDER &&
+				(*ord_slot)->children.size() == 1 &&
+				(*ord_slot)->children[0] != nullptr)
+			{
+				auto *ord = static_cast<LogicalOrder *>(ord_slot->get());
+				bool all_pure_const = true;
+				for (const auto &node : ord->orders)
+				{
+					if (!is_pure_constant_order_expr(node.expression.get()))
+					{
+						all_pure_const = false;
+						break;
+					}
+				}
+				bool unbounded = false;
+				int64_t cnt = 0;
+				if (all_pure_const &&
+					try_extract_static_limit_count(lim->limit_count.get(), unbounded, cnt) &&
+					(unbounded || cnt >= 0))
+				{
+					if (unbounded || cnt > 0)
+						lim->limit_count.reset();
+					lim->limit_with_ties = false;
+					*ord_slot = std::move(ord->children[0]);
+					if (!lim->limit_count && !lim->limit_offset && lim->children.size() == 1)
+						plan = std::move(lim->children[0]);
+				}
+			}
+		}
+		return;
+	}
+	else if (plan->type == LogicalOperatorType::LOGICAL_PROJECTION)
+	{
+		if (!plan->children.empty())
+			PruneConstantOrderKeysInPlan(plan->children[0], under_limit_with_ties);
+		for (size_t i = 1; i < plan->children.size(); ++i)
+			PruneConstantOrderKeysInPlan(plan->children[i], false);
+	}
+	else
+	{
+		for (auto &ch : plan->children)
+			PruneConstantOrderKeysInPlan(ch, false);
+	}
+
+	if (plan->type == LogicalOperatorType::LOGICAL_ORDER)
+	{
+		auto *ord = static_cast<LogicalOrder *>(plan.get());
+		bool any_const = false;
+		for (const auto &node : ord->orders)
+		{
+			if (is_pure_constant_order_expr(node.expression.get()))
+			{
+				any_const = true;
+				break;
+			}
+		}
+		if (!any_const)
+		{
+			if (ord->orders.empty() && !under_limit_with_ties &&
+				ord->children.size() == 1 && ord->children[0] != nullptr)
+			{
+				plan = std::move(ord->children[0]);
+			}
+			return;
+		}
+		std::vector<OrderByNode> kept;
+		kept.reserve(ord->orders.size());
+		for (auto &node : ord->orders)
+		{
+			if (!is_pure_constant_order_expr(node.expression.get()))
+				kept.push_back(std::move(node));
+		}
+		if (!kept.empty())
+		{
+			ord->orders = std::move(kept);
+			return;
+		}
+		if (!under_limit_with_ties &&
+			ord->children.size() == 1 &&
+			ord->children[0] != nullptr)
+		{
+			plan = std::move(ord->children[0]);
+		}
+	}
+}
+
+}  // namespace yaap

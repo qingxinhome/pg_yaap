@@ -1,0 +1,36 @@
+#pragma once
+
+#include "expression/expression.hpp"
+
+#include <cstddef>
+#include <set>
+#include <utility>
+#include <vector>
+
+namespace yaap {
+
+class LogicalOperator;
+
+using BindingKey = std::pair<size_t, size_t>;
+
+inline BindingKey
+ToBindingKey(const ColumnBinding &binding) noexcept
+{
+	return {binding.table_index.index, binding.column_index.index};
+}
+
+void CollectExpressionBindings(const Expression *expression, std::set<BindingKey> &out);
+void CollectExpressionColumnRefs(const Expression *expression, std::vector<ColumnBinding> &out);
+void CollectReferencedTables(const Expression *expression, std::set<size_t> &table_indexes);
+
+void CollectSubtreeBindings(const LogicalOperator *op, std::set<BindingKey> &out);
+void CollectReferencedBindingsOutside(const LogicalOperator *op,
+									  const std::set<const LogicalOperator *> &skip_nodes,
+									  std::set<BindingKey> &out);
+
+bool SubtreeReferencesAnyTable(const LogicalOperator *op, const std::set<size_t> &tables);
+bool SubtreeReferencesBinding(const LogicalOperator *op, const ColumnBinding &target);
+
+bool IsSubset(const std::set<size_t> &candidate, const std::set<size_t> &container);
+
+}  // namespace yaap

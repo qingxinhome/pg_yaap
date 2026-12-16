@@ -1,8 +1,8 @@
-#include "logical_planner.hpp"
+#include "optimizer/planner/logical_planner.hpp"
 
 #include "optimizer/logical_operator.hpp"
+#include "optimizer/planner/planner_normalizer.hpp"
 #include "optimizer/stats_provider.hpp"
-#include "planner_normalizer.hpp"
 
 namespace yaap {
 

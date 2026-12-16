@@ -20,7 +20,7 @@ extern "C" {
 
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
-#include "optimizer/rules/optimizer_stats.hpp"
+#include "optimizer/statistics/relation_statistics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -82,16 +82,25 @@ DistinctFromPG(double stadistinct, size_t cardinality)
 	return cardinality;
 }
 
+void
+QueryPgRelSize(Relation rel, BlockNumber &pages, double &reltuples)
+{
+	pages = 0;
+	reltuples = 0.0;
+	double allvisfrac = 0.0;
+	if (rel != nullptr)
+		InvokePgKernelCall([&]() { estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac); });
+}
+
 size_t
-EstimateBaseRelationCardinality(Relation rel, size_t fallback)
+EstimateBaseRelationCardinalityImpl(Relation rel, size_t fallback)
 {
 	if (rel == nullptr)
 		return fallback;
 	BlockNumber pages = 0;
-	double reltuples = 0;
-	double allvisfrac = 0;
-	InvokePgKernelCall([&]() { estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac); });
-	if (reltuples <= 0)
+	double reltuples = 0.0;
+	QueryPgRelSize(rel, pages, reltuples);
+	if (reltuples <= 0.0)
 		return fallback;
 	return std::max<size_t>(1, static_cast<size_t>(std::ceil(reltuples)));
 }
@@ -429,7 +438,7 @@ PgStatsProvider::PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationSta
 	if (rel == nullptr)
 		return false;
 
-	const size_t base_cardinality = EstimateBaseRelationCardinality(rel, get.estimated_cardinality);
+	const size_t base_cardinality = EstimateBaseRelationCardinalityImpl(rel, get.base_cardinality);
 	out_stats.cardinality = base_cardinality;
 
 	TupleDesc tupdesc = RelationGetDescr(rel);
@@ -813,10 +822,27 @@ PgStatsProvider::Instance() noexcept
 	return instance;
 }
 
-void
-RegisterPgStatsProvider()
+size_t
+PgStatsProvider::EstimateBaseRelationCardinality(uint32_t relid, size_t fallback)
 {
-	yaap::RegisterOptimizerStatsProvider(&PgStatsProvider::Instance());
+	if (!OidIsValid(static_cast<Oid>(relid)))
+		return fallback;
+	ScopedRelation rel_guard = ScopedRelation::Open(static_cast<Oid>(relid), NoLock);
+	return EstimateBaseRelationCardinalityImpl(rel_guard.get(), fallback);
+}
+
+size_t
+PgStatsProvider::EstimatePartitionLeafCardinality(uint32_t relid)
+{
+	if (!OidIsValid(static_cast<Oid>(relid)))
+		return 0;
+	ScopedRelation rel_guard = ScopedRelation::Open(static_cast<Oid>(relid), NoLock);
+	BlockNumber pages = 0;
+	double reltuples = 0.0;
+	QueryPgRelSize(rel_guard.get(), pages, reltuples);
+	if (reltuples > 0.0)
+		return static_cast<size_t>(reltuples);
+	return static_cast<size_t>(pages) * 100u;
 }
 
 }  // namespace yaap::postgres

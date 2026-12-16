@@ -1,0 +1,129 @@
+#include "optimizer/rules/logical_optimizer.hpp"
+
+#include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/rewrite/constant_null_folding.hpp"
+#include "optimizer/rewrite/constant_propagation.hpp"
+#include "optimizer/rules/aggregation/correlated_aggregate_reuse.hpp"
+#include "optimizer/rules/aggregation/eager_aggregation.hpp"
+#include "optimizer/rules/aggregation/scalar_aggregate_fusion.hpp"
+#include "optimizer/rules/aggregation/self_join_aggregate_rewrite.hpp"
+#include "optimizer/rules/column_pruning.hpp"
+#include "optimizer/rules/common_subplan/common_subplan_elimination.hpp"
+#include "optimizer/rules/join_order/join_order_optimizer.hpp"
+#include "optimizer/rules/predicate/filter_pushdown.hpp"
+#include "optimizer/rules/predicate/join_predicate_extraction.hpp"
+#include "optimizer/rules/predicate/predicate_propagation.hpp"
+#include "optimizer/rules/predicate/scan_filter_folding.hpp"
+#include "optimizer/statistics/cardinality_estimator.hpp"
+
+#include <cstddef>
+#include <utility>
+
+namespace yaap {
+
+void
+LogicalOptimizer::RunOptimizer(OptimizerPass pass,
+							   OptimizerRule &rule,
+							   std::unique_ptr<LogicalOperator> &plan)
+{
+	if (!plan || rule.Pass() != pass) {
+		return;
+	}
+	plan = rule.Optimize(std::move(plan));
+}
+
+std::unique_ptr<LogicalOperator>
+LogicalOptimizer::Optimize(std::unique_ptr<LogicalOperator> plan)
+{
+	if (!plan) {
+		return nullptr;
+	}
+
+	JoinPredicateExtraction join_predicate_extraction;
+	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
+
+	FilterPushdown filter_pushdown;
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::JOIN_PREDICATE_EXTRACTION, join_predicate_extraction, plan);
+
+	PredicatePropagation predicate_propagation;
+	RunOptimizer(OptimizerPass::PREDICATE_PROPAGATION, predicate_propagation, plan);
+
+	/*
+	 * Push newly propagated predicates down and detect cross-table contradictions
+	 * (e.g. a = 5000 AND a = b AND b <> 5000) before cardinality estimation.
+	 */
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+
+	ScanFilterFolding scan_filter_folding;
+	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
+
+	RemoveUnusedColumns remove_unused_columns;
+	RunOptimizer(OptimizerPass::REMOVE_UNUSED_COLUMNS, remove_unused_columns, plan);
+
+	/*
+	 * Column pruning can expose new FILTER -> GET shapes after the initial
+	 * pushdown/folding pass. Fold once more so later cardinality/join-order
+	 * work does not double-count scan-local predicates.
+	 */
+	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
+
+	CardinalityEstimator cardinality_estimator(stats_provider_);
+	RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+
+	JoinOrderOptimizer join_order_optimizer(stats_provider_);
+	RunOptimizer(OptimizerPass::JOIN_ORDER, join_order_optimizer, plan);
+
+	/*
+	 * Join-order reconstruction can surface residual filters above rebuilt
+	 * special joins; push them back to the owning child before physical planning.
+	 */
+	RunOptimizer(OptimizerPass::FILTER_PUSHDOWN, filter_pushdown, plan);
+	RunOptimizer(OptimizerPass::SCAN_FILTER_FOLDING, scan_filter_folding, plan);
+
+	RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+
+	/*
+	 * Compute the high-water TableIndex once and thread the shared monotonic
+	 * counter through all TableIndex-allocating aggregation & CSE passes.
+	 */
+	size_t next_table_index = plan ? (FindMaxTableIndex(plan.get()) + 1) : 1;
+
+	EagerAggregation eager_aggregation(stats_provider_, &next_table_index);
+	RunOptimizer(OptimizerPass::EAGER_AGGREGATION, eager_aggregation, plan);
+
+	RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+
+	ScalarAggregateFusion scalar_aggregate_fusion(&next_table_index);
+	RunOptimizer(OptimizerPass::SCALAR_AGGREGATE_FUSION, scalar_aggregate_fusion, plan);
+
+	CorrelatedAggregateReuse correlated_aggregate_reuse(&next_table_index);
+	RunOptimizer(OptimizerPass::CORRELATED_AGGREGATE_REUSE, correlated_aggregate_reuse, plan);
+
+	SelfJoinAggregateRewrite self_join_aggregate_rewrite(&next_table_index);
+	RunOptimizer(OptimizerPass::SELF_JOIN_AGGREGATE_REWRITE, self_join_aggregate_rewrite, plan);
+
+	CommonSubplanElimination common_subplan_elimination(&next_table_index);
+	RunOptimizer(OptimizerPass::COMMON_SUBPLAN_ELIMINATION, common_subplan_elimination, plan);
+
+	/*
+	 * JoinOrderOptimizer, EagerAggregation, aggregate rewrites, and
+	 * CommonSubplanElimination can introduce or expose new Filter/Order ->
+	 * constant-Projection shapes after PlannerNormalizer finishes. Re-run
+	 * constant propagation + folding here so PhysicalPlanNormalizer stays
+	 * purely physical (no logical expression folding workarounds after
+	 * physical plan generation).
+	 */
+	bool const_prop_changed = false;
+	PropagateNonNullableProjectionConstants(plan.get(), const_prop_changed);
+	if (const_prop_changed) {
+		FoldConstantNullExpressionsInPlan(plan.get());
+		PruneConstantOrderKeysInPlan(plan);
+	}
+
+	RunOptimizer(OptimizerPass::CARDINALITY_ESTIMATOR, cardinality_estimator, plan);
+
+	return plan;
+}
+
+}  // namespace yaap

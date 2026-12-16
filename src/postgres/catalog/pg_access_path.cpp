@@ -24,7 +24,7 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
-#include "optimizer/rules/optimizer_stats.hpp"
+#include "optimizer/statistics/relation_statistics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1634,7 +1634,7 @@ PgStatsProvider::SelectTableAccessPath(
 	stub_get.is_partitioned = req.is_partitioned;
 	if (req.partitions != nullptr)
 		stub_get.partitions = *req.partitions;
-	stub_get.estimated_cardinality = static_cast<size_t>(std::ceil(total_heap_tuples));
+	stub_get.SetBaseCardinality(static_cast<size_t>(std::ceil(total_heap_tuples)));
 	yaap::RelationStats rel_stats{};
 	(void) PopulateGetStats(stub_get, rel_stats);
 

@@ -1,0 +1,46 @@
+#pragma once
+
+#include "expression/expression.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace yaap {
+
+/*
+ * Shared constant, truth-value, table-scope, contradiction, and exception
+ * property analyzers over Expression ASTs.
+ */
+
+bool IsParamConstant(const BoundConstantExpression *c) noexcept;
+bool IsNullConstantExpr(const Expression *expr) noexcept;
+bool IsNanConstant(const BoundConstantExpression *c) noexcept;
+
+bool TryGetBoolConstantValue(const Expression *expr, bool &out) noexcept;
+bool TryParseStrictInt64(const std::string &s, int64_t &out) noexcept;
+bool TryExtractConstNonNegInt64(const Expression *expr, int64_t &out) noexcept;
+bool IsZeroOrNullOffsetExpr(const Expression *expr) noexcept;
+bool IsConstFalseOrNullFilterExpr(const Expression *expr) noexcept;
+
+const BoundConstantExpression *UnwrapConstantExpr(const Expression *expr) noexcept;
+
+bool IsExpressionStaticallyTrue(const Expression *expr);
+bool IsExpressionStaticallyFalse(const Expression *expr);
+bool HasContradictoryConjuncts(const std::vector<std::unique_ptr<Expression>> &exprs);
+
+bool ExprMayThrow(const Expression *expr) noexcept;
+bool IsGuaranteedNonThrowingOptimizerExpr(const Expression *expr) noexcept;
+
+bool ExpressionReferencesOnlyAllowedTables(const Expression *expression,
+										   const std::set<size_t> &allowed_tables);
+bool ExpressionReferencesAnyAllowedTable(const Expression *expression,
+										 const std::set<size_t> &allowed_tables);
+bool ExpressionsReferenceOnlyAllowedTables(
+	const std::vector<std::unique_ptr<Expression>> &expressions,
+	const std::set<size_t> &allowed_tables);
+
+}  // namespace yaap

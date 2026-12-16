@@ -16,7 +16,6 @@ extern "C" {
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 
-#include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/functions/pg_scalar_function.hpp"
 #include "postgres/host_adapter_init.h"
 #include "postgres/types/pg_edge_codec.hpp"
@@ -1019,7 +1018,6 @@ pg_yaap_init_host_adapter(void)
 	static const yaap::postgres::PgHostRuntimeBridge bridge;
 	yaap::postgres::RegisterPgChunkAllocator();
 	yaap::core::RegisterHostRuntimeBridge(&bridge);
-	yaap::postgres::RegisterPgStatsProvider();
 	yaap::SetOptimizerTraceLogger(
 		yaap::postgres::HostTraceLog,
 		yaap::postgres::HostTraceEnabled);
