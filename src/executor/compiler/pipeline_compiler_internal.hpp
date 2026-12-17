@@ -32,17 +32,14 @@ extern "C" {
 #include <utility>
 #include <vector>
 
+#include "compiler/aggregate_lowering.hpp"
 #include "compiler/compiled_expr_cache.hpp"
 #include "compiler/compile_layout.hpp"
 #include "compiler/pipeline_compiler.hpp"
 #include "compiler/pipeline_graph_builder.hpp"
+#include "compiler/runtime_param_binding.hpp"
 #include "expression/expr_compiler.hpp"
 #include "functions/function_registry.hpp"
-#include "operators/filter_proj/exec_limit.hpp"
-#include "operators/scan/exec_delim_scan.hpp"
-#include "operators/scan/exec_materialize.hpp"
-#include "operators/sort_window/exec_top_n.hpp"
-#include "operators/sort_window/exec_window.hpp"
 #include "optimizer/physical/physical_plan.hpp"
 #include "postgres/binding/optimizer_plan_bundle.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
@@ -185,14 +182,6 @@ struct ExternalCteSpool {
 	uint32_t estimated_groups = 0;
 };
 
-struct RuntimeParamCollector {
-	std::vector<yaap::core::RuntimeParamSpec> specs;
-
-	bool Bind(const yaap::Expression &expr,
-	          uint32_t &out_slot_idx,
-	          yaap::core::LogicalType &out_type);
-};
-
 struct LoweringContext {
 	const yaap::core::TypeRegistry &type_registry;
 	PipelineGraphBuilder *builder = nullptr;
@@ -269,58 +258,6 @@ struct ScopedCteScope {
 
 	ScopedCteScope(const ScopedCteScope &) = delete;
 	ScopedCteScope &operator=(const ScopedCteScope &) = delete;
-};
-
-using MaterializedOptExpr = yaap::core::MaterializedExprSlot;
-
-struct ClassifiedOptimizerAgg {
-	uint16_t input_col_idx = 0;
-	TdcAggKind kind = TdcAggKind::SUM_INT64;
-	pg_yaap::pipeline::TdcListAggSubkind list_subkind = pg_yaap::pipeline::TdcListAggSubkind::NONE;
-	int16_t numeric_scale = 0;
-	int16_t input_numeric_scale = 0;
-	yaap::core::LogicalType out_type = yaap::core::LogicalType::Invalid();
-	yaap::core::PhysicalType input_phys = yaap::core::PhysicalType::INT64;
-	yaap::core::PhysicalType input2_phys = yaap::core::PhysicalType::INT64;
-	yaap::core::PhysicalType output_phys = yaap::core::PhysicalType::INT64;
-	bool input_is_string = false;
-	uint8_t input_flags = 0;
-	uint8_t input2_flags = 0;
-	uint16_t agg_flags = 0;
-	uint16_t src_col2_idx = UINT16_MAX;
-	uint16_t filter_col_idx = UINT16_MAX;
-	uint16_t direct_col_idx = UINT16_MAX;
-	uint16_t direct_param_slot = UINT16_MAX;
-	uint16_t state_width = 0;
-	uint16_t state_align = 8;
-	Oid collation_oid = InvalidOid;
-	Oid elem_type_oid = InvalidOid;
-	int32_t elem_typmod = -1;
-	uint64_t agg_hash = 0;
-	double const_direct_f64 = 0.0;
-	std::vector<pg_yaap::pipeline::TdcAggOrderKeyDesc> order_keys;
-	std::vector<pg_yaap::pipeline::TdcAggDistinctColDesc> distinct_cols;
-};
-
-struct AggBuildState {
-	std::vector<uint16_t> agg_input_cols;
-	std::vector<TdcAggKind> agg_kinds;
-	std::vector<int16_t> agg_numeric_scales;
-	std::vector<yaap::core::LogicalType> agg_out_types;
-	std::vector<yaap::core::PhysicalType> agg_input_phys;
-	std::vector<yaap::core::PhysicalType> agg_output_phys;
-	std::vector<uint8_t> agg_input_is_string;
-	std::vector<uint8_t> agg_input_flags;
-	std::vector<uint16_t> agg_state_widths;
-	std::vector<uint16_t> agg_state_aligns;
-	std::vector<uint64_t> agg_hashes;
-	std::vector<Oid> agg_collations;
-	std::vector<ClassifiedOptimizerAgg> classified_aggs;
-	std::vector<ColumnSchema> group_schemas;
-	yaap::core::ExprProgram expr_program;
-	std::vector<MaterializedOptExpr> materialized_exprs;
-	TupleDataLayoutSpec hash_layout{};
-	uint32_t perfect_hash_capacity = 0;
 };
 
 /* Plan printer & join helpers (plan_printer.cpp, compile_join.cpp). */
@@ -404,25 +341,6 @@ bool AppendColumnCastStep(const ColumnSchema &src,
                           const ColumnSchema &dst,
                           uint16_t dst_slot,
                           yaap::core::ExprProgram &cast_prog);
-bool ClassifyOptimizerAggregate(const BoundAggregateExpression *agg,
-                                const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
-                                const std::vector<ColumnRef> &cols,
-                                const std::vector<ColumnSchema> &schema,
-                                const yaap::core::TypeRegistry &reg,
-                                yaap::core::ExprProgram &expr_program,
-                                std::vector<MaterializedOptExpr> &materialized_exprs,
-                                uint16_t &next_slot,
-                                ClassifiedOptimizerAgg &out,
-                                const yaap::core::RuntimeValueResolver *runtime_resolver = nullptr,
-                                const yaap::core::RuntimeParamBinder *runtime_param_binder = nullptr);
-bool BuildOptimizerAggOutput(const PhysicalHashAggregate &agg,
-                             const std::vector<yaap::PhysicalOperator::OutputColumn> *input_outputs,
-                             const std::vector<ColumnRef> &input_cols,
-                             const std::vector<ColumnSchema> &input_schema,
-                             const AggBuildState &agg_state,
-                             const yaap::core::TypeRegistry &reg,
-                             std::vector<ColumnRef> &out_cols,
-                             std::vector<ColumnSchema> &out_schema);
 bool BuildOrderedOutputBindingsForRefs(const std::vector<ColumnRef> &requested_refs,
                                        const std::vector<ColumnRef> &raw_refs,
                                        const std::vector<yaap::PhysicalOperator::OutputColumn> &raw_outputs,
@@ -492,15 +410,15 @@ bool CompileHashJoinNode(const PhysicalHashJoin &join,
 bool CompileCrossProductNode(const PhysicalCrossProduct &join,
                              LoweringContext &lctx,
                              CompiledStream &out);
-
-bool EvalOptimizerRuntimeExpr(QueryDesc *queryDesc,
-                              const yaap::core::TypeRegistry &reg,
-                              const yaap::Expression &expr,
-                              yaap::core::Value &out_val);
-bool BindAndPublishRuntimeParams(QueryDesc *queryDesc,
-                                 PgYaapQueryState *state,
-                                 const yaap::core::TypeRegistry &reg,
-                                 const std::vector<yaap::core::RuntimeParamSpec> &specs);
+bool CompileOrderByNode(const PhysicalOrderBy &order,
+                        LoweringContext &lctx,
+                        CompiledStream &out);
+bool CompileLimitNode(const PhysicalLimit &limit,
+                      LoweringContext &lctx,
+                      CompiledStream &out);
+bool CompileExpandRowsNode(const PhysicalExpandRows &expand,
+                           LoweringContext &lctx,
+                           CompiledStream &out);
 
 yaap::core::FrozenCompiledPlan
 CompileOptimizerPlanWithExternalCtes(

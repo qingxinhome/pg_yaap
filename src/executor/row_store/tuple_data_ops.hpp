@@ -14,6 +14,7 @@
 
 #include "row_store/tuple_data_layout.hpp"
 #include "row_store/tuple_data_collection.hpp"
+#include "row_store/row_copy.hpp"
 #include "common/pipeline_types.hpp"
 
 #include <cstdint>

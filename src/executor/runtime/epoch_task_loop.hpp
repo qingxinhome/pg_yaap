@@ -169,15 +169,17 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 	for (;;)
 	{
 		ResetLatch(MyLatch);
-		CHECK_FOR_INTERRUPTS();
+		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 		if (hooks.PollAndShouldStop())
 			break;
 
-		const bool advanced = scheduler.Advance();
+		const bool advanced = yaap::postgres::InvokePgKernelCall([&]() {
+			return scheduler.Advance();
+		});
 		TaskDescriptor desc;
 		if (!queue.TryPop(&desc))
 		{
-			if (advanced || scheduler.Advance())
+			if (advanced || yaap::postgres::InvokePgKernelCall([&]() { return scheduler.Advance(); }))
 				continue;
 			if (hooks.PollWhileEmptyAndShouldStop())
 				break;
@@ -188,7 +190,8 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 				queue.SetWorkerSleeping(worker_slot, false);
 				break;
 			}
-			if (queue.HasPendingTasks() || scheduler.Advance())
+			if (queue.HasPendingTasks() ||
+			    yaap::postgres::InvokePgKernelCall([&]() { return scheduler.Advance(); }))
 			{
 				queue.SetWorkerSleeping(worker_slot, false);
 				continue;
@@ -221,10 +224,12 @@ RunEpochTaskWorkerLoop(WorkerTaskRuntime &rt,
 
 		Pipeline *pipeline = lookup.Resolve(desc.pipeline_id);
 		if (pipeline == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap executor slot %u: unknown pipeline_id %u",
-			                       worker_slot, desc.pipeline_id)));
+			YAAP_ERROR("pg_yaap executor slot %u: unknown pipeline_id %u",
+			           worker_slot, desc.pipeline_id);
 
-		ExecuteSinglePoppedTask(desc, pipeline, rt, scheduler, hooks);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			ExecuteSinglePoppedTask(desc, pipeline, rt, scheduler, hooks);
+		});
 	}
 	queue.SetWorkerSleeping(worker_slot, false);
 }

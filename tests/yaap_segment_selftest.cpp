@@ -11,7 +11,7 @@ extern "C" {
 #include "common/dsa_allocation.hpp"
 #include "common/trace_probe.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "operators/join/exec_hash_join_probe.hpp"
 
 extern "C" {

@@ -2,7 +2,7 @@
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "expression/expr_compiler.hpp"
 

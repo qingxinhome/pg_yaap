@@ -111,35 +111,12 @@ ResolveEffectiveSortKeys(const TupleDataLayout *payload_layout,
 static void
 SpillOrderRunSegments(ExecCtx &ctx, dsa_pointer arena_dp, dsa_pointer first_desc_dp, bool force)
 {
-	if (ctx.control == nullptr || !DsaPointerIsValid(arena_dp) || !DsaPointerIsValid(first_desc_dp))
+	if (ctx.control == nullptr)
 		return;
-	auto *budget = ResolveBufferState(ctx);
-	if (budget == nullptr || (!force && !buffer::YaapBufferOverSoftLimit(budget)))
-		return;
-	for (dsa_pointer dp = first_desc_dp; DsaPointerIsValid(dp);)
-	{
-		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-		if (segment == nullptr)
-			return;
-		const dsa_pointer next_dp = segment->chain_next_dp;
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
-		{
-			buffer::YaapSpillStore spill(ctx.mcxt);
-			char prefix[96];
-			std::snprintf(prefix, sizeof(prefix), "pg_yaap_ord_%u_%u",
-				segment->segment_id, segment->generation);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
-			const buffer::YaapSegmentHandle handle{
-				segment->arena_id, segment->segment_id, segment->generation};
-			buffer::YaapSpillExtent extent{};
-			if (!buffer::YaapSharedSegmentSpill(ctx.dsa, budget, handle, arena_dp, &spill, &extent))
-				return;
-			if (!force && !buffer::YaapBufferOverSoftLimit(budget))
-				return;
-		}
-		dp = next_dp;
-	}
+	(void) buffer::YaapSegmentSpillPublishedChain(
+		ctx.dsa, ResolveBufferState(ctx), arena_dp, first_desc_dp,
+		&ctx.control->spill_fileset, ctx.mcxt, "ord", force,
+		/*stop_when_under_soft_limit=*/true);
 }
 
 static void
@@ -149,55 +126,25 @@ AcquireOrderSegmentRead(ExecCtx &ctx,
                         const buffer::YaapSegmentHandle &handle,
                         buffer::YaapSharedSegmentReadLease *lease)
 {
-	if (segment == nullptr || !DsaPointerIsValid(arena_dp) || !handle.IsValid() || lease == nullptr)
-		YAAP_ERROR("pg_yaap: order segment descriptor missing");
-	auto *budget = ResolveBufferState(ctx);
-	for (uint32_t attempt = 0; attempt < 50000; ++attempt)
-	{
-		if (buffer::YaapSharedSegmentAcquireRead(ctx.dsa, arena_dp, handle, lease))
-			return;
-		if (segment->generation != handle.generation)
-			YAAP_ERROR("pg_yaap: order segment generation mismatch (stale segment handle)");
-		const uint32_t st = pg_atomic_read_u32(&segment->state);
-		if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
-		{
-			if (ctx.control == nullptr)
-				YAAP_ERROR("pg_yaap: order spill control missing");
-			buffer::YaapSpillStore spill(ctx.mcxt);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, segment->spill_extent.file_name);
-			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle, arena_dp, &spill,
-				segment->spill_extent, lease))
-				return;
-			if (budget != nullptr && ctx.control != nullptr)
-			{
-				bool freed = false;
-				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
-					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->large_shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
-					freed = true;
-				if (!freed && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
-					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
-					freed = true;
-				if (freed)
-					continue;
-			}
-		}
-		else if (st == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-		{
-			buffer::YaapSharedSegmentSeal(segment);
-			buffer::YaapSharedSegmentPublish(segment);
-			continue;
-		}
-		yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
-		if (PipelineCancelRequested(ctx))
-			YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: order segment reload canceled");
-		ctx.PollLeaderWork();
-		pg_usleep(200L);
-	}
-	YAAP_ERROR("pg_yaap: order segment reload timed out");
+	buffer::YaapSegmentAcquireReadOrReload(
+		ctx.dsa,
+		ResolveBufferState(ctx),
+		arena_dp,
+		ctx.control != nullptr ? ctx.control->large_shared_segment_arena_root : InvalidDsaPointer,
+		ctx.control != nullptr ? ctx.control->shared_segment_arena_root : InvalidDsaPointer,
+		ctx.control != nullptr ? &ctx.control->spill_fileset : nullptr,
+		ctx.mcxt,
+		segment,
+		handle,
+		lease,
+		[&]() {
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			if (PipelineCancelRequested(ctx))
+				YAAP_ERROR_CODE(ERRCODE_QUERY_CANCELED, "pg_yaap: order segment reload canceled");
+			ctx.PollLeaderWork();
+			pg_usleep(200L);
+		},
+		"order segment");
 }
 
 static void
@@ -234,7 +181,7 @@ InitOrderSegmentedWriter(ExecCtx &ctx,
 			heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
 	}
 	buffer::YaapSegmentedTdcInit(&writer, arena_dp, layout_dp,
-		ExecutionTaskSlot(ctx), layout->row_width, rows, heap_cap, 0, "order run");
+		ExecutionPartialSlot(ctx), layout->row_width, rows, heap_cap, 0, "order run");
 }
 
 static void
@@ -269,15 +216,14 @@ AcquireOrderTdcAppendSlot(ExecCtx &ctx,
 		{
 			if (budget != nullptr && ctx.control != nullptr)
 			{
-				uint64_t freed = 0;
-				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root))
-					freed += buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->large_shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
-				if (freed == 0 && DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-					(void) buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, 1024u * 1024u);
+				(void) buffer::YaapSegmentEvictFromArenas(
+					ctx.dsa,
+					budget,
+					ctx.control->large_shared_segment_arena_root,
+					ctx.control->shared_segment_arena_root,
+					&ctx.control->spill_fileset,
+					ctx.mcxt,
+					1024u * 1024u);
 			}
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, budget, &writer, req_heap, &handle, out_store, out_row))
 				YAAP_ERROR("pg_yaap: order memory budget exhausted");
@@ -285,61 +231,24 @@ AcquireOrderTdcAppendSlot(ExecCtx &ctx,
 	}
 }
 
-static void
+static inline void
 CopyTdcRowToTdc(const TupleDataLayout *layout,
                 const TupleDataCollection *src_tdc,
                 const uint8_t *src_row,
                 TupleDataCollection *dst_tdc,
                 uint8_t *dst_row)
 {
-	std::memcpy(dst_row, src_row, layout->row_width);
-	const char *src_heap = (src_tdc != nullptr)
-		? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc))
-		: nullptr;
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (col.kind != TdcColumnKind::STRING_REF ||
-		    TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
-			continue;
-		TdcStringRef src_ref{};
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		if (!TdcStringRefIsInline(src_ref))
-		{
-			const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
-			TdcStringRef dst_ref{};
-			if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-				YAAP_ERROR("pg_yaap: order TDC string copy ran out of heap");
-			std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-		}
-	}
+	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row, "order TDC copy");
 }
 
-static void
+static inline void
 CopyRawRowToTdc(const TupleDataLayout *layout,
                 const uint8_t *src_row,
                 const char *src_heap,
                 TupleDataCollection *dst_tdc,
                 uint8_t *dst_row)
 {
-	std::memcpy(dst_row, src_row, layout->row_width);
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (col.kind != TdcColumnKind::STRING_REF ||
-		    TupleDataLayoutColumnIsNull(layout, src_row, col_idx))
-			continue;
-		TdcStringRef src_ref{};
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		if (!TdcStringRefIsInline(src_ref))
-		{
-			const char *src_ptr = TdcStringRefDataPtr(src_ref, src_heap);
-			TdcStringRef dst_ref{};
-			if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-				YAAP_ERROR("pg_yaap: order run reorder string copy ran out of heap");
-			std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-		}
-	}
+	CopyRowWithHeap(layout, src_heap, src_row, dst_tdc, dst_row, "order run reorder copy");
 }
 
 static void

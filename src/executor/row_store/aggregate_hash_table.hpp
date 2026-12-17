@@ -34,7 +34,7 @@ extern "C" {
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 #include "buffer_manager/yaap_segment_row_refs.hpp"
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "common/pipeline_types.hpp"
 
 namespace pg_yaap {
@@ -60,97 +60,6 @@ struct alignas(8) AggregateHashTable
 };
 static_assert(sizeof(AggregateHashTable) % 8 == 0,
               "AggregateHashTable header must be 8-byte aligned");
-
-struct HashAggSpilledBatch
-{
-	buffer::YaapSpillExtent extent;
-	dsa_pointer next_dp;
-	uint32_t    row_count;
-	bool        is_distinct;
-	bool        rows_unique;
-};
-
-struct HashAggBypassSlabHeader
-{
-	dsa_pointer next_slab_dp;
-	uint64_t    _pad;
-};
-static_assert(sizeof(HashAggBypassSlabHeader) == 16, "HashAggBypassSlabHeader must be 16 bytes");
-
-struct HashAggBypassBlock
-{
-	dsa_pointer         next_dp;
-	uint64_t            _pad;
-	TupleDataCollection tdc;
-};
-
-struct HashAggPartition
-{
-	LWLock      mutex;
-	dsa_pointer aht_dp;
-	dsa_pointer tdc_dp;
-	dsa_pointer segment_arena_dp;
-	uint32_t    segment_arena_id;
-	dsa_pointer segment_first_desc_dp;
-	dsa_pointer segment_desc_dp;
-	uint32_t    segment_id;
-	uint32_t    segment_generation;
-	uint32_t    segment_row_count;
-	bool        segment_backed;
-	bool        combine_done;
-	bool        all_spilled;
-	bool        bypass_local_aht;
-	bool        freeze_local_aht;
-	dsa_pointer local_spill_head_dp;
-	dsa_pointer flat_spill_extent_dp;
-	dsa_pointer bypass_head_dp;
-	dsa_pointer bypass_tail_dp;
-	uint32_t    bypass_row_count;
-};
-
-struct HashAggSharedPayload
-{
-	uint32_t    partition_count;
-	uint32_t    partition_mask;
-	uint32_t    max_groups;
-	uint32_t    local_state_slot_count;
-	bool        finalized;
-	uint8_t     _pad[1];
-	uint16_t    distinct_agg_count;
-	pg_atomic_uint32 source_partition_next;
-	dsa_pointer layout_dp;      /* TupleDataLayout for grouped output rows */
-	dsa_pointer partitions_dp;  /* HashAggPartition[partition_count] */
-	dsa_pointer distinct_layout_dp; /* TupleDataLayout for COUNT(DISTINCT) #0, optional */
-	dsa_pointer distinct_partitions_dp; /* HashAggPartition[partition_count] #0, optional */
-	dsa_pointer distinct_agg_indices_dp;    /* uint16_t[distinct_agg_count] */
-	dsa_pointer distinct_layout_dps_dp;     /* dsa_pointer[distinct_agg_count] */
-	dsa_pointer distinct_partitions_dps_dp; /* dsa_pointer[distinct_agg_count] */
-	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
-	dsa_pointer local_bypass_slabs_dp;        /* dsa_pointer[local_state_slot_count] */
-	dsa_pointer publication_dp; /* YaapSegmentPublicationDirectory, optional */
-	pg_atomic_uint64 topn_bound_w0;
-	pg_atomic_uint32 combine_partitions_done;
-	pg_atomic_uint32 distinct_saw_input;
-};
-
-struct PerfectHashAggSharedPayload
-{
-	uint32_t    max_groups;
-	uint32_t    local_state_slot_count;
-	uint32_t    perfect_hash_capacity;
-	bool        finalized;
-	uint8_t     _pad[3];
-	dsa_pointer global_tdc_dp;                /* TupleDataCollection */
-	dsa_pointer segment_arena_dp;
-	dsa_pointer segment_desc_dp;
-	uint32_t    segment_id;
-	uint32_t    segment_generation;
-	bool        segment_backed;
-	bool        segment_retired;
-	uint8_t     _segment_pad[2];
-	dsa_pointer global_index_dp;              /* uint32_t[perfect_hash_capacity] */
-	dsa_pointer local_partitions_registry_dp; /* dsa_pointer[local_state_slot_count] */
-};
 
 struct AggregateHashTableBatchProbeInput
 {
@@ -338,12 +247,6 @@ AggregateHashTableProbeOrClaimSlot(AggregateHashTable *aht,
  * Returns the next power of two at 1.25x headroom for Swiss16's 80% max load.
  */
 uint32_t AggregateHashTableChooseCapacity(uint32_t max_groups);
-
-uint32_t HashAggChoosePartitionCount(uint32_t worker_count, uint32_t row_width);
-
-uint32_t HashAggPartitionIndex(uint64_t hash, uint32_t partition_mask);
-
-uint32_t HashAggPartitionShift(uint32_t partition_mask);
 
 /*
  * Initialize an already-zeroed AHT in place. Sets capacity / mask /

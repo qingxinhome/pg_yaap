@@ -1,6 +1,7 @@
 yaap_test_row_store_tdc_srcs = files(
   'tuple_data_layout.cpp',
   'tuple_data_collection.cpp',
+  'yaap_segmented_tdc.cpp',
 )
 
 pg_yaap_hot_sources += yaap_test_row_store_tdc_srcs + files(

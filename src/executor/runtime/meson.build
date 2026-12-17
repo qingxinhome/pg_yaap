@@ -14,7 +14,8 @@ yaap_test_data_chunk_runtime_srcs = files(
 pg_yaap_sources += files(
   'pipeline_worker_main.cpp',
   'pipeline_leader.cpp',
-  'pipeline_descriptor.cpp',
+  'plan_publication.cpp',
+  'operator_factory.cpp',
   'task.cpp',
   'execution_trace.cpp',
   'execution_trace_export.cpp',
@@ -22,4 +23,7 @@ pg_yaap_sources += files(
   'runtime_dsm.cpp',
   'task_scheduler.cpp',
   'pipeline_expr_eval.cpp',
+  'recursive/recursive_seen_set.cpp',
+  'recursive/recursive_iteration.cpp',
+  'recursive/recursive_executor.cpp',
 )

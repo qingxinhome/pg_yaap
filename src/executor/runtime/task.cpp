@@ -9,12 +9,13 @@ extern "C" {
 #include "storage/s_lock.h"
 }
 
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "vector/pg_data_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/exec_operator.hpp"
 #include "runtime/pipeline.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/pipeline_spec.hpp"
 #include "runtime/runtime_dsm.hpp"
 
 namespace pg_yaap {
@@ -26,8 +27,7 @@ namespace {
 RaiseBlockedForbidden()
 {
 	Assert(false);
-	ereport(ERROR,
-	        (errmsg("pg_yaap pipeline returned BLOCKED (forbidden)")));
+	YAAP_ERROR("pg_yaap pipeline returned BLOCKED (forbidden)");
 }
 
 bool
@@ -97,7 +97,9 @@ EnsureRunChunks(WorkerTaskRuntime &rt, RunTaskExecState &run, Pipeline &pipeline
 		if (non_inplace_count > 0)
 		{
 			const uint64_t bytes = non_inplace_count * sizeof(PipelineChunk);
-			RuntimeAcquireExternalBytes(rt.exec_ctx, bytes, "pipeline operator output chunks");
+			yaap::postgres::InvokePgKernelCall([&]() {
+				RuntimeAcquireExternalBytes(rt.exec_ctx, bytes, "pipeline operator output chunks");
+			});
 			run.run_op_output_bytes = bytes;
 		}
 		run.run_op_outputs.resize(n_ops);
@@ -152,10 +154,32 @@ private:
 	uint32_t previous_task_;
 };
 
+class PartialSlotGuard
+{
+public:
+	PartialSlotGuard(ExecCtx &ctx, uint32_t partial_slot)
+		: ctx_(ctx), previous_partial_slot_(ctx.partial_slot_index)
+	{
+		ctx_.partial_slot_index = partial_slot;
+	}
+
+	~PartialSlotGuard()
+	{
+		ctx_.partial_slot_index = previous_partial_slot_;
+	}
+
+	PartialSlotGuard(const PartialSlotGuard &) = delete;
+	PartialSlotGuard &operator=(const PartialSlotGuard &) = delete;
+
+private:
+	ExecCtx &ctx_;
+	uint32_t previous_partial_slot_;
+};
+
 /* Exclusive MetaPipeline partial-state slot lease [0, slot_capacity).
  * Guarantees multiple producer pipelines sharing one Sink in a MetaPipeline
  * never collide on local registry slot indices while keeping leased slot IDs
- * dense in [0, used_slot_count). */
+ * dense in [0, used_slot_count), without overwriting `ctx.task_index`. */
 class MetaSlotLeaseGuard
 {
 public:
@@ -163,7 +187,7 @@ public:
 	                   PipelineSharedControl *control,
 	                   uint32_t meta_pipeline_id,
 	                   uint32_t fallback_slot)
-		: ctx_(ctx), previous_task_(ctx.task_index), slot_(fallback_slot)
+		: ctx_(ctx), previous_partial_slot_(ctx.partial_slot_index), slot_(fallback_slot)
 	{
 		if (control != nullptr &&
 		    DsaPointerIsValid(control->meta_pipeline_states_root) &&
@@ -193,7 +217,7 @@ public:
 				}
 				if (acquired)
 					break;
-				CHECK_FOR_INTERRUPTS();
+				yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
 				pg_spin_delay();
 			}
 			uint32_t cur_used = pg_atomic_read_u32(&meta.used_slot_count);
@@ -202,7 +226,7 @@ public:
 			{
 			}
 		}
-		ctx_.task_index = slot_;
+		ctx_.partial_slot_index = slot_;
 	}
 
 	~MetaSlotLeaseGuard() noexcept
@@ -217,7 +241,7 @@ public:
 			pg_atomic_write_membarrier_u32(lock_, 0);
 			lock_ = nullptr;
 		}
-		ctx_.task_index = previous_task_;
+		ctx_.partial_slot_index = previous_partial_slot_;
 	}
 
 	uint32_t slot() const noexcept { return slot_; }
@@ -227,7 +251,7 @@ public:
 
 private:
 	ExecCtx &ctx_;
-	uint32_t previous_task_;
+	uint32_t previous_partial_slot_;
 	uint32_t slot_;
 	pg_atomic_uint32 *lock_ = nullptr;
 };
@@ -596,6 +620,7 @@ PipelineRunTask::Execute()
 		}
 	}
 
+	TaskIndexGuard task_guard(ctx, task_index_);
 	MetaSlotLeaseGuard slot_guard(ctx, rt.control, pipeline_->meta_pipeline_id, task_index_);
 	ProcessPipelineSharedState shared;
 	RunTaskExecState run;
@@ -741,7 +766,8 @@ OperatorWorkTask::Execute()
 
 	yaap::core::decimal_special::ScopedAttach decimal_special_scope(
 		pipeline::DecimalSpecialSharedFlag(rt.control));
-	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
+	TaskIndexGuard task_guard(ctx, task_index_);
+	PartialSlotGuard partial_guard(ctx, UINT32_MAX);
 
 	ExecOperator *target = nullptr;
 	switch (stage_role_)
@@ -785,7 +811,8 @@ PipelineCombineTask::Execute()
 	auto &ctx = rt.exec_ctx;
 	yaap::core::decimal_special::ScopedAttach decimal_special_scope(
 		pipeline::DecimalSpecialSharedFlag(rt.control));
-	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
+	TaskIndexGuard task_guard(ctx, task_index_);
+	PartialSlotGuard partial_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
 	auto &shared = rt.GetOrCreatePipelineState(pipeline_->id);
 	if (shared.global_sink == nullptr)
 		shared.global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
@@ -817,7 +844,8 @@ PipelineFinalizeTask::Execute()
 	auto &ctx = rt.exec_ctx;
 	yaap::core::decimal_special::ScopedAttach decimal_special_scope(
 		pipeline::DecimalSpecialSharedFlag(rt.control));
-	TaskIndexGuard task_guard(ctx, partition_id_ == UINT32_MAX ? task_index_ : UINT32_MAX);
+	TaskIndexGuard task_guard(ctx, task_index_);
+	PartialSlotGuard partial_guard(ctx, UINT32_MAX);
 	auto &shared = rt.GetOrCreatePipelineState(pipeline_->id);
 	shared.global_sink = pipeline_->sink->GetGlobalSinkState(ctx);
 

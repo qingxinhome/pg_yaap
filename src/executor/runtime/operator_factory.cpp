@@ -1,51 +1,55 @@
 /*-------------------------------------------------------------------------
  *
- * pipeline_descriptor.cpp
- *	  Cross-process pipeline & operator descriptor serialization and worker
- *	  reconstruction helpers.
+ * operator_factory.cpp
+ *	  Single explicit registration & reconstruction boundary connecting
+ *	  runtime/ to concrete operators/. No other file in runtime/ is permitted
+ *	  to include headers under operators/.
  *
  *-------------------------------------------------------------------------
  */
 
 extern "C" {
 #include "postgres.h"
-#include "storage/lmgr.h"
+#include "miscadmin.h"
 #include "utils/elog.h"
 }
 
-#include <algorithm>
-#include <cstring>
-#include <unordered_set>
+#include <memory>
+#include <string>
 
-#include "runtime/dsm_control.hpp"
-#include "operators/sink/output_sink.hpp"
-#include "operators/join/exec_cross_product.hpp"
-#include "operators/join/exec_range_join.hpp"
-#include "operators/scan/exec_delim_scan.hpp"
-#include "operators/scan/exec_dummy_scan.hpp"
-#include "operators/scan/exec_materialize.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
+#include "vector/chunk_pool.hpp"
+
+#include "operators/aggregate/exec_hash_aggregate.hpp"
+#include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
 #include "operators/filter_proj/exec_expand_rows.hpp"
 #include "operators/filter_proj/exec_filter.hpp"
 #include "operators/filter_proj/exec_limit.hpp"
-#include "operators/aggregate/exec_hash_aggregate.hpp"
+#include "operators/filter_proj/exec_projection.hpp"
+#include "operators/join/exec_cross_product.hpp"
 #include "operators/join/exec_hash_join.hpp"
 #include "operators/join/exec_hash_join_probe.hpp"
-#include "runtime/exec_operator.hpp"
-#include "operators/sort_window/exec_order.hpp"
-#include "operators/aggregate/exec_perfect_hash_aggregate.hpp"
-#include "operators/filter_proj/exec_projection.hpp"
+#include "operators/join/exec_range_join.hpp"
 #include "operators/scan/exec_bitmap_heap_scan.hpp"
+#include "operators/scan/exec_delim_scan.hpp"
+#include "operators/scan/exec_dummy_scan.hpp"
 #include "operators/scan/exec_heap_fetch.hpp"
 #include "operators/scan/exec_index_scan.hpp"
+#include "operators/scan/exec_materialize.hpp"
 #include "operators/scan/exec_seq_scan.hpp"
+#include "operators/sink/output_sink.hpp"
+#include "operators/sort_window/exec_order.hpp"
+#include "operators/sort_window/exec_streaming_window.hpp"
 #include "operators/sort_window/exec_top_n.hpp"
 #include "operators/sort_window/exec_window.hpp"
-#include "row_store/tuple_data_collection.hpp"
+#include "runtime/dsm_control.hpp"
+#include "runtime/exec_operator.hpp"
+#include "runtime/operator_factory.hpp"
 #include "runtime/pipeline.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
+#include "runtime/recursive/recursive_iteration.hpp"
 
-namespace pg_yaap {
-namespace pipeline {
+namespace pg_yaap::pipeline {
 
 namespace {
 
@@ -440,8 +444,7 @@ ReconstructOp(const OpDescriptor &op,
 				op.body.range_join.max_rows);
 	}
 
-	elog(ERROR, "pg_yaap: unknown OpKind %u during reconstruction", (unsigned) op.kind);
-	return nullptr;
+	YAAP_ERROR("pg_yaap: unknown OpKind %u during reconstruction", (unsigned) op.kind);
 }
 
 static void
@@ -463,486 +466,246 @@ BindChannelsForReconstructedOp(ExecOperator &op,
 		static_cast<ExecHashJoinSource &>(op).join().BindSharedChannels(primary, secondary);
 }
 
-}  /* namespace */
+}  // namespace
 
-dsa_pointer
-SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa)
+std::unique_ptr<AbstractLeaderOutputSession>
+CreateLeaderOutputSession()
 {
-	const uint32_t bytes = TupleDataLayoutSerializedBytes(spec);
-	dsa_pointer layout_dp = dsa_allocate0(dsa, bytes);
-	TupleDataLayoutSerializeTo(spec, dsa_get_address(dsa, layout_dp), bytes);
-	return layout_dp;
+	return std::make_unique<LeaderOutputSession>();
 }
 
-dsa_pointer
-CloneTupleDataLayoutInDsa(const TupleDataLayout *src, dsa_area *dsa)
-{
-	if (src == nullptr || src->total_bytes < offsetof(TupleDataLayout, columns))
-		elog(ERROR, "pg_yaap: CloneTupleDataLayoutInDsa invalid source layout");
-	dsa_pointer layout_dp = dsa_allocate0(dsa, src->total_bytes);
-	std::memcpy(dsa_get_address(dsa, layout_dp), src, src->total_bytes);
-	return layout_dp;
-}
+namespace {
 
-void
-AcquireCompiledPlanPartitionLocks(const yaap::core::FrozenCompiledPlan &plan)
-{
-	if (plan.empty())
-		return;
+class MaterializeSpoolWriter final : public recursive::AbstractSpoolWriter {
+public:
+	MaterializeSpoolWriter(ExecCtx &ctx,
+	                       const TupleDataLayout &layout,
+	                       dsa_pointer layout_dp,
+	                       dsa_pointer payload_dp)
+		: ctx_(ctx), layout_(layout), layout_dp_(layout_dp), payload_dp_(payload_dp) {}
 
-	const auto *hdr = plan.Header<CompiledPlanHeader>();
-	if (hdr == nullptr || hdr->magic != yaap::core::kCompiledPlanMagic ||
-	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
-	    hdr->total_bytes != plan.size())
-		elog(ERROR, "pg_yaap: invalid CompiledPlanHeader in AcquireCompiledPlanPartitionLocks");
-
-	const OpDescriptor *stages = hdr->stages.Resolve(plan.data(), plan.size());
-	if (stages == nullptr)
-		return;
-
-	for (uint32_t s = 0; s < hdr->num_stages; ++s)
+	void WriteChunk(PipelineChunk &chunk) override
 	{
-		if (stages[s].kind == OpKind::SEQ_SCAN)
-		{
-			const SeqScanOpBody &scan = stages[s].body.seq_scan;
-			if (OidIsValid(scan.relid))
-				LockRelationOid(scan.relid, AccessShareLock);
-			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
-			{
-				const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
-				if (parts != nullptr)
-				{
-					for (uint32_t i = 0; i < scan.n_partitions; ++i)
-					{
-						if (OidIsValid(parts[i].relid))
-							LockRelationOid(parts[i].relid, AccessShareLock);
-					}
-				}
-			}
-		}
-		else if (stages[s].kind == OpKind::HEAP_FETCH)
-		{
-			const HeapFetchOpBody &hf = stages[s].body.heap_fetch;
-			if (OidIsValid(hf.relid))
-				LockRelationOid(hf.relid, AccessShareLock);
-			if (hf.is_partitioned != 0 && hf.n_partitions > 0 && !hf.partitions.empty())
-			{
-				const SeqScanPartitionDesc *parts = hf.partitions.Resolve(plan.data(), plan.size());
-				if (parts != nullptr)
-				{
-					for (uint32_t i = 0; i < hf.n_partitions; ++i)
-					{
-						if (OidIsValid(parts[i].relid))
-							LockRelationOid(parts[i].relid, AccessShareLock);
-					}
-				}
-			}
-		}
-		else if (stages[s].kind == OpKind::BITMAP_HEAP_SCAN)
-		{
-			const BitmapScanOpBody &scan = stages[s].body.bitmap_scan;
-			if (OidIsValid(scan.relid))
-				LockRelationOid(scan.relid, AccessShareLock);
-			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
-			{
-				const SeqScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
-				if (parts != nullptr)
-				{
-					for (uint32_t i = 0; i < scan.n_partitions; ++i)
-					{
-						if (OidIsValid(parts[i].relid))
-							LockRelationOid(parts[i].relid, AccessShareLock);
-					}
-				}
-			}
-			if (!scan.bitmap_nodes.empty())
-			{
-				const BitmapNodeSpec *nodes = scan.bitmap_nodes.Resolve(plan.data(), plan.size());
-				if (nodes != nullptr)
-				{
-					for (uint32_t n = 0; n < scan.bitmap_nodes.count; ++n)
-					{
-						if (OidIsValid(nodes[n].index_oid))
-							LockRelationOid(nodes[n].index_oid, AccessShareLock);
-						if (!nodes[n].partition_index_oids.empty())
-						{
-							const Oid *poids = nodes[n].partition_index_oids.Resolve(
-								plan.data(), plan.size());
-							if (poids != nullptr)
-							{
-								for (uint32_t p = 0; p < nodes[n].partition_index_oids.count; ++p)
-								{
-									if (OidIsValid(poids[p]))
-										LockRelationOid(poids[p], AccessShareLock);
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		else if (stages[s].kind == OpKind::INDEX_SCAN ||
-		         stages[s].kind == OpKind::INDEX_ONLY_SCAN)
-		{
-			const IndexScanOpBody &scan = stages[s].body.index_scan;
-			if (OidIsValid(scan.relid))
-				LockRelationOid(scan.relid, AccessShareLock);
-			if (OidIsValid(scan.index_oid))
-				LockRelationOid(scan.index_oid, AccessShareLock);
-			if (scan.is_partitioned != 0 && scan.n_partitions > 0 && !scan.partitions.empty())
-			{
-				const IndexScanPartitionDesc *parts = scan.partitions.Resolve(plan.data(), plan.size());
-				if (parts != nullptr)
-				{
-					for (uint32_t i = 0; i < scan.n_partitions; ++i)
-					{
-						if (OidIsValid(parts[i].relid))
-							LockRelationOid(parts[i].relid, AccessShareLock);
-						if (OidIsValid(parts[i].index_oid))
-							LockRelationOid(parts[i].index_oid, AccessShareLock);
-					}
-				}
-			}
-		}
-	}
-}
-
-const void *
-PublishPlanImage(const yaap::core::FrozenCompiledPlan &plan,
-                 dsa_area *dsa,
-                 PipelineSharedControl *ctl,
-                 const ExternalSpoolMap *external_spools)
-{
-	if (ctl == nullptr)
-		return nullptr;
-	ctl->plan_image_root = InvalidDsaPointer;
-	ctl->plan_image_aligned_dp = InvalidDsaPointer;
-	ctl->plan_image_bytes = 0;
-	ctl->plan_image_align_pad = 0;
-	ctl->num_pipelines = 0;
-	ctl->stage_slots_root = InvalidDsaPointer;
-	ctl->num_stages = 0;
-	ctl->shared_channels_root = InvalidDsaPointer;
-	ctl->num_shared_channels = 0;
-	ctl->runtime_filters_root = InvalidDsaPointer;
-	ctl->num_runtime_filters = 0;
-
-	if (plan.empty() || dsa == nullptr)
-		return nullptr;
-
-	const auto *hdr = plan.Header<CompiledPlanHeader>();
-	if (hdr == nullptr || hdr->magic != yaap::core::kCompiledPlanMagic ||
-	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
-	    hdr->total_bytes != plan.size())
-		elog(ERROR, "pg_yaap: invalid CompiledPlanHeader during PublishPlanImage");
-
-	/* Single 64B-aligned DSA allocation + memcpy so all RelOffset/RelSlice resolve uniformly. */
-	const size_t alloc_bytes = static_cast<size_t>(plan.size()) + yaap::core::kCompiledPlanAlignment;
-	const dsa_pointer raw_dp = dsa_allocate(dsa, alloc_bytes);
-	auto *raw_ptr = static_cast<uint8_t *>(dsa_get_address(dsa, raw_dp));
-	const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw_ptr);
-	const uint32_t pad = static_cast<uint32_t>(
-		(yaap::core::kCompiledPlanAlignment - (raw_addr % yaap::core::kCompiledPlanAlignment)) %
-		yaap::core::kCompiledPlanAlignment);
-	uint8_t *aligned_dst = raw_ptr + pad;
-	std::memcpy(aligned_dst, plan.data(), plan.size());
-	const dsa_pointer aligned_dp = static_cast<dsa_pointer>(raw_dp + pad);
-
-	const PipelineSpec *pipelines = hdr->pipelines.Resolve(aligned_dst, plan.size());
-	const OpDescriptor *stages = hdr->stages.Resolve(aligned_dst, plan.size());
-	const SharedChannelSpec *ch_specs = hdr->channels.Resolve(aligned_dst, plan.size());
-	const RuntimeFilterSpec *rf_specs = hdr->runtime_filters.Resolve(aligned_dst, plan.size());
-
-	dsa_pointer stage_slots_dp = (hdr->num_stages > 0)
-		? dsa_allocate0(dsa, sizeof(StageExecSlot) * hdr->num_stages)
-		: InvalidDsaPointer;
-	auto *stage_slots = DsaPointerIsValid(stage_slots_dp)
-		? static_cast<StageExecSlot *>(dsa_get_address(dsa, stage_slots_dp))
-		: nullptr;
-	if (stage_slots != nullptr && pipelines != nullptr && stages != nullptr)
-	{
-		for (uint32_t p = 0; p < hdr->num_pipelines; ++p)
-		{
-			const PipelineSpec &ps = pipelines[p];
-			for (uint32_t i = 0; i < ps.stage_count; ++i)
-			{
-				const StageId sid = ps.stage_offset + i;
-				stage_slots[sid].operator_id = stages[sid].operator_id;
-				stage_slots[sid].pipeline_id = ps.pipeline_id;
-				stage_slots[sid].aux_dp = (i == 0 && stages[sid].kind == OpKind::MATERIALIZE)
-					? CreateMaterializeScan(dsa)
-					: InvalidDsaPointer;
-				pg_atomic_init_u64(&stage_slots[sid].stats.rows_out, 0);
-				pg_atomic_init_u64(&stage_slots[sid].stats.elapsed_ns, 0);
-				pg_atomic_init_u64(&stage_slots[sid].stats.calls, 0);
-			}
-		}
+		if (chunk.count == 0)
+			return;
+		EnsureInit();
+		OperatorSinkInput in{*gs_, *ls_};
+		(void) op_->SinkChunk(ctx_, chunk, in);
 	}
 
-	dsa_pointer rf_root_dp = (hdr->num_runtime_filters > 0)
-		? dsa_allocate0(dsa, sizeof(dsa_pointer) * hdr->num_runtime_filters)
-		: InvalidDsaPointer;
-	auto *rf_dps = DsaPointerIsValid(rf_root_dp)
-		? static_cast<dsa_pointer *>(dsa_get_address(dsa, rf_root_dp))
-		: nullptr;
-	if (rf_dps != nullptr && rf_specs != nullptr)
+	void Finish() override
 	{
-		for (uint32_t f = 0; f < hdr->num_runtime_filters; ++f)
-		{
-			const dsa_pointer rf_dp = dsa_allocate_extended(
-				dsa, sizeof(HashJoinRuntimeFilter), DSA_ALLOC_ZERO | DSA_ALLOC_NO_OOM);
-			if (DsaPointerIsValid(rf_dp))
-			{
-				auto *rf = static_cast<HashJoinRuntimeFilter *>(dsa_get_address(dsa, rf_dp));
-				SpinLockInit(&rf->mutex);
-				pg_atomic_init_u32(&rf->ready, 0);
-				rf->key_phys = rf_specs[f].key_phys;
-				rf->estimated_rows = rf_specs[f].estimated_rows;
-				rf->min_val = INT64_MAX;
-				rf->max_val = INT64_MIN;
-				rf->words_dp = InvalidDsaPointer;
-			}
-			rf_dps[f] = rf_dp;
-		}
+		if (!initialized_)
+			return;
+		OperatorSinkCombineInput comb{ls_.get(), *gs_, UINT32_MAX};
+		(void) op_->FinishLocalSink(ctx_, comb);
+		ls_.reset();
+		gs_.reset();
+		op_.reset();
+		initialized_ = false;
 	}
 
-	dsa_pointer channels_dp = (hdr->num_shared_channels > 0)
-		? dsa_allocate0(dsa, sizeof(SharedChannelState) * hdr->num_shared_channels)
-		: InvalidDsaPointer;
-	auto *channels = DsaPointerIsValid(channels_dp)
-		? static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_dp))
-		: nullptr;
-	if (channels != nullptr && ch_specs != nullptr)
+private:
+	void EnsureInit()
 	{
-		for (uint32_t c = 0; c < hdr->num_shared_channels; ++c)
-		{
-			const SharedChannelSpec &spec = ch_specs[c];
-			dsa_pointer payload_dp = InvalidDsaPointer;
-			uint32_t borrowed = 0;
-
-			switch (spec.payload_kind)
-			{
-				case SharedPayloadKind::NONE:
-					break;
-
-				case SharedPayloadKind::MATERIALIZE:
-				{
-					payload_dp = CreateMaterializeShared(dsa);
-					auto *sh = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
-					pg_atomic_write_u32(&sh->remaining_consumers, spec.consumer_count);
-					break;
-				}
-
-				case SharedPayloadKind::EXTERNAL_MATERIALIZE:
-				{
-					if (external_spools == nullptr)
-						elog(ERROR, "pg_yaap: external_spools map missing for EXTERNAL_MATERIALIZE channel");
-					const auto it = external_spools->find(spec.external_key);
-					if (it == external_spools->end() || !DsaPointerIsValid(it->second))
-						elog(ERROR, "pg_yaap: missing external materialize spool for key %llu",
-						     (unsigned long long) spec.external_key);
-					payload_dp = it->second;
-					borrowed = 1;
-					if (spec.consumer_count > 0)
-					{
-						auto *sh = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
-						pg_atomic_fetch_add_u32(&sh->remaining_consumers, spec.consumer_count);
-					}
-					break;
-				}
-
-				case SharedPayloadKind::OUTPUT:
-				{
-					payload_dp = dsa_allocate0(dsa, sizeof(OutputSharedPayload));
-					auto *op = static_cast<OutputSharedPayload *>(dsa_get_address(dsa, payload_dp));
-					LWLockInitialize(&op->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
-					pg_atomic_init_u32(&op->ready_slots_approx, 0);
-					pg_atomic_init_u32(&op->receiver_done, 0);
-					break;
-				}
-			}
-
-			channels[c].owner_operator_id = spec.owner_operator_id;
-			channels[c].producer_stage_id = spec.producer_stage_id;
-			channels[c].last_consumer_stage_id = spec.last_consumer_stage_id;
-			channels[c].payload_borrowed = borrowed;
-			pg_atomic_init_u32(&channels[c].remaining_consumers, spec.consumer_count);
-			pg_atomic_init_u32(&channels[c].short_circuited_empty, 0);
-			pg_atomic_init_u64(&channels[c].payload_dp, static_cast<uint64>(payload_dp));
-		}
+		if (initialized_)
+			return;
+		op_ = std::make_unique<ExecMaterialize>(
+			&layout_, layout_dp_, payload_dp_, InvalidDsaPointer, /*sink_only=*/true);
+		gs_ = op_->GetGlobalSinkState(ctx_);
+		ls_ = op_->GetLocalSinkState(ctx_, *gs_);
+		initialized_ = true;
 	}
 
-	ctl->plan_image_root = raw_dp;
-	ctl->plan_image_aligned_dp = aligned_dp;
-	ctl->plan_image_bytes = plan.size();
-	ctl->plan_image_align_pad = pad;
-	ctl->num_pipelines = static_cast<int32>(hdr->num_pipelines);
-	ctl->stage_slots_root = stage_slots_dp;
-	ctl->num_stages = hdr->num_stages;
-	ctl->shared_channels_root = channels_dp;
-	ctl->num_shared_channels = hdr->num_shared_channels;
-	ctl->runtime_filters_root = rf_root_dp;
-	ctl->num_runtime_filters = hdr->num_runtime_filters;
-	return aligned_dst;
-}
+	ExecCtx &ctx_;
+	const TupleDataLayout &layout_;
+	dsa_pointer layout_dp_;
+	dsa_pointer payload_dp_;
+	std::unique_ptr<ExecMaterialize> op_;
+	std::unique_ptr<GlobalSinkState> gs_;
+	std::unique_ptr<LocalSinkState> ls_;
+	bool initialized_ = false;
+};
 
-bool
-FindPublishedOutputSink(dsa_area *dsa,
-                        const PipelineSharedControl *ctl,
-                        uint32_t &out_meta_pipeline_id,
-                        const SchemaDescriptor *&out_schema,
-                        const TupleDataLayout *&out_layout,
-                        dsa_pointer &out_layout_dp,
-                        dsa_pointer &out_payload_dp)
+}  // namespace
+
+recursive::RecursiveSpoolOps
+CreateRecursiveMaterializeSpoolOps()
 {
-	out_meta_pipeline_id = 0;
-	out_schema = nullptr;
-	out_layout = nullptr;
-	out_layout_dp = InvalidDsaPointer;
-	out_payload_dp = InvalidDsaPointer;
-	if (dsa == nullptr || ctl == nullptr || !DsaPointerIsValid(ctl->plan_image_aligned_dp))
-		return false;
-
-	const void *plan_base = ResolvePlanImageBase(dsa, ctl);
-	const uint32_t plan_bytes = ctl->plan_image_bytes;
-	if (plan_base == nullptr || plan_bytes < sizeof(CompiledPlanHeader))
-		return false;
-
-	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_base);
-	if (hdr->magic != yaap::core::kCompiledPlanMagic ||
-	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
-	    hdr->total_bytes != plan_bytes)
-		return false;
-
-	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_base, plan_bytes);
-	const OpDescriptor *stages = hdr->stages.Resolve(plan_base, plan_bytes);
-	if (pipelines == nullptr || stages == nullptr)
-		return false;
-
-	const auto *channels = DsaPointerIsValid(ctl->shared_channels_root)
-		? static_cast<const SharedChannelState *>(dsa_get_address(dsa, ctl->shared_channels_root))
-		: nullptr;
-
-	for (uint32_t i = 0; i < hdr->num_pipelines; ++i)
-	{
-		const PipelineSpec &ps = pipelines[i];
-		if (ps.stage_count == 0 || ps.stage_offset + ps.stage_count > hdr->num_stages)
-			continue;
-		const OpDescriptor &sink = stages[ps.stage_offset + ps.stage_count - 1];
-		if (sink.kind == OpKind::OUTPUT)
-		{
-			out_meta_pipeline_id = ps.meta_pipeline_id;
-			out_schema = ResolveArenaSchema(plan_base, plan_bytes, sink.body.output.input_schema);
-			out_layout = ResolveArenaLayout(plan_base, plan_bytes, sink.body.output.layout);
-			out_layout_dp = ResolveArenaDsaPointer(ctl->plan_image_aligned_dp, sink.body.output.layout);
-			out_payload_dp = LookupChannelPayload(channels, ctl->num_shared_channels, sink.shared_channel_id);
-			return out_schema != nullptr &&
-			       out_layout != nullptr &&
-			       DsaPointerIsValid(out_layout_dp) &&
-			       DsaPointerIsValid(out_payload_dp);
-		}
-	}
-	return false;
-}
-
-const void *
-ResolvePlanImageBase(dsa_area *dsa, const PipelineSharedControl *ctl)
-{
-	if (dsa == nullptr || ctl == nullptr || !DsaPointerIsValid(ctl->plan_image_root))
-		return nullptr;
-	const auto *raw_ptr = static_cast<const uint8_t *>(dsa_get_address(dsa, ctl->plan_image_root));
-	return raw_ptr != nullptr ? (raw_ptr + ctl->plan_image_align_pad) : nullptr;
-}
-
-void
-FreePublishedPlanImage(dsa_area *dsa, PipelineSharedControl *ctl)
-{
-	if (dsa == nullptr || ctl == nullptr)
-		return;
-
-	const void *img_base = ResolvePlanImageBase(dsa, ctl);
-	const uint32_t img_bytes = ctl->plan_image_bytes;
-	const dsa_pointer plan_image_root = ctl->plan_image_root;
-	const dsa_pointer stage_slots_root = ctl->stage_slots_root;
-	const uint32_t num_stages = ctl->num_stages;
-	const dsa_pointer channels_root = ctl->shared_channels_root;
-	const uint32_t num_channels = ctl->num_shared_channels;
-	const dsa_pointer rf_root = ctl->runtime_filters_root;
-	const uint32_t num_rfs = ctl->num_runtime_filters;
-
-	ctl->plan_image_root = InvalidDsaPointer;
-	ctl->plan_image_aligned_dp = InvalidDsaPointer;
-	ctl->plan_image_bytes = 0;
-	ctl->plan_image_align_pad = 0;
-	ctl->num_pipelines = 0;
-	ctl->stage_slots_root = InvalidDsaPointer;
-	ctl->num_stages = 0;
-	ctl->shared_channels_root = InvalidDsaPointer;
-	ctl->num_shared_channels = 0;
-	ctl->runtime_filters_root = InvalidDsaPointer;
-	ctl->num_runtime_filters = 0;
-
-	std::unordered_set<dsa_pointer> to_free;
-	auto mark = [&](dsa_pointer dp) {
-		if (DsaPointerIsValid(dp))
-			to_free.insert(dp);
+	recursive::RecursiveSpoolOps ops;
+	ops.create_retained_spool = [](dsa_area *dsa) -> dsa_pointer {
+		const dsa_pointer dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return CreateMaterializeShared(dsa);
+		});
+		if (!DsaPointerIsValid(dp))
+			return InvalidDsaPointer;
+		auto *shared = static_cast<MaterializeShared *>(dsa_get_address(dsa, dp));
+		shared->retain_until_query_end = 1;
+		return dp;
 	};
-
-	(void) img_base;
-	(void) img_bytes;
-	if (DsaPointerIsValid(stage_slots_root))
-	{
-		const auto *slots = static_cast<const StageExecSlot *>(dsa_get_address(dsa, stage_slots_root));
-		if (slots != nullptr)
-		{
-			for (uint32_t s = 0; s < num_stages; ++s)
-				mark(slots[s].aux_dp);
-		}
-		mark(stage_slots_root);
-	}
-
-	if (DsaPointerIsValid(channels_root))
-	{
-		auto *channels = static_cast<SharedChannelState *>(dsa_get_address(dsa, channels_root));
-		if (channels != nullptr)
-		{
-			for (uint32_t c = 0; c < num_channels; ++c)
+	ops.get_total_rows = [](dsa_area *dsa, dsa_pointer spool_dp) -> uint64_t {
+		const auto *ms = static_cast<const MaterializeShared *>(
+			dsa_get_address(dsa, spool_dp));
+		return ms != nullptr
+			? pg_atomic_read_u64(const_cast<pg_atomic_uint64 *>(&ms->total_rows))
+			: 0;
+	};
+	ops.append_chains_copy = [](dsa_area *dsa, dsa_pointer dst_dp, dsa_pointer src_dp) {
+		yaap::postgres::InvokePgKernelCall([&]() {
+			AppendMaterializeChainsCopy(dsa, dst_dp, src_dp);
+		});
+	};
+	ops.retire_spool_segments = [](ExecCtx &ctx, dsa_pointer spool_dp) {
+		RetireMaterializeShared(ctx, spool_dp);
+	};
+	ops.free_chain_nodes_only = [](dsa_area *dsa, dsa_pointer spool_dp) {
+		yaap::postgres::InvokePgKernelCall([&]() {
+			FreeMaterializeChainNodesOnly(dsa, spool_dp);
+		});
+	};
+	ops.create_lazy_writer = [](ExecCtx &ctx,
+	                            const TupleDataLayout &layout,
+	                            dsa_pointer layout_dp,
+	                            dsa_pointer spool_dp)
+		-> std::unique_ptr<recursive::AbstractSpoolWriter> {
+		return std::make_unique<MaterializeSpoolWriter>(ctx, layout, layout_dp, spool_dp);
+	};
+	ops.stream_spool_chunks = [](ExecCtx &ctx,
+	                             dsa_area *dsa,
+	                             const TupleDataLayout *layout,
+	                             dsa_pointer layout_dp,
+	                             dsa_pointer spool_dp,
+	                             const std::function<void(PipelineChunk &)> &on_chunk) {
+		LocalChunkPool chunk_pool;
+		const dsa_pointer src_scan_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return CreateMaterializeScan(dsa);
+		});
+		struct ScanDsaGuard {
+			dsa_area *dsa = nullptr;
+			dsa_pointer dp = InvalidDsaPointer;
+			~ScanDsaGuard() noexcept
 			{
-				if (channels[c].payload_borrowed != 0)
-					continue; /* borrowed external CTE spool owned by query driver */
-				const dsa_pointer payload_dp = static_cast<dsa_pointer>(
-					pg_atomic_read_u64(&channels[c].payload_dp));
-				if (!DsaPointerIsValid(payload_dp))
-					continue;
-				mark(payload_dp);
+				if (dsa != nullptr && DsaPointerIsValid(dp))
+					dsa_free(dsa, dp);
 			}
-		}
-		mark(channels_root);
-	}
-
-	if (DsaPointerIsValid(rf_root))
-	{
-		const auto *rf_dps = static_cast<const dsa_pointer *>(dsa_get_address(dsa, rf_root));
-		if (rf_dps != nullptr)
+		} scan_guard{dsa, src_scan_dp};
+		ExecMaterialize src_op(layout, layout_dp, spool_dp, src_scan_dp);
+		auto gs = src_op.GetGlobalSourceState(ctx);
+		auto ls = src_op.GetLocalSourceState(ctx, *gs);
+		OperatorSourceInput src_in{*gs, *ls};
+		ChunkLease lease = chunk_pool.Acquire();
+		for (;;)
 		{
-			for (uint32_t f = 0; f < num_rfs; ++f)
-			{
-				if (!DsaPointerIsValid(rf_dps[f]))
-					continue;
-				const auto *rf = static_cast<const HashJoinRuntimeFilter *>(
-					dsa_get_address(dsa, rf_dps[f]));
-				if (rf != nullptr)
-					mark(rf->words_dp);
-				mark(rf_dps[f]);
-			}
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			lease.chunk->reset();
+			if (src_op.GetData(ctx, *lease.chunk, src_in) == SourceResultType::FINISHED)
+				break;
+			if (lease.chunk->count > 0)
+				on_chunk(*lease.chunk);
 		}
-		mark(rf_root);
+		chunk_pool.Release(&lease);
+	};
+	return ops;
+}
+
+dsa_pointer
+AllocateStageAuxState(OpKind kind, bool is_source_stage, dsa_area *dsa)
+{
+	if (is_source_stage && kind == OpKind::MATERIALIZE)
+	{
+		return yaap::postgres::InvokePgKernelCall([&]() {
+			return CreateMaterializeScan(dsa);
+		});
 	}
+	return InvalidDsaPointer;
+}
 
-	mark(plan_image_root);
+dsa_pointer
+AllocateChannelSharedPayload(
+	const SharedChannelSpec &spec,
+	dsa_area *dsa,
+	const ExternalSpoolMap *external_spools,
+	uint32_t &out_borrowed)
+{
+	out_borrowed = 0;
+	switch (spec.payload_kind)
+	{
+		case SharedPayloadKind::NONE:
+			return InvalidDsaPointer;
 
-	for (dsa_pointer dp : to_free)
-		dsa_free(dsa, dp);
+		case SharedPayloadKind::MATERIALIZE:
+		{
+			const dsa_pointer payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return CreateMaterializeShared(dsa);
+			});
+			auto *sh = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
+			pg_atomic_write_u32(&sh->remaining_consumers, spec.consumer_count);
+			return payload_dp;
+		}
+
+		case SharedPayloadKind::EXTERNAL_MATERIALIZE:
+		{
+			if (external_spools == nullptr)
+				YAAP_ERROR("pg_yaap: external_spools map missing for EXTERNAL_MATERIALIZE channel");
+			const auto it = external_spools->find(spec.external_key);
+			if (it == external_spools->end() || !DsaPointerIsValid(it->second))
+				YAAP_ERROR("pg_yaap: missing external materialize spool for key %llu",
+				           (unsigned long long) spec.external_key);
+			const dsa_pointer payload_dp = it->second;
+			out_borrowed = 1;
+			if (spec.consumer_count > 0)
+			{
+				auto *sh = static_cast<MaterializeShared *>(dsa_get_address(dsa, payload_dp));
+				pg_atomic_fetch_add_u32(&sh->remaining_consumers, spec.consumer_count);
+			}
+			return payload_dp;
+		}
+
+		case SharedPayloadKind::OUTPUT:
+		{
+			const dsa_pointer payload_dp = yaap::postgres::InvokePgKernelCall([&]() {
+				return dsa_allocate0(dsa, sizeof(OutputSharedPayload));
+			});
+			auto *op = static_cast<OutputSharedPayload *>(dsa_get_address(dsa, payload_dp));
+			LWLockInitialize(&op->mutex, LWTRANCHE_PARALLEL_QUERY_DSA);
+			pg_atomic_init_u32(&op->ready_slots_approx, 0);
+			pg_atomic_init_u32(&op->receiver_done, 0);
+			return payload_dp;
+		}
+	}
+	return InvalidDsaPointer;
+}
+
+void
+AppendOperatorCustomStats(OpKind kind,
+                          dsa_area *dsa,
+                          dsa_pointer payload_dp,
+                          PgString &out)
+{
+	if (dsa == nullptr || !DsaPointerIsValid(payload_dp))
+		return;
+	char buf[96];
+	if (kind == OpKind::BITMAP_HEAP_SCAN)
+	{
+		auto *bp = static_cast<BitmapScanSharedPayload *>(dsa_get_address(dsa, payload_dp));
+		if (bp != nullptr)
+		{
+			std::snprintf(buf, sizeof(buf), ", exact_pages=%llu, lossy_pages=%llu",
+			              static_cast<unsigned long long>(pg_atomic_read_u64(&bp->exact_pages)),
+			              static_cast<unsigned long long>(pg_atomic_read_u64(&bp->lossy_pages)));
+			out += buf;
+		}
+	}
+	else if (kind == OpKind::INDEX_ONLY_SCAN)
+	{
+		auto *ip = static_cast<IndexScanSharedPayload *>(dsa_get_address(dsa, payload_dp));
+		if (ip != nullptr)
+		{
+			std::snprintf(buf, sizeof(buf), ", heap_fetches=%llu",
+			              static_cast<unsigned long long>(pg_atomic_read_u64(&ip->heap_fetches)));
+			out += buf;
+		}
+	}
 }
 
 void
@@ -955,21 +718,21 @@ AttachOperatorKernels(const void *plan_image_base,
 	if (plan_image_base == nullptr || plan_image_bytes < sizeof(CompiledPlanHeader) || ctl == nullptr)
 		return;
 	if (reinterpret_cast<uintptr_t>(plan_image_base) % yaap::core::kCompiledPlanAlignment != 0)
-		elog(ERROR, "pg_yaap: CompiledPlanImage base is not 64-byte aligned");
+		YAAP_ERROR("pg_yaap: CompiledPlanImage base is not 64-byte aligned");
 
 	const auto *hdr = static_cast<const CompiledPlanHeader *>(plan_image_base);
 	if (hdr->magic != yaap::core::kCompiledPlanMagic ||
 	    hdr->binary_abi_tag != kCompiledPlanBinaryAbiTag ||
 	    hdr->max_alignment != yaap::core::kCompiledPlanAlignment ||
 	    hdr->total_bytes != plan_image_bytes)
-		elog(ERROR, "pg_yaap: CompiledPlanImage header validation failed");
+		YAAP_ERROR("pg_yaap: CompiledPlanImage header validation failed");
 	if (hdr->num_pipelines == 0)
 		return;
 
 	const PipelineSpec *pipelines = hdr->pipelines.Resolve(plan_image_base, plan_image_bytes);
 	const OpDescriptor *stages = hdr->stages.Resolve(plan_image_base, plan_image_bytes);
 	if (pipelines == nullptr || stages == nullptr)
-		elog(ERROR, "pg_yaap: CompiledPlanImage missing pipelines or stages slice");
+		YAAP_ERROR("pg_yaap: CompiledPlanImage missing pipelines or stages slice");
 
 	const auto *stage_slots = (exec_ctx.dsa != nullptr && DsaPointerIsValid(ctl->stage_slots_root))
 		? static_cast<const StageExecSlot *>(dsa_get_address(exec_ctx.dsa, ctl->stage_slots_root))
@@ -1001,7 +764,7 @@ AttachOperatorKernels(const void *plan_image_base,
 	{
 		const PipelineSpec &ps = pipelines[idx];
 		if (ps.stage_count < 2 || ps.stage_offset + ps.stage_count > hdr->num_stages)
-			elog(ERROR, "pg_yaap: invalid PipelineSpec stage bounds");
+			YAAP_ERROR("pg_yaap: invalid PipelineSpec stage bounds");
 
 		auto pipeline = std::make_unique<Pipeline>();
 		pipeline->id = static_cast<PipelineId>(ps.pipeline_id);
@@ -1027,68 +790,4 @@ AttachOperatorKernels(const void *plan_image_base,
 	}
 }
 
-void
-StoreSharedPayloadOnDescriptor(const ExecOperator *op, dsa_pointer payload_dp)
-{
-	if (op == nullptr)
-		return;
-
-	SharedChannelState *ch = op->payload_channel();
-	if (ch != nullptr)
-		pg_atomic_write_membarrier_u64(&ch->payload_dp, static_cast<uint64>(payload_dp));
-}
-
-void
-ClearSharedPayloadOnDescriptor(const ExecOperator *op)
-{
-	StoreSharedPayloadOnDescriptor(op, InvalidDsaPointer);
-}
-
-dsa_pointer
-LoadSharedPayloadFromDescriptor(const ExecOperator *op)
-{
-	if (op == nullptr)
-		return InvalidDsaPointer;
-
-	SharedChannelState *ch = op->payload_channel();
-	if (ch == nullptr)
-		return InvalidDsaPointer;
-	return static_cast<dsa_pointer>(pg_atomic_read_membarrier_u64(&ch->payload_dp));
-}
-
-const char *
-OpKindName(OpKind kind) noexcept
-{
-	switch (kind)
-	{
-		case OpKind::SEQ_SCAN: return "SEQ_SCAN";
-		case OpKind::BITMAP_HEAP_SCAN: return "BITMAP_HEAP_SCAN";
-		case OpKind::INDEX_SCAN: return "INDEX_SCAN";
-		case OpKind::INDEX_ONLY_SCAN: return "INDEX_ONLY_SCAN";
-		case OpKind::DELIM_SCAN: return "DELIM_SCAN";
-		case OpKind::HASH_AGGREGATE: return "HASH_AGGREGATE";
-		case OpKind::PERFECT_HASH_AGGREGATE: return "PERFECT_HASH_AGGREGATE";
-		case OpKind::HASH_JOIN: return "HASH_JOIN";
-		case OpKind::CROSS_PRODUCT: return "CROSS_PRODUCT";
-		case OpKind::RANGE_JOIN: return "RANGE_JOIN";
-		case OpKind::ORDER: return "ORDER";
-		case OpKind::TOP_N: return "TOP_N";
-		case OpKind::OUTPUT: return "OUTPUT";
-		case OpKind::FILTER: return "FILTER";
-		case OpKind::LIMIT: return "LIMIT";
-		case OpKind::EXPAND_ROWS: return "EXPAND_ROWS";
-		case OpKind::PROJECTION: return "PROJECTION";
-		case OpKind::HASH_JOIN_PROBE: return "HASH_JOIN_PROBE";
-		case OpKind::HASH_JOIN_SOURCE: return "HASH_JOIN_SOURCE";
-		case OpKind::MATERIALIZE: return "MATERIALIZE";
-		case OpKind::WINDOW: return "WINDOW";
-		case OpKind::STREAMING_WINDOW: return "STREAMING_WINDOW";
-		case OpKind::DUMMY_SCAN: return "DUMMY_SCAN";
-		case OpKind::VALUES_SCAN: return "VALUES_SCAN";
-		case OpKind::HEAP_FETCH: return "HEAP_FETCH";
-	}
-	return "UNKNOWN";
-}
-
-}  /* namespace pipeline */
-}  /* namespace pg_yaap */
+}  // namespace pg_yaap::pipeline

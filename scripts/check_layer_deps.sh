@@ -150,6 +150,8 @@ check_zero_matches \
   --glob '!src/executor/operators/scan/exec_seq_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_seq_scan.hpp' \
   --glob '!src/executor/operators/scan/exec_seq_scan_read_stream.hpp' \
+  --glob '!src/executor/operators/scan/scan_runtime_filter.cpp' \
+  --glob '!src/executor/operators/scan/scan_topn_filter.cpp' \
   --glob '!src/executor/operators/scan/exec_bitmap_heap_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_index_scan.cpp' \
   --glob '!src/executor/operators/scan/exec_index_scan_common.hpp' \
@@ -184,16 +186,47 @@ check_zero_matches \
 
 check_zero_matches \
   "src/executor/ runtime & kernel modules (excluding compiler/) must not depend on compiler/ or optimizer/" \
-  '#include\s+"(compiler|optimizer)/' \
+  '#include\s+"(executor/)?(compiler|optimizer)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/compiler/**' \
   src/executor/
 
 check_zero_matches \
+  "src/executor/runtime/ (excluding operator_factory.cpp) must not depend on operators/" \
+  '#include\s+"(executor/)?operators/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  --glob '!src/executor/runtime/operator_factory.cpp' \
+  src/executor/runtime/
+
+check_zero_matches \
+  "src/executor/compiler/ must not depend on operators/" \
+  '#include\s+"(executor/)?operators/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/compiler/
+
+check_zero_matches \
   "src/executor/ lower modules (common, vector, buffer_manager, row_store) must not depend on operators/, runtime/, or compiler/" \
-  '#include\s+"(operators|runtime|compiler)/' \
+  '#include\s+"(executor/)?(operators|runtime|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/ src/executor/vector/ src/executor/buffer_manager/ src/executor/row_store/
+
+check_zero_matches \
+  "src/executor/common/ must not depend on vector/, buffer_manager/, row_store/, runtime/, operators/, or compiler/" \
+  '#include\s+"(executor/)?(vector|buffer_manager|row_store|runtime|operators|compiler)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/common/
+
+check_zero_matches \
+  "src/executor/vector/ must not depend on buffer_manager/, row_store/, runtime/, operators/, or compiler/" \
+  '#include\s+"(executor/)?(buffer_manager|row_store|runtime|operators|compiler)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/vector/
+
+check_zero_matches \
+  "src/executor/buffer_manager/ must not depend on row_store/, vector/, runtime/, operators/, or compiler/" \
+  '#include\s+"(executor/)?(row_store|vector|runtime|operators|compiler)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/buffer_manager/
 
 check_zero_matches \
   "Lower src/postgres/ modules must not depend on src/executor/" \

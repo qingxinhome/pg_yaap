@@ -2,6 +2,8 @@
 
 extern "C" {
 #include "postgres.h"
+#include "port/atomics.h"
+#include "storage/lwlock.h"
 #include "utils/dsa.h"
 }
 
@@ -13,6 +15,30 @@ namespace pg_yaap {
 namespace pipeline {
 
 struct OpDescriptor;
+
+struct CrossProductLocalBuildRegistryEntry {
+	dsa_pointer build_rows_dp;
+	uint32_t    row_count;
+};
+
+struct CrossProductSharedPayload {
+	LWLock           mutex;
+	uint32_t         local_state_slot_count;
+	bool             finalized;
+	uint8_t          _pad0[3];
+	pg_atomic_uint32 release_state;
+	uint32_t         combined_row_count;
+	dsa_pointer      local_build_registry_dp;
+	dsa_pointer      build_rows_dp;
+	dsa_pointer      segment_arena_dp;
+	dsa_pointer      segment_first_desc_dp;
+	dsa_pointer      segment_desc_dp;
+	uint32_t         segment_id;
+	uint32_t         segment_generation;
+	uint32_t         segment_row_count;
+	bool             segment_backed;
+	uint8_t          _segment_pad[3];
+};
 
 class CrossProductGlobalSinkState final : public GlobalSinkState {
 public:

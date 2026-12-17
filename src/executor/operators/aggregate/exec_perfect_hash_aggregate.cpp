@@ -22,42 +22,14 @@ namespace pipeline {
 
 namespace {
 
-static void
+static inline void
 CopyTdcRow(const TupleDataLayout *layout,
 	       const TupleDataCollection *src_tdc,
 	       const uint8_t *src_row,
 	       TupleDataCollection *dst_tdc,
 	       uint8_t *dst_row)
 {
-	for (uint16_t col_idx = 0; col_idx < layout->column_count; ++col_idx)
-	{
-		const TdcColumnDesc &col = layout->columns[col_idx];
-		if (col.kind != TdcColumnKind::STRING_REF)
-		{
-			std::memcpy(dst_row + col.offset, src_row + col.offset, col.width);
-			continue;
-		}
-
-		TdcStringRef src_ref;
-		std::memcpy(&src_ref, src_row + col.offset, sizeof(src_ref));
-		const char *src_ptr = TdcStringRefDataPtr(src_ref,
-			src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
-		TdcStringRef dst_ref;
-		if (!TupleDataCollectionStoreStringBytes(dst_tdc, src_ptr, src_ref.len, &dst_ref))
-			elog(ERROR, "pg_yaap: perfect hash TDC copy ran out of heap");
-		std::memcpy(dst_row + col.offset, &dst_ref, sizeof(dst_ref));
-	}
-
-	const TdcAggregateDesc *aggs = layout->aggregates();
-	for (uint16_t agg_idx = 0; agg_idx < layout->aggregate_count; ++agg_idx)
-	{
-		const TdcAggregateDesc &agg = aggs[agg_idx];
-		std::memcpy(dst_row + agg.offset, src_row + agg.offset, agg.width);
-	}
-	if (layout->validity_width > 0)
-		std::memcpy(dst_row + TupleDataLayoutValidityOffset(layout),
-			src_row + TupleDataLayoutValidityOffset(layout),
-			layout->validity_width);
+	CopyRowWithHeap(layout, src_tdc, src_row, dst_tdc, dst_row, "perfect hash TDC copy");
 }
 
 
@@ -785,7 +757,7 @@ ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstat
 	state->perfect_capacity = global.payload->perfect_hash_capacity;
 	state->perfect_row_indices.assign(state->perfect_capacity, TDC_INVALID_ROW_INDEX);
 	auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
-	const uint32_t slot = ExecutionTaskSlot(ctx);
+	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		elog(ERROR, "pg_yaap: perfect hash local registry missing");
 
@@ -835,9 +807,10 @@ ExecPerfectHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSin
 	{
 		auto &global = static_cast<PerfectHashAggGlobalSinkState &>(input.global_state);
 		auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
-		if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+		const uint32_t slot = ExecutionPartialSlot(ctx);
+		if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 			elog(ERROR, "pg_yaap: perfect hash local registry missing after grow");
-		registry[ExecutionTaskSlot(ctx)] = local.local_tdc_dp;
+		registry[slot] = local.local_tdc_dp;
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }

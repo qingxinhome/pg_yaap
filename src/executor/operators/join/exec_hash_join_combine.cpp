@@ -393,9 +393,10 @@ ExecuteHashJoinCombine(ExecCtx &ctx,
 	PrepareHashJoinCombine(ctx, global);
 
 	HashJoinLocalBuildRegistryEntry *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
-	if (registry == nullptr || ExecutionTaskSlot(ctx) >= global.payload->local_state_slot_count)
+	const uint32_t slot = ExecutionPartialSlot(ctx);
+	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
 		elog(ERROR, "pg_yaap: hash join combine registry slot missing");
-	HashJoinLocalBuildRegistryEntry &entry = registry[ExecutionTaskSlot(ctx)];
+	HashJoinLocalBuildRegistryEntry &entry = registry[slot];
 
 	CopyLocalTdcIntoGlobal(global.build_key_layout,
 		local.build_keys,
