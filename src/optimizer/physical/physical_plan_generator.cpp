@@ -40,7 +40,7 @@ void AppendOutputs(PhysicalOperator &target, const PhysicalOperator &source) {
 }
 
 bool ChooseHashJoinBuildLeft(const PhysicalOperator &left, const PhysicalOperator &right) {
-	if (left.estimated_cardinality > 0 && right.estimated_cardinality > 0)
+	if (left.estimated_cardinality != right.estimated_cardinality)
 		return left.estimated_cardinality < right.estimated_cardinality;
 	return left.outputs.size() < right.outputs.size();
 }

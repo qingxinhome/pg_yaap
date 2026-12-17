@@ -80,6 +80,7 @@ except ImportError:
 # OIDs from PostgreSQL catalog/pg_type_d.h
 NUMERICOID = 1700
 NUMRANGEOID = 3906
+NUMMULTIRANGEOID = 4532
 FLOAT4OID = 700
 FLOAT8OID = 701
 
@@ -620,6 +621,68 @@ def _floats_equal(fa: float, fb: float, rtol: float = 1e-5, atol: float = 1e-8) 
     return math.isclose(fa, fb, rel_tol=rtol, abs_tol=atol)
 
 
+def _looks_like_range_literal(s: str) -> bool:
+    return len(s) >= 3 and s[0] in "[(" and s[-1] in "])" and s.count(",") == 1
+
+
+def _split_multirange_elements(val: str) -> Optional[list[str]]:
+    s = val.strip()
+    if len(s) < 2 or s[0] != "{" or s[-1] != "}":
+        return None
+    inner = s[1:-1].strip()
+    if not inner:
+        return []
+    elems: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        while i < n and inner[i].isspace():
+            i += 1
+        if i >= n or inner[i] not in "[(":
+            return None
+        start = i
+        while i < n and inner[i] not in "])":
+            i += 1
+        if i >= n:
+            return None
+        elem = inner[start : i + 1].strip()
+        if not _looks_like_range_literal(elem):
+            return None
+        elems.append(elem)
+        i += 1
+        while i < n and inner[i].isspace():
+            i += 1
+        if i < n:
+            if inner[i] != ",":
+                return None
+            i += 1
+            if i >= n:
+                return None
+    return elems
+
+
+def _canonicalize_numrange_str(val: str) -> Optional[str]:
+    s = val.strip()
+    if not _looks_like_range_literal(s):
+        return None
+    lo_s, hi_s = s[1:-1].split(",", 1)
+    norm_parts: list[str] = []
+    for p in (lo_s.strip(), hi_s.strip()):
+        if p == "":
+            norm_parts.append("")
+        else:
+            d = _parse_decimal(p)
+            if d is None:
+                return None
+            if d.is_nan():
+                norm_parts.append("nan")
+            elif d.is_infinite():
+                norm_parts.append("+inf" if d > 0 else "-inf")
+            else:
+                norm_parts.append(f"{float(d):+.6e}")
+    return f"{s[0]}{norm_parts[0]},{norm_parts[1]}{s[-1]}"
+
+
 def cell_values_equal(
     a: Optional[str],
     b: Optional[str],
@@ -642,14 +705,10 @@ def cell_values_equal(
         sa = a.strip()
         sb = b.strip()
         if (
-            len(sa) >= 3
-            and len(sb) >= 3
-            and sa[0] in "[("
-            and sa[-1] in "])"
+            _looks_like_range_literal(sa)
+            and _looks_like_range_literal(sb)
             and sa[0] == sb[0]
             and sa[-1] == sb[-1]
-            and sa.count(",") == 1
-            and sb.count(",") == 1
         ):
             la, ua = sa[1:-1].split(",", 1)
             lb, ub = sb[1:-1].split(",", 1)
@@ -668,6 +727,18 @@ def cell_values_equal(
             if bounds_ok:
                 return True
         if type_oid == NUMRANGEOID:
+            return False
+
+    if type_oid == NUMMULTIRANGEOID or (type_oid is None and numeric_mode == "bounded"):
+        elems_a = _split_multirange_elements(a)
+        elems_b = _split_multirange_elements(b)
+        if elems_a is not None and elems_b is not None:
+            if len(elems_a) == len(elems_b) and all(
+                cell_values_equal(ea, eb, type_oid=NUMRANGEOID, numeric_mode=numeric_mode)
+                for ea, eb in zip(elems_a, elems_b)
+            ):
+                return True
+        if type_oid == NUMMULTIRANGEOID:
             return False
 
     if type_oid in (FLOAT4OID, FLOAT8OID):
@@ -717,19 +788,43 @@ def _canonical_sort_key(
                     out.append((0, f"{norm:f}" if not norm.is_zero() else "0"))
                 continue
         elif oid == NUMRANGEOID:
-            s = cell.strip()
-            if len(s) >= 3 and s[0] in "[(" and s[-1] in "])" and s.count(",") == 1:
-                lo_s, hi_s = s[1:-1].split(",", 1)
-                norm_parts = []
-                for p in (lo_s.strip(), hi_s.strip()):
-                    if p == "":
-                        norm_parts.append("")
-                    else:
-                        f = _parse_float(p)
-                        norm_parts.append(f"{f:+.6e}" if f is not None and math.isfinite(f) else p)
-                out.append((0, f"{s[0]}{norm_parts[0]},{norm_parts[1]}{s[-1]}"))
+            canon_r = _canonicalize_numrange_str(cell)
+            if canon_r is not None:
+                out.append((0, canon_r))
                 continue
+        elif oid == NUMMULTIRANGEOID:
+            elems = _split_multirange_elements(cell)
+            if elems is not None:
+                canon_elems: list[str] = []
+                ok = True
+                for elem in elems:
+                    ce = _canonicalize_numrange_str(elem)
+                    if ce is None:
+                        ok = False
+                        break
+                    canon_elems.append(ce)
+                if ok:
+                    out.append((0, "{" + ",".join(canon_elems) + "}"))
+                    continue
         elif oid in (FLOAT4OID, FLOAT8OID) or oid is None:
+            if oid is None:
+                canon_r = _canonicalize_numrange_str(cell)
+                if canon_r is not None:
+                    out.append((0, canon_r))
+                    continue
+                elems = _split_multirange_elements(cell)
+                if elems is not None:
+                    canon_elems = []
+                    ok = True
+                    for elem in elems:
+                        ce = _canonicalize_numrange_str(elem)
+                        if ce is None:
+                            ok = False
+                            break
+                        canon_elems.append(ce)
+                    if ok:
+                        out.append((0, "{" + ",".join(canon_elems) + "}"))
+                        continue
             f = _parse_float(cell)
             if f is not None:
                 if math.isnan(f):

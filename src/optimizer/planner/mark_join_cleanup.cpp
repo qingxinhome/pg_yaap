@@ -1,5 +1,6 @@
 #include "mark_join_cleanup.hpp"
 
+#include "core/expression/expression.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/logical/expression_rewriters.hpp"
 #include "optimizer/logical/filter_rewrite_utils.hpp"
@@ -69,7 +70,10 @@ std::unique_ptr<LogicalOperator> PushExistsStyleMarkFilterIntoProjection(
 
     auto projection_plan = std::move(filter_plan->children[0]);
     auto* projection = static_cast<LogicalProjection*>(projection_plan.get());
-    if (projection->children.size() != 1 || !projection->children[0]) {
+    if (projection->children.size() != 1 || !projection->children[0] ||
+        (projection->preserve_throwing_expressions &&
+         projection->output_names.size() == 1 &&
+         projection->output_names[0] == "__yaap_onetime_gate")) {
         return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));
     }
 
@@ -306,6 +310,23 @@ std::unique_ptr<LogicalOperator> NormalizeExistsStyleMarkFilters(std::unique_ptr
                 } else {
                     remaining_filters.push_back(std::move(expression));
                 }
+            }
+            if (join->join_type == JOIN_SINGLE &&
+                !remaining_filters.empty() &&
+                !push_left_filters.empty()) {
+                std::vector<std::unique_ptr<Expression>> safe_left;
+                safe_left.reserve(push_left_filters.size());
+                for (auto& lf : push_left_filters) {
+                    if (!core::IsGuaranteedNonThrowingExpr(
+                            lf.get(),
+                            /*allow_window_ref=*/true,
+                            /*allow_single_table_i16_sum_i64=*/false)) {
+                        remaining_filters.push_back(std::move(lf));
+                    } else {
+                        safe_left.push_back(std::move(lf));
+                    }
+                }
+                push_left_filters = std::move(safe_left);
             }
             if (!push_left_filters.empty()) {
                 join->children[0] = NormalizeExistsStyleMarkFilters(

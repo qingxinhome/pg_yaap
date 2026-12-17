@@ -133,6 +133,9 @@ bool CanFoldStaticComparison(const BoundFunctionExpression* fn,
                              const BoundConstantExpression* c1,
                              std::string& out_s0,
                              std::string& out_s1) {
+    if (fn->return_type.id != core::LogicalTypeId::BOOLEAN) {
+        return false;
+    }
     if (fn->bound_fn.IsValid() && fn->bound_fn.provider != core::FunctionProviderKind::NATIVE) {
         return false;
     }
@@ -143,7 +146,8 @@ bool CanFoldStaticComparison(const BoundFunctionExpression* fn,
         c1->return_type,
     };
     for (const auto& t : types) {
-        if (t.IsStringLike() && !t.SupportsByteHashEq()) {
+        if ((t.IsStringLike() || t.id == core::LogicalTypeId::EXTERNAL || t.IsNested()) &&
+            !t.SupportsByteHashEq()) {
             return false;
         }
     }
@@ -2128,7 +2132,15 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoProjection(std::unique_
     }
 
     if (!push_filters.empty()) {
+        std::set<size_t> saved_anc = ancestor_referenced_tables_;
+        for (const auto& pe : projection->expressions) {
+            if (pe) CollectReferencedTables(pe.get(), ancestor_referenced_tables_);
+        }
+        for (const auto& kf : keep_filters) {
+            if (kf) CollectReferencedTables(kf.get(), ancestor_referenced_tables_);
+        }
         projection->children[0] = Rewrite(MakeFilterNode(std::move(projection->children[0]), std::move(push_filters)));
+        ancestor_referenced_tables_ = std::move(saved_anc);
         projection_plan->estimated_cardinality = projection->children[0]->estimated_cardinality;
     }
 
@@ -2320,7 +2332,130 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoSetOperation(std::uniqu
     return MakeFilterNode(std::move(setop_plan), std::move(keep_filters));
 }
 
+namespace {
+const LogicalOperator* UnwrapPositionalOutputProducer(const LogicalOperator* op) noexcept {
+    while (op != nullptr) {
+        switch (op->type) {
+            case LogicalOperatorType::LOGICAL_FILTER:
+            case LogicalOperatorType::LOGICAL_ORDER:
+            case LogicalOperatorType::LOGICAL_DISTINCT:
+            case LogicalOperatorType::LOGICAL_LIMIT:
+            case LogicalOperatorType::LOGICAL_WINDOW:
+            case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+                if (op->children.size() == 1 && op->children[0] != nullptr) {
+                    op = op->children[0].get();
+                    continue;
+                }
+                return op;
+            case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+                if (op->children.size() == 2 && op->children[1] != nullptr) {
+                    op = op->children[1].get();
+                    continue;
+                }
+                return op;
+            case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+                if (op->children.size() == 3 && op->children[2] != nullptr) {
+                    op = op->children[2].get();
+                    continue;
+                }
+                return op;
+            default:
+                return op;
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
 std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan) {
+    std::set<size_t> saved_ancestor_tables = ancestor_referenced_tables_;
+    if (plan->type != LogicalOperatorType::LOGICAL_FILTER) {
+        auto add_expr_refs = [&](const Expression* e) {
+            if (e) {
+                CollectReferencedTables(const_cast<Expression*>(e), ancestor_referenced_tables_);
+            }
+        };
+        switch (plan->type) {
+            case LogicalOperatorType::LOGICAL_PROJECTION:
+                for (const auto& e : static_cast<const LogicalProjection*>(plan.get())->expressions)
+                    add_expr_refs(e.get());
+                break;
+            case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+                const auto* agg = static_cast<const LogicalAggregate*>(plan.get());
+                for (const auto& e : agg->groups) add_expr_refs(e.get());
+                for (const auto& e : agg->expressions) add_expr_refs(e.get());
+                break;
+            }
+            case LogicalOperatorType::LOGICAL_ORDER:
+                for (const auto& o : static_cast<const LogicalOrder*>(plan.get())->orders)
+                    add_expr_refs(o.expression.get());
+                break;
+            case LogicalOperatorType::LOGICAL_DISTINCT:
+                for (const auto& e : static_cast<const LogicalDistinct*>(plan.get())->expressions)
+                    add_expr_refs(e.get());
+                break;
+            case LogicalOperatorType::LOGICAL_LIMIT: {
+                const auto* lim = static_cast<const LogicalLimit*>(plan.get());
+                add_expr_refs(lim->limit_count.get());
+                add_expr_refs(lim->limit_offset.get());
+                break;
+            }
+            case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+                add_expr_refs(static_cast<const LogicalExpandRows*>(plan.get())->repeat_count.get());
+                break;
+            case LogicalOperatorType::LOGICAL_WINDOW: {
+                const auto* win = static_cast<const LogicalWindow*>(plan.get());
+                for (const auto& e : win->partitions) add_expr_refs(e.get());
+                for (const auto& o : win->orders) add_expr_refs(o.expression.get());
+                for (const auto& we : win->window_exprs) {
+                    for (const auto& a : we.args) add_expr_refs(a.get());
+                    add_expr_refs(we.filter_expr.get());
+                }
+                break;
+            }
+            case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+            case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+            case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+                for (const auto& e : static_cast<const LogicalComparisonJoin*>(plan.get())->conditions)
+                    add_expr_refs(e.get());
+                if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+                    plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+                    for (const auto& cc : static_cast<const LogicalDependentJoin*>(plan.get())->correlated_columns)
+                        ancestor_referenced_tables_.insert(cc.table_index.index);
+                }
+                break;
+            }
+            case LogicalOperatorType::LOGICAL_SET_OPERATION:
+                for (const auto& ch : plan->children) {
+                    const LogicalOperator* prod = UnwrapPositionalOutputProducer(ch.get());
+                    if (prod && prod->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+                        prod->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+                        CollectOutputTables(ch.get(), ancestor_referenced_tables_);
+                    }
+                }
+                break;
+            case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+                for (const auto& ob : static_cast<const LogicalMaterializedCTE*>(plan.get())->output_bindings)
+                    ancestor_referenced_tables_.insert(ob.table_index.index);
+                break;
+            case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+                const auto* rcte = static_cast<const LogicalRecursiveCTE*>(plan.get());
+                for (const auto& ob : rcte->output_bindings)
+                    ancestor_referenced_tables_.insert(ob.table_index.index);
+                for (const auto& rob : rcte->recursive_output_bindings)
+                    ancestor_referenced_tables_.insert(rob.table_index.index);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    struct AncestorTablesGuard {
+        std::set<size_t>& dst;
+        std::set<size_t> saved;
+        ~AncestorTablesGuard() { dst = std::move(saved); }
+    } ancestor_guard{ancestor_referenced_tables_, std::move(saved_ancestor_tables)};
+
     for (auto& child : plan->children) {
         child = Rewrite(std::move(child));
     }
@@ -2743,11 +2878,12 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
         };
         reject_throwing_setop_filters(left_filters);
         reject_throwing_setop_filters(right_filters);
-        if (join->join_type == JOIN_SINGLE && !left_filters.empty() && !keep_filters.empty()) {
+        if (join->join_type == JOIN_SINGLE && !left_filters.empty()) {
+            const bool keep_or_anc = !keep_filters.empty();
             std::vector<std::unique_ptr<Expression>> safe_left;
             safe_left.reserve(left_filters.size());
             for (auto& lf : left_filters) {
-                if (ExprMayThrow(lf.get())) {
+                if (keep_or_anc && !IsGuaranteedNonThrowingPushExpr(lf.get())) {
                     keep_filters.push_back(std::move(lf));
                 } else {
                     safe_left.push_back(std::move(lf));
@@ -2888,11 +3024,47 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 				std::vector<std::unique_ptr<Expression>> single_only_filters;
 				std::vector<std::unique_ptr<Expression>> non_single_filters;
 				std::set<size_t> needed_single_tables;
+				auto expr_has_runtime_derived_const = [](auto&& self, const Expression* e) noexcept -> bool {
+					if (!e) return false;
+					switch (e->type) {
+						case ExpressionType::BOUND_CONSTANT:
+							return static_cast<const BoundConstantExpression*>(e)->runtime_derived;
+						case ExpressionType::BOUND_CAST:
+							return self(self, static_cast<const BoundCastExpression*>(e)->child.get());
+						case ExpressionType::BOUND_FUNCTION: {
+							const auto* fn = static_cast<const BoundFunctionExpression*>(e);
+							for (const auto& c : fn->children)
+								if (self(self, c.get())) return true;
+							return self(self, fn->filter_expr.get());
+						}
+						case ExpressionType::BOUND_CONJUNCTION:
+							for (const auto& c : static_cast<const BoundConjunctionExpression*>(e)->children)
+								if (self(self, c.get())) return true;
+							return false;
+						case ExpressionType::BOUND_CASE: {
+							const auto* cs = static_cast<const BoundCaseExpression*>(e);
+							for (const auto& chk : cs->case_checks)
+								if (self(self, chk.when_expr.get()) || self(self, chk.then_expr.get()))
+									return true;
+							return self(self, cs->else_expr.get());
+						}
+						case ExpressionType::BOUND_AGGREGATE: {
+							const auto* agg = static_cast<const BoundAggregateExpression*>(e);
+							for (const auto& c : agg->children)
+								if (self(self, c.get())) return true;
+							return self(self, agg->filter_expr.get());
+						}
+						default:
+							return false;
+					}
+				};
 				for (auto& f : keep_filters) {
 					std::set<size_t> refs;
 					CollectReferencedTables(f.get(), refs);
+					const bool f_may_throw = ExprMayThrow(f.get());
 					const bool allow_hoist =
-						!inner_blocks_pullup || (chain_all_safe && !ExprMayThrow(f.get()));
+						!(f_may_throw && expr_has_runtime_derived_const(expr_has_runtime_derived_const, f.get())) &&
+						(!inner_blocks_pullup || (chain_all_safe && !f_may_throw));
 					if (allow_hoist && IsSubset(refs, chain_single_tables)) {
 						needed_single_tables.insert(refs.begin(), refs.end());
 						single_only_filters.push_back(std::move(f));
@@ -3028,6 +3200,158 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 				keep_filters = std::move(non_single_filters);
 			}
 
+			if (!keep_filters.empty() &&
+				inner_op &&
+				inner_op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+				inner_op->children.size() == 1 &&
+				inner_op->children[0] &&
+				!inner_blocks_pullup &&
+				!IsDummyRootedGateSubtree(inner_op)) {
+				auto* proj = static_cast<LogicalProjection*>(inner_op);
+				bool single_used_above = false;
+				for (size_t st : chain_single_tables) {
+					if (ancestor_referenced_tables_.count(st) != 0) {
+						single_used_above = true;
+						break;
+					}
+				}
+				auto sub_refs_proj = [&](auto&& self, const LogicalOperator* node) -> bool {
+					if (!node) return false;
+					auto expr_refs_proj = [&](const Expression* e) {
+						if (!e) return false;
+						std::set<size_t> er;
+						CollectReferencedTables(const_cast<Expression*>(e), er);
+						return er.count(proj->table_index.index) != 0;
+					};
+					switch (node->type) {
+						case LogicalOperatorType::LOGICAL_GET:
+							for (const auto& e : static_cast<const LogicalGet*>(node)->filters)
+								if (expr_refs_proj(e.get())) return true;
+							break;
+						case LogicalOperatorType::LOGICAL_FILTER:
+							for (const auto& e : static_cast<const LogicalFilter*>(node)->expressions)
+								if (expr_refs_proj(e.get())) return true;
+							break;
+						case LogicalOperatorType::LOGICAL_PROJECTION:
+							for (const auto& e : static_cast<const LogicalProjection*>(node)->expressions)
+								if (expr_refs_proj(e.get())) return true;
+							break;
+						case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+							const auto* agg = static_cast<const LogicalAggregate*>(node);
+							for (const auto& e : agg->groups) if (expr_refs_proj(e.get())) return true;
+							for (const auto& e : agg->expressions) if (expr_refs_proj(e.get())) return true;
+							break;
+						}
+						case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+						case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+						case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+							const auto* cj = static_cast<const LogicalComparisonJoin*>(node);
+							for (const auto& e : cj->conditions) if (expr_refs_proj(e.get())) return true;
+							if (node->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+							    node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+								const auto* dj = static_cast<const LogicalDependentJoin*>(node);
+								for (const auto& cc : dj->correlated_columns)
+									if (cc.table_index.index == proj->table_index.index) return true;
+							}
+							break;
+						}
+						case LogicalOperatorType::LOGICAL_ORDER:
+							for (const auto& o : static_cast<const LogicalOrder*>(node)->orders)
+								if (expr_refs_proj(o.expression.get())) return true;
+							break;
+						case LogicalOperatorType::LOGICAL_DISTINCT:
+							for (const auto& e : static_cast<const LogicalDistinct*>(node)->expressions)
+								if (expr_refs_proj(e.get())) return true;
+							break;
+						case LogicalOperatorType::LOGICAL_WINDOW: {
+							const auto* win = static_cast<const LogicalWindow*>(node);
+							for (const auto& e : win->partitions) if (expr_refs_proj(e.get())) return true;
+							for (const auto& o : win->orders) if (expr_refs_proj(o.expression.get())) return true;
+							for (const auto& we : win->window_exprs) {
+								for (const auto& a : we.args) if (expr_refs_proj(a.get())) return true;
+								if (expr_refs_proj(we.filter_expr.get())) return true;
+							}
+							break;
+						}
+						case LogicalOperatorType::LOGICAL_LIMIT: {
+							const auto* lim = static_cast<const LogicalLimit*>(node);
+							if (expr_refs_proj(lim->limit_count.get()) ||
+							    expr_refs_proj(lim->limit_offset.get())) return true;
+							break;
+						}
+						default:
+							break;
+					}
+					for (const auto& ch : node->children)
+						if (self(self, ch.get())) return true;
+					return false;
+				};
+				bool chain_refs_proj = false;
+				for (const LogicalOperator* s_op : single_chain) {
+					const auto* sj = static_cast<const LogicalComparisonJoin*>(s_op);
+					for (const auto& cond : sj->conditions) {
+						std::set<size_t> cr;
+						CollectReferencedTables(cond.get(), cr);
+						if (cr.count(proj->table_index.index) != 0) {
+							chain_refs_proj = true;
+							break;
+						}
+					}
+					if (!chain_refs_proj &&
+					    (s_op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+					     s_op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+						const auto* dj = static_cast<const LogicalDependentJoin*>(s_op);
+						for (const auto& cc : dj->correlated_columns) {
+							if (cc.table_index.index == proj->table_index.index) {
+								chain_refs_proj = true;
+								break;
+							}
+						}
+					}
+					if (!chain_refs_proj && sub_refs_proj(sub_refs_proj, s_op->children[1].get())) {
+						chain_refs_proj = true;
+					}
+					if (chain_refs_proj) break;
+				}
+				if (!single_used_above && !chain_refs_proj) {
+					std::map<std::pair<size_t, size_t>, Expression*> replacements;
+					for (size_t i = 0; i < proj->expressions.size(); ++i) {
+						replacements.emplace(
+							std::make_pair(proj->table_index.index, i),
+							proj->expressions[i].get());
+					}
+					bool all_rewritable = true;
+					for (const auto& f : keep_filters) {
+						if (!CanRewriteProjectionFilter(f.get(), replacements)) {
+							all_rewritable = false;
+							break;
+						}
+					}
+					if (all_rewritable) {
+						std::vector<std::unique_ptr<Expression>> rewritten_filters;
+						rewritten_filters.reserve(keep_filters.size());
+						for (const auto& f : keep_filters) {
+							rewritten_filters.push_back(
+								CloneExpressionWithExpressionReplacements(f.get(), replacements));
+						}
+						auto proj_plan = std::move(bottom_single->children[0]);
+						bottom_single->children[0] = std::move(proj->children[0]);
+						for (LogicalOperator* s_op : single_chain) {
+							s_op->estimated_cardinality = bottom_single->children[0]->estimated_cardinality;
+						}
+						std::set<size_t> saved_anc = ancestor_referenced_tables_;
+						for (const auto& pe : proj->expressions) {
+							if (pe) CollectReferencedTables(pe.get(), ancestor_referenced_tables_);
+						}
+						proj->children[0] = Rewrite(
+							MakeFilterNode(std::move(join_plan), std::move(rewritten_filters)));
+						ancestor_referenced_tables_ = std::move(saved_anc);
+						proj_plan->estimated_cardinality = proj->children[0]->estimated_cardinality;
+						return proj_plan;
+					}
+				}
+			}
+
 			const bool inner_is_cross =
 				inner_op && (inner_op->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
 			const bool inner_is_join =
@@ -3105,11 +3429,15 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 					inner_is_nongated_cross ||
 					(inner_is_unguarded_delim_join && chain_all_safe) ||
 					(inner_is_plain_inner_join && chain_all_safe &&
+					 inner_op->children[1]->estimated_cardinality > 0 &&
+					 !SubtreeIsStaticallyEmpty(inner_op->children[1].get()) &&
 					 !SubtreeIsPullUpEmpty(inner_op->children[1].get()) &&
 					 !IsDummyRootedGateSubtree(inner_op->children[1].get()));
 				const bool allow_throwing_on_right =
 					!other_side_can_filter_rows ||
 					(inner_is_plain_inner_join && chain_all_safe &&
+					 inner_op->children[0]->estimated_cardinality > 0 &&
+					 !SubtreeIsStaticallyEmpty(inner_op->children[0].get()) &&
 					 !SubtreeIsPullUpEmpty(inner_op->children[0].get()) &&
 					 !IsDummyRootedGateSubtree(inner_op->children[0].get()));
 				size_t left_matches = 0;
@@ -3687,7 +4015,32 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Optimize(std::unique_ptr<Logica
     if (!plan) {
         return nullptr;
     }
-    next_free_table_index_ = FindMaxTableIndexInPlan(plan.get()) + 1024;
+    const bool is_root_call = (optimize_depth_ == 0);
+    std::set<size_t> saved_anc = ancestor_referenced_tables_;
+    ++optimize_depth_;
+    struct OptimizeScopeGuard {
+        size_t& depth;
+        std::set<size_t>& anc;
+        std::set<size_t> prev_anc;
+        ~OptimizeScopeGuard() {
+            --depth;
+            anc = std::move(prev_anc);
+        }
+    } opt_guard{optimize_depth_, ancestor_referenced_tables_, std::move(saved_anc)};
+
+    if (is_root_call) {
+        ancestor_referenced_tables_.clear();
+        next_free_table_index_ = FindMaxTableIndexInPlan(plan.get()) + 1024;
+        const LogicalOperator* root_prod = UnwrapPositionalOutputProducer(plan.get());
+        if (root_prod &&
+            root_prod->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+            root_prod->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            CollectOutputTables(plan.get(), ancestor_referenced_tables_);
+        }
+    } else {
+        next_free_table_index_ =
+            std::max(next_free_table_index_, FindMaxTableIndexInPlan(plan.get()) + 1024);
+    }
     FoldConstantNullExpressionsInPlan(plan.get());
     PruneConstantOrderKeysInPlan(plan);
     CheckMarkToSemi(plan.get(), {});

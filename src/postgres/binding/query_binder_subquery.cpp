@@ -1942,13 +1942,26 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			}
 			if (!rem.empty())
 			{
-				auto filter = std::make_unique<yaap::LogicalFilter>();
-				filter->expressions = std::move(rem);
-				rem.clear();
-				filter->children.push_back(std::move(target_plan));
-				if (filter->children.size() == 1 && filter->children[0] != nullptr)
-					filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
-				target_plan = std::move(filter);
+				std::vector<std::unique_ptr<yaap::Expression>> safe_early;
+				std::vector<std::unique_ptr<yaap::Expression>> deferred_throwing;
+				for (auto &re : rem)
+				{
+					if (yaap::core::IsGuaranteedNonThrowingExpr(
+							re.get(), /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false))
+						safe_early.push_back(std::move(re));
+					else
+						deferred_throwing.push_back(std::move(re));
+				}
+				rem = std::move(deferred_throwing);
+				if (!safe_early.empty())
+				{
+					auto filter = std::make_unique<yaap::LogicalFilter>();
+					filter->expressions = std::move(safe_early);
+					filter->children.push_back(std::move(target_plan));
+					if (filter->children.size() == 1 && filter->children[0] != nullptr)
+						filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
+					target_plan = std::move(filter);
+				}
 			}
 			PromoteScalarSubqueryExpression(ce, target_plan, binder);
 			rem.push_back(std::move(ce));

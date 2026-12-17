@@ -912,6 +912,129 @@ IsPlanTimeNullBoundExpr(const yaap::Expression *e) noexcept
 	return c->IsNull() && !c->runtime_derived;
 }
 
+struct ScopedCopiedDatum {
+	Datum d = static_cast<Datum>(0);
+	bool need_free = false;
+	~ScopedCopiedDatum()
+	{
+		if (need_free && DatumGetPointer(d) != nullptr)
+			InvokePgKernelCall([ptr = DatumGetPointer(d)]() { pfree(ptr); });
+	}
+};
+
+struct FoldedPgConstCopy {
+	bool eval_ok = false;
+	bool fits_128 = true;
+	bool got_const = false;
+	Oid type = InvalidOid;
+	int32 typmod = -1;
+	Oid coll = InvalidOid;
+	Datum datum = static_cast<Datum>(0);
+	bool isnull = false;
+	bool byval = true;
+};
+
+inline FoldedPgConstCopy
+FoldAndCopyConstNodeInPgTry(::Node *pg_expr,
+							bool allow_scale_round,
+							bool allow_builtin_stable)
+{
+	FoldedPgConstCopy out{};
+	volatile bool eval_ok = false;
+	volatile bool fits_128 = true;
+	volatile bool got_const = false;
+	volatile Oid out_type = InvalidOid;
+	volatile int32 out_typmod = -1;
+	volatile Oid out_coll = InvalidOid;
+	volatile Datum out_datum = static_cast<Datum>(0);
+	volatile bool out_isnull = false;
+	volatile bool out_byval = true;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	MemoryContext volatile tmp_mcxt = nullptr;
+	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
+	ResourceOwner volatile tmp_resowner = nullptr;
+	ErrorData *volatile rethrow_edata = nullptr;
+	::Node *volatile raw_expr = pg_expr;
+	PG_TRY();
+	{
+		tmp_mcxt = AllocSetContextCreate(
+			saved_mcxt, "yaap_const_fold", ALLOCSET_SMALL_SIZES);
+		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_fold");
+		CurrentResourceOwner = tmp_resowner;
+		MemoryContextSwitchTo(tmp_mcxt);
+		bool local_fits = true;
+		::Node *folded = FoldAndVerifyConstNodeBottomUp(
+			raw_expr, allow_scale_round, allow_builtin_stable, local_fits);
+		fits_128 = local_fits;
+		if (local_fits && folded != nullptr && IsA(folded, Const))
+		{
+			const Const *con = reinterpret_cast<const Const *>(folded);
+			MemoryContextSwitchTo(saved_mcxt);
+			out_type = con->consttype;
+			out_typmod = con->consttypmod;
+			out_coll = con->constcollid;
+			out_isnull = con->constisnull;
+			out_byval = con->constbyval;
+			out_datum = (!con->constisnull && !con->constbyval)
+				? datumCopy(con->constvalue, con->constbyval, con->constlen)
+				: con->constvalue;
+			got_const = true;
+		}
+		MemoryContextSwitchTo(saved_mcxt);
+		CurrentResourceOwner = saved_resowner;
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+		ResourceOwnerDelete(tmp_resowner);
+		tmp_resowner = nullptr;
+		MemoryContextDelete(tmp_mcxt);
+		tmp_mcxt = nullptr;
+		eval_ok = true;
+	}
+	PG_CATCH();
+	{
+		const int errcode_val = geterrcode();
+		if (errcode_val == ERRCODE_QUERY_CANCELED ||
+			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
+			errcode_val == ERRCODE_OUT_OF_MEMORY)
+		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			rethrow_edata = CopyErrorData();
+		}
+		CurrentResourceOwner = saved_resowner;
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		if (tmp_resowner != nullptr)
+		{
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+			ResourceOwnerDelete(tmp_resowner);
+			tmp_resowner = nullptr;
+		}
+		if (tmp_mcxt != nullptr)
+		{
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
+		eval_ok = false;
+	}
+	PG_END_TRY();
+	if (rethrow_edata != nullptr)
+		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
+
+	out.eval_ok = eval_ok;
+	out.fits_128 = fits_128;
+	out.got_const = got_const;
+	out.type = out_type;
+	out.typmod = out_typmod;
+	out.coll = out_coll;
+	out.datum = out_datum;
+	out.isnull = out_isnull;
+	out.byval = out_byval;
+	return out;
+}
+
 bool
 IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth = 0)
 {
@@ -953,8 +1076,21 @@ IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth = 0)
 			return false;
 		if (contain_volatile_functions(reinterpret_cast<::Node *>(ni->args)))
 			return false;
-		return IsPgNodeGuaranteedPlanTimeNullRaw(
-			static_cast<const ::Node *>(linitial(ni->args)), depth + 1);
+		if (IsPgNodeGuaranteedPlanTimeNullRaw(
+				static_cast<const ::Node *>(linitial(ni->args)), depth + 1))
+			return true;
+		int const_budget = 64;
+		if (PgNodeIsImmutableConstTree(n, /*allow_builtin_stable=*/false, 0, &const_budget))
+		{
+			const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
+				const_cast<::Node *>(n),
+				/*allow_scale_round=*/true,
+				/*allow_builtin_stable=*/false);
+			ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
+			if (folded.eval_ok && folded.got_const && folded.isnull)
+				return true;
+		}
+		return false;
 	}
 	if (IsA(n, CoalesceExpr))
 	{
@@ -1931,129 +2067,6 @@ CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
 
 }  // namespace binder_detail
 
-struct ScopedCopiedDatum {
-	Datum d = static_cast<Datum>(0);
-	bool need_free = false;
-	~ScopedCopiedDatum()
-	{
-		if (need_free && DatumGetPointer(d) != nullptr)
-			InvokePgKernelCall([ptr = DatumGetPointer(d)]() { pfree(ptr); });
-	}
-};
-
-struct FoldedPgConstCopy {
-	bool eval_ok = false;
-	bool fits_128 = true;
-	bool got_const = false;
-	Oid type = InvalidOid;
-	int32 typmod = -1;
-	Oid coll = InvalidOid;
-	Datum datum = static_cast<Datum>(0);
-	bool isnull = false;
-	bool byval = true;
-};
-
-static FoldedPgConstCopy
-FoldAndCopyConstNodeInPgTry(::Node *pg_expr,
-							bool allow_scale_round,
-							bool allow_builtin_stable)
-{
-	FoldedPgConstCopy out{};
-	volatile bool eval_ok = false;
-	volatile bool fits_128 = true;
-	volatile bool got_const = false;
-	volatile Oid out_type = InvalidOid;
-	volatile int32 out_typmod = -1;
-	volatile Oid out_coll = InvalidOid;
-	volatile Datum out_datum = static_cast<Datum>(0);
-	volatile bool out_isnull = false;
-	volatile bool out_byval = true;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	MemoryContext volatile tmp_mcxt = nullptr;
-	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
-	ResourceOwner volatile tmp_resowner = nullptr;
-	ErrorData *volatile rethrow_edata = nullptr;
-	::Node *volatile raw_expr = pg_expr;
-	PG_TRY();
-	{
-		tmp_mcxt = AllocSetContextCreate(
-			saved_mcxt, "yaap_const_fold", ALLOCSET_SMALL_SIZES);
-		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_const_fold");
-		CurrentResourceOwner = tmp_resowner;
-		MemoryContextSwitchTo(tmp_mcxt);
-		bool local_fits = true;
-		::Node *folded = FoldAndVerifyConstNodeBottomUp(
-			raw_expr, allow_scale_round, allow_builtin_stable, local_fits);
-		fits_128 = local_fits;
-		if (local_fits && folded != nullptr && IsA(folded, Const))
-		{
-			const Const *con = reinterpret_cast<const Const *>(folded);
-			MemoryContextSwitchTo(saved_mcxt);
-			out_type = con->consttype;
-			out_typmod = con->consttypmod;
-			out_coll = con->constcollid;
-			out_isnull = con->constisnull;
-			out_byval = con->constbyval;
-			out_datum = (!con->constisnull && !con->constbyval)
-				? datumCopy(con->constvalue, con->constbyval, con->constlen)
-				: con->constvalue;
-			got_const = true;
-		}
-		MemoryContextSwitchTo(saved_mcxt);
-		CurrentResourceOwner = saved_resowner;
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-		ResourceOwnerDelete(tmp_resowner);
-		tmp_resowner = nullptr;
-		MemoryContextDelete(tmp_mcxt);
-		tmp_mcxt = nullptr;
-		eval_ok = true;
-	}
-	PG_CATCH();
-	{
-		const int errcode_val = geterrcode();
-		if (errcode_val == ERRCODE_QUERY_CANCELED ||
-			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
-			errcode_val == ERRCODE_OUT_OF_MEMORY)
-		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			rethrow_edata = CopyErrorData();
-		}
-		CurrentResourceOwner = saved_resowner;
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		if (tmp_resowner != nullptr)
-		{
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-		}
-		if (tmp_mcxt != nullptr)
-		{
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-		eval_ok = false;
-	}
-	PG_END_TRY();
-	if (rethrow_edata != nullptr)
-		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
-
-	out.eval_ok = eval_ok;
-	out.fits_128 = fits_128;
-	out.got_const = got_const;
-	out.type = out_type;
-	out.typmod = out_typmod;
-	out.coll = out_coll;
-	out.datum = out_datum;
-	out.isnull = out_isnull;
-	out.byval = out_byval;
-	return out;
-}
-
 static std::unique_ptr<yaap::Expression>
 TryFoldImmutableHostConstToExpr(::Node *pg_expr,
 								uint32_t func_oid,
@@ -2450,6 +2463,16 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (!pg_expr)
 		return nullptr;
 
+	struct PulledUpConstSubstGuard {
+		bool &flag;
+		bool prev;
+		explicit PulledUpConstSubstGuard(bool &f) : flag(f), prev(f) { f = true; }
+		~PulledUpConstSubstGuard() { flag = prev; }
+	};
+	if (!substituting_pulled_up_consts_)
+		pg_expr = SubstitutePulledUpConsts(pg_expr);
+	PulledUpConstSubstGuard subst_guard(substituting_pulled_up_consts_);
+
 	if (IsA(pg_expr, Var))
 	{
 		Var *var = reinterpret_cast<Var *>(pg_expr);
@@ -2465,7 +2488,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 			if (!owner)
 				throw yaap::UnsupportedQueryException("Correlated RTE_GROUP Var missing parent binder");
-			return owner->BindExpression(gexpr);
+			return owner->BindExpression(owner->SubstitutePulledUpConsts(gexpr));
 		}
 
 		if (var->varattno <= 0)
@@ -3046,6 +3069,40 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		InvokePgKernelCall([&]() { set_opfuncid(op); });
 		if (list_length(op->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported NullIfExpr arity");
+		{
+			int const_budget = 64;
+			if (PgNodeIsImmutableConstTree(
+					pg_expr, /*allow_builtin_stable=*/false, 0, &const_budget))
+			{
+				const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
+				const FoldedPgConstCopy folded_copy = FoldAndCopyConstNodeInPgTry(
+					pg_expr, allow_scale_round, /*allow_builtin_stable=*/false);
+				ScopedCopiedDatum datum_guard{
+					folded_copy.datum, !folded_copy.isnull && !folded_copy.byval};
+				if (!folded_copy.eval_ok)
+				{
+					throw yaap::UnsupportedQueryException(
+						"Immutable constant NullIfExpr raised plan-time evaluation error; delegating to PostgreSQL");
+				}
+				if (!folded_copy.fits_128)
+				{
+					throw yaap::UnsupportedQueryException(
+						"Constant NUMERIC NullIfExpr result exceeds 128-bit fixed-point capacity");
+				}
+				if (folded_copy.got_const)
+				{
+					std::vector<const ::Node *> subtree_nodes;
+					CollectImmutableConstTreeExprNodes(pg_expr, subtree_nodes);
+					verified_const_numeric_nodes_.insert(subtree_nodes.begin(), subtree_nodes.end());
+					return BindConstDatum(
+						static_cast<uint32_t>(folded_copy.type),
+						folded_copy.typmod,
+						static_cast<uint32_t>(folded_copy.coll),
+						static_cast<uintptr_t>(folded_copy.datum),
+						folded_copy.isnull);
+				}
+			}
+		}
 
 		::Node *raw_a = static_cast<::Node *>(list_nth(op->args, 0));
 		::Node *raw_b = static_cast<::Node *>(list_nth(op->args, 1));
@@ -4645,6 +4702,186 @@ QueryBinder::BindExpression(::Node *pg_expr)
 
 	throw yaap::UnsupportedQueryException(
 		std::string("Unsupported expression node tag: ") + std::to_string(nodeTag(pg_expr)));
+}
+
+void
+QueryBinder::PruneNullablePulledUpConsts()
+{
+	for (auto it = pulled_up_rte_consts_.begin(); it != pulled_up_rte_consts_.end(); )
+	{
+		if (IsNullableRtIndex(it->first.first))
+			it = pulled_up_rte_consts_.erase(it);
+		else
+			++it;
+	}
+}
+
+void
+QueryBinder::CollectPulledUpSubqueryConsts(int rtindex,
+										   ::Query *subq,
+										   const QueryBinder &child_binder)
+{
+	if (binding_setop_leaf_ || has_grouping_sets_ ||
+		rtindex <= 0 || subq == nullptr || IsNullableRtIndex(rtindex))
+		return;
+	if (subq->commandType != CMD_SELECT ||
+		subq->setOperations != nullptr ||
+		subq->hasAggs ||
+		subq->hasWindowFuncs ||
+		subq->hasTargetSRFs ||
+		subq->hasModifyingCTE ||
+		subq->hasForUpdate ||
+		subq->hasRowSecurity ||
+		subq->hasGroupRTE ||
+		subq->rowMarks != NIL ||
+		subq->groupClause != NIL ||
+		subq->groupingSets != NIL ||
+		subq->havingQual != nullptr ||
+		subq->windowClause != NIL ||
+		subq->distinctClause != NIL ||
+		subq->limitOffset != nullptr ||
+		subq->limitCount != nullptr ||
+		subq->cteList != NIL ||
+		subq->jointree == nullptr)
+	{
+		return;
+	}
+	if (subq->jointree->fromlist == NIL)
+	{
+		if (subq->jointree->quals != nullptr)
+			return;
+		const bool has_vol = InvokePgKernelCall([subq]() {
+			return contain_volatile_functions(reinterpret_cast<::Node *>(subq->targetList));
+		});
+		if (has_vol)
+			return;
+	}
+
+	const bool allow_scale_round = (pg_yaap_numeric_mode != YAAP_NUMERIC_STRICT);
+	ListCell *lc = nullptr;
+	foreach(lc, subq->targetList)
+	{
+		const auto *te = static_cast<const ::TargetEntry *>(lfirst(lc));
+		if (te == nullptr || te->resjunk || te->resno <= 0 || te->expr == nullptr)
+			continue;
+		::Node *expr = child_binder.SubstitutePulledUpConsts(
+			const_cast<::Node *>(reinterpret_cast<const ::Node *>(te->expr)));
+		int budget = 64;
+		if (!PgNodeIsImmutableConstTree(
+				expr, /*allow_builtin_stable=*/false, 0, &budget))
+		{
+			continue;
+		}
+		if (IsA(expr, Const))
+		{
+			::Const *copied = InvokePgKernelCall([expr]() {
+				return static_cast<::Const *>(copyObjectImpl(expr));
+			});
+			pulled_up_rte_consts_[{rtindex, static_cast<int>(te->resno)}] = copied;
+			continue;
+		}
+		const FoldedPgConstCopy folded = FoldAndCopyConstNodeInPgTry(
+			expr, allow_scale_round, /*allow_builtin_stable=*/false);
+		ScopedCopiedDatum datum_guard{folded.datum, !folded.isnull && !folded.byval};
+		if (!folded.eval_ok || !folded.fits_128 || !folded.got_const)
+			continue;
+		::Const *con = InvokePgKernelCall([&]() -> ::Const * {
+			int16 typlen = 0;
+			bool typbyval = false;
+			get_typlenbyval(folded.type, &typlen, &typbyval);
+			Datum d = (!folded.isnull && !typbyval)
+				? datumCopy(folded.datum, typbyval, typlen)
+				: folded.datum;
+			return makeConst(
+				folded.type, folded.typmod, folded.coll, typlen, d, folded.isnull, typbyval);
+		});
+		pulled_up_rte_consts_[{rtindex, static_cast<int>(te->resno)}] = con;
+	}
+}
+
+::Node *
+QueryBinder::SubstitutePulledUpConsts(::Node *pg_expr) const
+{
+	if (pg_expr == nullptr)
+		return nullptr;
+
+	bool any_consts = false;
+	for (const QueryBinder *cur = this; cur != nullptr; cur = cur->parent_)
+	{
+		if (!cur->pulled_up_rte_consts_.empty())
+		{
+			any_consts = true;
+			break;
+		}
+	}
+	if (!any_consts)
+		return pg_expr;
+
+	struct SubstCtx {
+		const QueryBinder *binder = nullptr;
+		const ::Const *
+		Lookup(const ::Var *v) const
+		{
+			if (v == nullptr || v->varattno <= 0 || !bms_is_empty(v->varnullingrels))
+				return nullptr;
+			const QueryBinder *owner = binder;
+			for (Index sup = 0; sup < v->varlevelsup; ++sup)
+			{
+				if (owner == nullptr)
+					return nullptr;
+				owner = owner->parent_;
+			}
+			if (owner == nullptr || owner->IsNullableRtIndex(v->varno))
+				return nullptr;
+			auto it = owner->pulled_up_rte_consts_.find({v->varno, static_cast<int>(v->varattno)});
+			return (it != owner->pulled_up_rte_consts_.end()) ? it->second : nullptr;
+		}
+		static bool
+		HasMatchWalker(::Node *node, void *context)
+		{
+			if (node == nullptr || IsA(node, Query))
+				return false;
+			const auto *ctx = static_cast<const SubstCtx *>(context);
+			if (IsA(node, Var))
+				return ctx->Lookup(reinterpret_cast<const ::Var *>(node)) != nullptr;
+			return expression_tree_walker(node, HasMatchWalker, context);
+		}
+		static ::Node *
+		Mutator(::Node *node, void *context)
+		{
+			if (node == nullptr || IsA(node, Query))
+				return node;
+			const auto *ctx = static_cast<const SubstCtx *>(context);
+			if (IsA(node, Var))
+			{
+				const auto *v = reinterpret_cast<const ::Var *>(node);
+				if (const ::Const *con = ctx->Lookup(v))
+				{
+					auto *copied = static_cast<::Const *>(copyObjectImpl(con));
+					if (v->vartype != copied->consttype ||
+						v->vartypmod != copied->consttypmod ||
+						v->varcollid != copied->constcollid)
+					{
+						return reinterpret_cast<::Node *>(makeRelabelType(
+							reinterpret_cast<::Expr *>(copied),
+							v->vartype,
+							v->vartypmod,
+							v->varcollid,
+							COERCE_IMPLICIT_CAST));
+					}
+					return reinterpret_cast<::Node *>(copied);
+				}
+				return node;
+			}
+			return expression_tree_mutator(node, Mutator, context);
+		}
+	} ctx{this};
+
+	return InvokePgKernelCall([&]() -> ::Node * {
+		if (!SubstCtx::HasMatchWalker(pg_expr, &ctx))
+			return pg_expr;
+		return SubstCtx::Mutator(pg_expr, &ctx);
+	});
 }
 
 }  // namespace yaap::postgres

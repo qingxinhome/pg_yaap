@@ -799,6 +799,8 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 	rtable_ = pg_query->rtable;
 	rteperminfos_ = pg_query->rteperminfos;
 	nullable_rtis_.clear();
+	pulled_up_rte_consts_.clear();
+	has_grouping_sets_ = (pg_query->groupingSets != NIL || pg_query->setOperations != nullptr);
 	std::vector<::CommonTableExpr *> current_cte_scope;
 	ListCell *cte_lc;
 	foreach(cte_lc, pg_query->cteList)

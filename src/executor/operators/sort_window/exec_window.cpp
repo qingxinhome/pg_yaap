@@ -1908,7 +1908,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 						if (cnt == 0)
 						{
 							avg_n = 1.0;
-							acc = v;
+							acc = (v == 0.0) ? 0.0 : v;
 							avg_sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
 						}
 						else
@@ -2170,7 +2170,7 @@ EvaluateWindowFuncOnRun(const TupleDataLayout *layout,
 					if (cnt == 0)
 					{
 						avg_n = 1.0;
-						acc_d = v;
+						acc_d = (v == 0.0) ? 0.0 : v;
 						avg_sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
 					}
 					else
@@ -4523,7 +4523,7 @@ ExecStreamingWindow::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, Operator
 								{
 									if (fs.cnt == 0)
 									{
-										fs.acc_d = v;
+										fs.acc_d = (v == 0.0) ? 0.0 : v;
 										fs.avg_sxx = (std::isnan(v) || std::isinf(v)) ? static_cast<double>(NAN) : 0.0;
 									}
 									else

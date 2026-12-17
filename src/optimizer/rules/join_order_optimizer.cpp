@@ -1007,7 +1007,8 @@ std::unique_ptr<LogicalOperator> JoinOrderOptimizer::Rewrite(std::unique_ptr<Log
             start_c = i;
         }
     }
-    if (!residual_filters.empty()) {
+    if (!residual_filters.empty() &&
+        component_plans[start_c]->estimated_cardinality > 1) {
         bool found_pair = false;
         double best_pair_prod = 0.0;
         for (size_t i = 0; i < n_comp; ++i) {

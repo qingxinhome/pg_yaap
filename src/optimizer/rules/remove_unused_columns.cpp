@@ -105,6 +105,90 @@ void CollectOrderBindings(const std::vector<OrderByNode> &orders, std::set<Bindi
     }
 }
 
+bool WindowClausesMayThrow(const LogicalWindow &window) {
+    auto is_safe_expr = [](const Expression *e) {
+        return core::IsGuaranteedNonThrowingExpr(
+            e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
+    };
+    for (const auto &p : window.partitions) {
+        if (!is_safe_expr(p.get())) {
+            return true;
+        }
+    }
+    for (const auto &o : window.orders) {
+        if (!is_safe_expr(o.expression.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WindowExprMayThrow(const WindowExprNode &we) {
+    auto is_safe_expr = [](const Expression *e) {
+        return core::IsGuaranteedNonThrowingExpr(
+            e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
+    };
+    const bool kind_safe =
+        we.kind == WindowFunctionKind::ROW_NUMBER ||
+        we.kind == WindowFunctionKind::RANK ||
+        we.kind == WindowFunctionKind::DENSE_RANK ||
+        we.kind == WindowFunctionKind::PERCENT_RANK ||
+        we.kind == WindowFunctionKind::CUME_DIST ||
+        we.kind == WindowFunctionKind::COUNT ||
+        we.kind == WindowFunctionKind::COUNT_STAR ||
+        we.kind == WindowFunctionKind::MIN ||
+        we.kind == WindowFunctionKind::MAX ||
+        we.kind == WindowFunctionKind::FIRST_VALUE ||
+        we.kind == WindowFunctionKind::LAST_VALUE ||
+        we.kind == WindowFunctionKind::LAG ||
+        we.kind == WindowFunctionKind::LEAD;
+    const bool has_range_offset =
+        (we.frame_mode == WindowFrameMode::RANGE) &&
+        (we.frame_start == WindowFrameBound::OFFSET_PRECEDING ||
+         we.frame_start == WindowFrameBound::OFFSET_FOLLOWING ||
+         we.frame_end == WindowFrameBound::OFFSET_PRECEDING ||
+         we.frame_end == WindowFrameBound::OFFSET_FOLLOWING);
+    if (!kind_safe || has_range_offset || !is_safe_expr(we.filter_expr.get())) {
+        return true;
+    }
+    for (const auto &a : we.args) {
+        if (!is_safe_expr(a.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ProjectionExprRefsThrowingWindow(const Expression *expr, const LogicalOperator *child) {
+    if (!expr || !child) {
+        return false;
+    }
+    const LogicalOperator *cur = child;
+    while (cur != nullptr &&
+           (cur->type == LogicalOperatorType::LOGICAL_FILTER ||
+            cur->type == LogicalOperatorType::LOGICAL_ORDER ||
+            cur->type == LogicalOperatorType::LOGICAL_LIMIT ||
+            cur->type == LogicalOperatorType::LOGICAL_DISTINCT) &&
+           cur->children.size() == 1 && cur->children[0]) {
+        cur = cur->children[0].get();
+    }
+    if (!cur || cur->type != LogicalOperatorType::LOGICAL_WINDOW) {
+        return false;
+    }
+    const auto &win = static_cast<const LogicalWindow &>(*cur);
+    std::set<BindingKey> refs;
+    CollectExpressionBindings(const_cast<Expression *>(expr), refs);
+    const bool clauses_may_throw = WindowClausesMayThrow(win);
+    for (const auto &rk : refs) {
+        if (rk.first == win.table_index.index && rk.second < win.window_exprs.size()) {
+            if (clauses_may_throw || WindowExprMayThrow(win.window_exprs[rk.second])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void CollectSubtreeExpressionBindings(const LogicalOperator *op, std::set<BindingKey> &out) {
     if (!op) {
         return;
@@ -332,7 +416,10 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                          !core::IsGuaranteedNonThrowingExpr(
                              projection.expressions[idx].get(),
                              /*allow_window_ref=*/true,
-                             /*allow_single_table_i16_sum_i64=*/false))) {
+                             /*allow_single_table_i16_sum_i64=*/false) ||
+                         ProjectionExprRefsThrowingWindow(
+                             projection.expressions[idx].get(),
+                             projection.children[0].get()))) {
                         CollectExpressionBindings(projection.expressions[idx].get(), child_required);
                     } else {
                         projection.expressions[idx] = std::make_unique<BoundConstantExpression>(
@@ -665,7 +752,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 };
                 switch (sub->type) {
                     case LogicalOperatorType::LOGICAL_DUMMY:
-                        return true;
+                        return false;
                     case LogicalOperatorType::LOGICAL_VALUES:
                         return static_cast<const LogicalValues *>(sub)->rows.empty();
                     case LogicalOperatorType::LOGICAL_LIMIT:
@@ -798,6 +885,23 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                             return false;
                         break;
                     }
+                    case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+                    case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+                    case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+                        const auto *j = static_cast<const LogicalComparisonJoin *>(sub);
+                        if (j->children.size() != 2) return false;
+                        if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
+                            j->join_type == JOIN_MARK || j->join_type == JOIN_SINGLE) {
+                            return self(self, j->children[0].get());
+                        }
+                        if (j->join_type == JOIN_RIGHT) {
+                            return self(self, j->children[1].get());
+                        }
+                        if (j->join_type == JOIN_FULL) {
+                            return self(self, j->children[0].get()) && self(self, j->children[1].get());
+                        }
+                        break;
+                    }
                     default:
                         break;
                 }
@@ -806,7 +910,7 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 }
                 return false;
             };
-            if (!all_outputs_required && !allow_unsafe_single_prune && op.children[0]) {
+            if (!all_outputs_required && op.children[0]) {
                 bool any_win_output_used = false;
                 for (size_t i = 0; i < window.window_exprs.size(); ++i) {
                     if (ContainsBinding(required, ColumnBinding{window.table_index, ProjectionIndex{i}})) {
@@ -816,48 +920,15 @@ void PruneRequiredColumns(std::unique_ptr<LogicalOperator> &op_ptr,
                 }
                 if (!any_win_output_used &&
                     !child_needs_window_pullup_barrier(child_needs_window_pullup_barrier, op.children[0].get())) {
-                    auto is_safe_expr = [](const Expression *e) {
-                        return core::IsGuaranteedNonThrowingExpr(
-                            e, /*allow_window_ref=*/true, /*allow_single_table_i16_sum_i64=*/false);
-                    };
-                    bool safe_to_drop = true;
-                    for (const auto &p : window.partitions) {
-                        if (!is_safe_expr(p.get())) { safe_to_drop = false; break; }
-                    }
-                    for (const auto &o : window.orders) {
-                        if (!is_safe_expr(o.expression.get())) { safe_to_drop = false; break; }
-                    }
+                    bool safe_to_drop = !WindowClausesMayThrow(window);
                     for (const auto &we : window.window_exprs) {
                         if (!safe_to_drop) break;
-                        const bool kind_safe =
-                            we.kind == WindowFunctionKind::ROW_NUMBER ||
-                            we.kind == WindowFunctionKind::RANK ||
-                            we.kind == WindowFunctionKind::DENSE_RANK ||
-                            we.kind == WindowFunctionKind::PERCENT_RANK ||
-                            we.kind == WindowFunctionKind::CUME_DIST ||
-                            we.kind == WindowFunctionKind::COUNT ||
-                            we.kind == WindowFunctionKind::COUNT_STAR ||
-                            we.kind == WindowFunctionKind::MIN ||
-                            we.kind == WindowFunctionKind::MAX ||
-                            we.kind == WindowFunctionKind::FIRST_VALUE ||
-                            we.kind == WindowFunctionKind::LAST_VALUE ||
-                            we.kind == WindowFunctionKind::LAG ||
-                            we.kind == WindowFunctionKind::LEAD;
-                        const bool has_range_offset =
-                            (we.frame_mode == WindowFrameMode::RANGE) &&
-                            (we.frame_start == WindowFrameBound::OFFSET_PRECEDING ||
-                             we.frame_start == WindowFrameBound::OFFSET_FOLLOWING ||
-                             we.frame_end == WindowFrameBound::OFFSET_PRECEDING ||
-                             we.frame_end == WindowFrameBound::OFFSET_FOLLOWING);
-                        if (!kind_safe || has_range_offset || !is_safe_expr(we.filter_expr.get())) {
+                        if (WindowExprMayThrow(we)) {
                             safe_to_drop = false;
                             break;
                         }
-                        for (const auto &a : we.args) {
-                            if (!is_safe_expr(a.get())) { safe_to_drop = false; break; }
-                        }
                     }
-                    if (safe_to_drop) {
+                    if (safe_to_drop || allow_unsafe_single_prune) {
                         auto kept_child = std::move(op.children[0]);
                         op_ptr = std::move(kept_child);
                         PruneRequiredColumns(op_ptr, required, false, allow_unsafe_single_prune);
@@ -941,7 +1012,10 @@ void CompactDeadProjectionColumns(LogicalOperator *op,
                          !core::IsGuaranteedNonThrowingExpr(
                              proj->expressions[idx].get(),
                              /*allow_window_ref=*/true,
-                             /*allow_single_table_i16_sum_i64=*/false));
+                             /*allow_single_table_i16_sum_i64=*/false) ||
+                         ProjectionExprRefsThrowingWindow(
+                             proj->expressions[idx].get(),
+                             proj->children.empty() ? nullptr : proj->children[0].get()));
                     if (is_ref || must_preserve) {
                         kept_indices.push_back(idx);
                     }
