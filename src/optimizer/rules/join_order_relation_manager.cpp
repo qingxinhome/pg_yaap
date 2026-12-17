@@ -26,6 +26,46 @@ bool IsOnetimeGateChild(const LogicalOperator* op) {
     return proj->output_names.size() == 1 && proj->output_names[0] == "__yaap_onetime_gate";
 }
 
+bool IsDummyRootedGateChild(const LogicalOperator* op) {
+    if (!op) {
+        return false;
+    }
+    if (IsOnetimeGateChild(op)) {
+        return true;
+    }
+    const LogicalOperator* cur = op;
+    while (cur != nullptr) {
+        switch (cur->type) {
+            case LogicalOperatorType::LOGICAL_DUMMY:
+                return true;
+            case LogicalOperatorType::LOGICAL_FILTER:
+            case LogicalOperatorType::LOGICAL_PROJECTION:
+                if (cur->children.size() != 1 || !cur->children[0]) {
+                    return false;
+                }
+                cur = cur->children[0].get();
+                continue;
+            case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+            case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+            case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+                const auto* j = static_cast<const LogicalComparisonJoin*>(cur);
+                if ((j->join_type == JOIN_SINGLE || j->join_type == JOIN_SEMI ||
+                     j->join_type == JOIN_ANTI || j->join_type == JOIN_MARK) &&
+                    cur->children.size() == 2 && cur->children[0]) {
+                    cur = cur->children[0].get();
+                    continue;
+                }
+                return false;
+            }
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 bool SubtreeMayThrowInCrossProduct(const LogicalOperator* op) {
     if (!op) {
         return false;
@@ -69,6 +109,8 @@ bool SubtreeMayThrowInCrossProduct(const LogicalOperator* op) {
     return false;
 }
 
+namespace {
+
 bool IsReorderableJoinNode(LogicalOperator* op) {
     if (!op) {
         return false;
@@ -81,8 +123,13 @@ bool IsReorderableJoinNode(LogicalOperator* op) {
             }
             const bool c0_empty = (op->children[0]->estimated_cardinality == 0);
             const bool c1_empty = (op->children[1]->estimated_cardinality == 0);
-            if ((c0_empty && SubtreeMayThrowInCrossProduct(op->children[1].get())) ||
-                (c1_empty && SubtreeMayThrowInCrossProduct(op->children[0].get()))) {
+            const bool c0_throws = SubtreeMayThrowInCrossProduct(op->children[0].get());
+            const bool c1_throws = SubtreeMayThrowInCrossProduct(op->children[1].get());
+            if ((IsDummyRootedGateChild(op->children[0].get()) && c0_throws) ||
+                (IsDummyRootedGateChild(op->children[1].get()) && c1_throws)) {
+                return false;
+            }
+            if ((c0_empty && c1_throws) || (c1_empty && c0_throws)) {
                 return false;
             }
         }

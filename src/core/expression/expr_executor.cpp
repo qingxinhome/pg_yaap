@@ -982,13 +982,127 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 						   uint16_t first_step,
 						   uint16_t n_steps)
 {
-	if (n_steps == 0 || batch.ActiveCount(ctx) == 0 || batch.arena == nullptr)
+	const uint16_t active_n = batch.ActiveCount(ctx);
+	if (n_steps == 0 || active_n == 0 || batch.arena == nullptr)
 		return;
 
 	const auto steps = program.StepsView();
 	const auto const_bytes = program.ConstBytesView();
 	if (static_cast<size_t>(first_step) + n_steps > steps.size())
 		throw CoreEvalError(CoreErrorCode::INTERNAL, "expression step range exceeds program tape");
+	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
+
+	/*
+	 * PostgreSQL evaluates expressions tuple-at-a-time: when a single expression
+	 * contains two or more potentially-throwing scalar calls (e.g.
+	 * `convert_from(convert_to(x, enc_a), enc_b)`), row 0's outer error must take
+	 * precedence over row r > 0's inner error.
+	 * - When any step is a HOST_ADAPTER call (or writes over an external input
+	 *   slot), slice 1 active row at a time upfront (host calls already execute
+	 *   per-row and never emit DICTIONARY vectors).
+	 * - For pure-native programs, keep full vectorized and dictionary-domain
+	 *   execution on the fast path, and replay 1 row at a time only if a
+	 *   CoreEvalError is actually thrown on a multi-row batch.
+	 */
+	bool need_native_error_order_replay = false;
+	auto run_sliced_per_row = [&]() {
+		if (batch.physical_count > kMaxChunkRows)
+			throw CoreEvalError(CoreErrorCode::INTERNAL,
+								"EvalBatch physical_count exceeds kMaxChunkRows");
+		EvalBatchArena &slice_arena = *batch.arena;
+		for (uint16_t idx = first_step; idx < end_step; ++idx)
+		{
+			slice_arena.ClearConstant(steps[idx].out.slot);
+			EnsureFlatSlotInitialized(slice_arena, steps[idx].out);
+		}
+		uint16_t rows[kMaxChunkRows];
+		const uint16_t n = CopyActiveRowsToSel(ctx, batch, rows);
+		SelectionCtxGuard slice_guard(ctx);
+		for (uint16_t i = 0; i < n; ++i)
+		{
+			ctx.active_rows_override = &rows[i];
+			ctx.active_count_override = 1;
+			ctx.partial_selection = true;
+			ExecuteRange(ctx, batch, program, first_step, n_steps);
+		}
+	};
+	if (active_n > 1 && ctx.active_count_override != 1)
+	{
+		uint16_t throwing_call_steps = 0;
+		uint16_t host_call_steps = 0;
+		bool clobbers_external_input = false;
+		uint16_t ext_in_slots[32];
+		uint16_t n_ext_in = 0;
+		uint16_t written_slots[32];
+		uint16_t n_written = 0;
+		auto slot_in_list = [](const uint16_t *arr, uint16_t len, uint16_t s) noexcept {
+			for (uint16_t k = 0; k < len; ++k)
+			{
+				if (arr[k] == s)
+					return true;
+			}
+			return false;
+		};
+		const auto fb = program.FuncBindingsView();
+		for (uint16_t idx = first_step; idx < end_step; ++idx)
+		{
+			const SerializedExprStep &st = steps[idx];
+			if (!clobbers_external_input)
+			{
+				for (uint8_t a = 0; a < st.n_args; ++a)
+				{
+					const uint16_t aslot = program.GetArg(st, a).slot;
+					if (!IsExprScratchSlot(aslot) &&
+						!slot_in_list(written_slots, n_written, aslot) &&
+						!slot_in_list(ext_in_slots, n_ext_in, aslot))
+					{
+						if (n_ext_in < 32)
+							ext_in_slots[n_ext_in++] = aslot;
+						else
+							clobbers_external_input = true;
+					}
+				}
+				const uint16_t oslot = st.out.slot;
+				if (!IsExprScratchSlot(oslot))
+				{
+					if (slot_in_list(ext_in_slots, n_ext_in, oslot))
+						clobbers_external_input = true;
+					else if (!slot_in_list(written_slots, n_written, oslot))
+					{
+						if (n_written < 32)
+							written_slots[n_written++] = oslot;
+						else
+							clobbers_external_input = true;
+					}
+				}
+			}
+			if (st.kind != StepKind::CALL_SCALAR)
+				continue;
+			if (st.func_binding_idx >= program.resolved_funcs.size())
+				break;
+			const ResolvedFuncTarget &tgt = program.resolved_funcs[st.func_binding_idx];
+			if (tgt.host_fn != nullptr)
+				++host_call_steps;
+			const bool may_throw =
+				(tgt.host_fn != nullptr) ||
+				(st.func_binding_idx < fb.size() &&
+				 fb[st.func_binding_idx].properties.can_throw_on_active_row);
+			if (may_throw)
+				++throwing_call_steps;
+		}
+		if (throwing_call_steps >= 2)
+		{
+			if (host_call_steps >= 1 || clobbers_external_input)
+			{
+				run_sliced_per_row();
+				return;
+			}
+			need_native_error_order_replay = true;
+		}
+	}
+
+	try
+	{
 
 	ctx.decimal_special_seen = decimal_special::Seen();
 	SelectionCtxGuard sel_guard(ctx);
@@ -1004,10 +1118,11 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 	auto active_frame = [&]() -> MaskFrame * {
 		return pool->Top(base_mask_depth);
 	};
+	const uint16_t range_final_out_slot = steps[end_step - 1].out.slot;
 	auto can_emit_const_slot = [&](uint16_t slot) noexcept -> bool {
 		if (ctx.active_rows_override == nullptr && !ctx.partial_selection)
 			return true;
-		if (!IsExprScratchSlot(slot))
+		if (!IsExprScratchSlot(slot) || slot == range_final_out_slot)
 			return false;
 		for (size_t fi = base_mask_depth; fi < pool->depth; ++fi)
 		{
@@ -1016,7 +1131,6 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 		}
 		return true;
 	};
-	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
 
 	/* Defense in depth for the per-vector property: once the query has a special
 	 * NUMERIC value, every DECIMAL step output starts as "may hold one" and the
@@ -1404,6 +1518,7 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				frame->out_slot = step.out.slot;
 				frame->taken_count = 0;
 
+				arena.ClearConstant(step.out.slot);
 				EnsureFlatSlotInitialized(arena, step.out);
 				EvalValidityMask *out_v = arena.EnsureValiditySlot(step.out.slot);
 				/* Every row starts out NULL; each commit merges what its branch may hold. */
@@ -1697,6 +1812,13 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 				break;
 			}
 		}
+	}
+	}
+	catch (const CoreEvalError &)
+	{
+		if (need_native_error_order_replay)
+			run_sliced_per_row();
+		throw;
 	}
 }
 

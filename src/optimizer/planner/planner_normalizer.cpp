@@ -1650,7 +1650,18 @@ void PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator>& pla
     }
 }
 
-using ConstMap = std::map<BindingKey, const BoundConstantExpression*>;
+struct PropagatedConst {
+    const BoundConstantExpression* expr = nullptr;
+    bool force_runtime_derived = false;
+};
+
+using ConstMap = std::map<BindingKey, PropagatedConst>;
+
+void MarkPropagatedConstsRuntimeDerived(ConstMap& cmap) {
+    for (auto& kv : cmap) {
+        kv.second.force_runtime_derived = true;
+    }
+}
 
 void RewriteExprWithConstMap(std::unique_ptr<Expression>& expr_ptr, const ConstMap& cmap, bool& changed) {
     if (!expr_ptr || cmap.empty()) return;
@@ -1659,10 +1670,14 @@ void RewriteExprWithConstMap(std::unique_ptr<Expression>& expr_ptr, const ConstM
         case ExpressionType::BOUND_COLUMN_REF: {
             const auto* cr = static_cast<const BoundColumnRefExpression*>(e);
             auto it = cmap.find({cr->binding.table_index.index, cr->binding.column_index.index});
-            if (it != cmap.end() && it->second != nullptr &&
-                it->second->return_type.ExactEquals(cr->return_type)) {
-                auto cloned = it->second->Copy();
+            if (it != cmap.end() && it->second.expr != nullptr &&
+                it->second.expr->return_type.ExactEquals(cr->return_type)) {
+                auto cloned = it->second.expr->Clone();
                 if (cloned) {
+                    if (it->second.force_runtime_derived) {
+                        cloned->runtime_derived = true;
+                        cloned->from_not_null_test = false;
+                    }
                     expr_ptr = std::move(cloned);
                     changed = true;
                 }
@@ -1709,8 +1724,8 @@ bool IsRewritableConstColRef(const Expression* e, const ConstMap& cmap) {
     if (!e || e->type != ExpressionType::BOUND_COLUMN_REF) return false;
     const auto* cr = static_cast<const BoundColumnRefExpression*>(e);
     auto it = cmap.find({cr->binding.table_index.index, cr->binding.column_index.index});
-    return it != cmap.end() && it->second != nullptr &&
-           it->second->return_type.ExactEquals(cr->return_type);
+    return it != cmap.end() && it->second.expr != nullptr &&
+           it->second.expr->return_type.ExactEquals(cr->return_type);
 }
 
 bool IsPureConstantOrderExpr(const Expression* e) {
@@ -1738,7 +1753,7 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op,
                     proj->expressions[idx]->type == ExpressionType::BOUND_CONSTANT) {
                     const auto* c = static_cast<const BoundConstantExpression*>(proj->expressions[idx].get());
                     if (!IsParamConst(c) && c->return_type.IsValid()) {
-                        out[{proj->table_index.index, idx}] = c;
+                        out[{proj->table_index.index, idx}] = PropagatedConst{c, false};
                     }
                 }
             }
@@ -1794,6 +1809,7 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op,
                     RewriteExprWithConstMap(e, m, changed);
                 }
             }
+            MarkPropagatedConstsRuntimeDerived(m);
             return m;
         }
         case LogicalOperatorType::LOGICAL_WINDOW: {
@@ -1807,6 +1823,7 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op,
                 for (auto& a : w.args) RewriteExprWithConstMap(a, m, changed);
                 RewriteExprWithConstMap(w.filter_expr, m, changed);
             }
+            MarkPropagatedConstsRuntimeDerived(m);
             return m;
         }
         case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -1817,6 +1834,11 @@ ConstMap PropagateNonNullableProjectionConstants(LogicalOperator* op,
                 : ConstMap{};
             RewriteExprWithConstMap(lim->limit_count, m, changed);
             RewriteExprWithConstMap(lim->limit_offset, m, changed);
+            /* Subquery pull-up barriers (LIMIT / WINDOW / DISTINCT) remain
+             * unpulled SubqueryScans in PostgreSQL, so constants propagated
+             * above them fold as runtime-derived filters rather than plan-time
+             * contradictions that discard throwing child projections. */
+            MarkPropagatedConstsRuntimeDerived(m);
             return m;
         }
         case LogicalOperatorType::LOGICAL_EXPAND_ROWS: {

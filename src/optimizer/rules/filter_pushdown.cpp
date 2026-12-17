@@ -184,7 +184,7 @@ bool IsExpressionStaticallyFalse(const Expression* expr) {
     }
     if (expr->type == ExpressionType::BOUND_CONSTANT) {
         const auto* c = static_cast<const BoundConstantExpression*>(expr);
-        if (IsParamConstant(c)) {
+        if (IsParamConstant(c) || (c->runtime_derived && !c->from_not_null_test)) {
             return false;
         }
         if (c->IsNull()) {
@@ -597,6 +597,7 @@ bool SubtreeIsStaticallyEmpty(const LogicalOperator* op) {
 }
 
 bool SubtreeIsPullUpEmpty(const LogicalOperator* op);
+bool SubtreeIsPlanTimePullUpEmpty(const LogicalOperator* op);
 
 bool ExprContainsNoExecAcl(const Expression* e) noexcept {
     if (!e) {
@@ -657,6 +658,12 @@ bool ExprContainsNoExecAcl(const Expression* e) noexcept {
     }
 }
 
+std::unique_ptr<BoundConstantExpression> MakeFalseConstant(bool from_runtime_contradiction = false) {
+    auto c = std::make_unique<BoundConstantExpression>(core::Value::Boolean(false));
+    c->from_runtime_contradiction = from_runtime_contradiction;
+    return c;
+}
+
 bool ExprListHasConstFalseOrNull(const std::vector<std::unique_ptr<Expression>>& exprs) noexcept {
     for (const auto& e : exprs) {
         if (!e || e->type != ExpressionType::BOUND_CONSTANT) continue;
@@ -664,9 +671,27 @@ bool ExprListHasConstFalseOrNull(const std::vector<std::unique_ptr<Expression>>&
         /* Match PostgreSQL 18's restriction_is_always_false: top-level plan-time
          * FALSE/NULL and top-level NullTest (Var IS NULL / NOT (Var IS NOT NULL))
          * on a NOT NULL column turn the relation into a dummy One-Time Filter: false
-         * (pruning sibling quals), whereas CASE-folded runtime_derived FALSE keeps
-         * sibling quals so ExecutorStart enforces function ACLs. */
+         * (pruning sibling quals), whereas CASE-folded runtime_derived FALSE or
+         * runtime self-comparison contradictions (col > col) do not become
+         * plan-time dummy paths in PostgreSQL. */
+        if (c->from_runtime_contradiction) continue;
         if (c->runtime_derived && !c->from_not_null_test) continue;
+        if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0) continue;
+        if (c->IsNull()) return true;
+        if (c->return_type.id == core::LogicalTypeId::BOOLEAN &&
+            ((c->val.HasInt64() && c->val.GetInt64() == 0) ||
+             c->Text() == "false" || c->Text() == "FALSE" || c->Text() == "f" || c->Text() == "0")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ExprListHasPlanTimeConstFalseOrNull(const std::vector<std::unique_ptr<Expression>>& exprs) noexcept {
+    for (const auto& e : exprs) {
+        if (!e || e->type != ExpressionType::BOUND_CONSTANT) continue;
+        const auto* c = static_cast<const BoundConstantExpression*>(e.get());
+        if (c->runtime_derived || c->from_runtime_contradiction) continue;
         if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0) continue;
         if (c->IsNull()) return true;
         if (c->return_type.id == core::LogicalTypeId::BOOLEAN &&
@@ -685,32 +710,45 @@ bool ExprListHasNoExecAcl(const std::vector<std::unique_ptr<Expression>>& exprs)
     return false;
 }
 
-void ForceSubtreeScansEmpty(LogicalOperator* op, bool preserve_limit_barrier = false) {
+bool IsSubplanGuaranteedNonThrowing(const LogicalOperator* op);
+bool IsDummyRootedGateSubtree(const LogicalOperator* op);
+
+void ForceSubtreeScansEmpty(LogicalOperator* op,
+                            bool preserve_limit_barrier = false,
+                            bool clear_onetime_gates = false,
+                            bool from_runtime_contradiction = false) {
     if (!op) {
         return;
     }
-    if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-        const auto* proj = static_cast<const LogicalProjection*>(op);
-        if (proj->preserve_throwing_expressions &&
-            proj->output_names.size() == 1 &&
-            proj->output_names[0] == "__yaap_onetime_gate") {
+    if (!clear_onetime_gates) {
+        if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+            const auto* proj = static_cast<const LogicalProjection*>(op);
+            if (proj->preserve_throwing_expressions &&
+                proj->output_names.size() == 1 &&
+                proj->output_names[0] == "__yaap_onetime_gate") {
+                return;
+            }
+        }
+        if (IsDummyRootedGateSubtree(op) && !IsSubplanGuaranteedNonThrowing(op)) {
             return;
         }
     }
     op->estimated_cardinality = 0;
     if (op->type == LogicalOperatorType::LOGICAL_GET) {
         auto* get = static_cast<LogicalGet*>(op);
+        const bool keep_plan_false = ExprListHasConstFalseOrNull(get->filters);
         get->filters.clear();
         get->filters.push_back(
-            std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+            MakeFalseConstant(from_runtime_contradiction && !keep_plan_false));
         return;
     }
     if (op->type == LogicalOperatorType::LOGICAL_FILTER &&
-        (!preserve_limit_barrier || SubtreeIsPullUpEmpty(op))) {
+        (clear_onetime_gates || !preserve_limit_barrier || SubtreeIsPullUpEmpty(op))) {
         auto* filter = static_cast<LogicalFilter*>(op);
+        const bool keep_plan_false = ExprListHasConstFalseOrNull(filter->expressions);
         filter->expressions.clear();
         filter->expressions.push_back(
-            std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+            MakeFalseConstant(from_runtime_contradiction && !keep_plan_false));
     }
     if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
         auto* agg = static_cast<LogicalAggregate*>(op);
@@ -719,13 +757,16 @@ void ForceSubtreeScansEmpty(LogicalOperator* op, bool preserve_limit_barrier = f
              * empty its input subtree without zeroing the aggregate's output. */
             op->estimated_cardinality = 1;
             if (!op->children.empty()) {
-                ForceSubtreeScansEmpty(op->children[0].get(), preserve_limit_barrier);
+                ForceSubtreeScansEmpty(
+                    op->children[0].get(), preserve_limit_barrier,
+                    clear_onetime_gates, from_runtime_contradiction);
             }
             return;
         }
     }
     for (auto& ch : op->children) {
-        ForceSubtreeScansEmpty(ch.get(), preserve_limit_barrier);
+        ForceSubtreeScansEmpty(ch.get(), preserve_limit_barrier,
+                               clear_onetime_gates, from_runtime_contradiction);
     }
 }
 
@@ -947,6 +988,205 @@ bool SubtreeIsPullUpEmpty(const LogicalOperator* op) {
     }
 }
 
+bool SubtreeIsPlanTimePullUpEmpty(const LogicalOperator* op) {
+    if (!op) {
+        return false;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_WINDOW:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            return false;
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            const auto* f = static_cast<const LogicalFilter*>(op);
+            if (ExprListHasConstFalseOrNull(f->expressions)) {
+                return true;
+            }
+            return !f->children.empty() && SubtreeIsPlanTimePullUpEmpty(f->children[0].get());
+        }
+        case LogicalOperatorType::LOGICAL_GET:
+            return ExprListHasConstFalseOrNull(static_cast<const LogicalGet*>(op)->filters);
+        case LogicalOperatorType::LOGICAL_VALUES:
+            return static_cast<const LogicalValues*>(op)->rows.empty();
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+        case LogicalOperatorType::LOGICAL_ORDER:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            return !op->children.empty() && SubtreeIsPlanTimePullUpEmpty(op->children[0].get());
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            return op->children.size() == 2 &&
+                   (SubtreeIsPlanTimePullUpEmpty(op->children[0].get()) ||
+                    SubtreeIsPlanTimePullUpEmpty(op->children[1].get()));
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (j->children.size() != 2) {
+                return false;
+            }
+            if (j->join_type == JOIN_INNER && ExprListHasConstFalseOrNull(j->conditions)) {
+                return true;
+            }
+            const bool l_empty = SubtreeIsPlanTimePullUpEmpty(j->children[0].get());
+            const bool r_empty = SubtreeIsPlanTimePullUpEmpty(j->children[1].get());
+            if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI) {
+                return l_empty || r_empty;
+            }
+            if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
+                j->join_type == JOIN_MARK || j->join_type == JOIN_SINGLE) {
+                return l_empty;
+            }
+            if (j->join_type == JOIN_RIGHT) {
+                return r_empty;
+            }
+            if (j->join_type == JOIN_FULL) {
+                return l_empty && r_empty;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+bool SubtreeBlocksSubqueryPullup(const LogicalOperator* sub) noexcept {
+    while (sub != nullptr) {
+        switch (sub->type) {
+            case LogicalOperatorType::LOGICAL_LIMIT:
+            case LogicalOperatorType::LOGICAL_WINDOW:
+            case LogicalOperatorType::LOGICAL_DISTINCT:
+            case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+            case LogicalOperatorType::LOGICAL_SET_OPERATION:
+            case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+            case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+            case LogicalOperatorType::LOGICAL_VALUES:
+            case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+                return true;
+            case LogicalOperatorType::LOGICAL_PROJECTION:
+            case LogicalOperatorType::LOGICAL_FILTER:
+            case LogicalOperatorType::LOGICAL_ORDER:
+                if (sub->children.size() == 1 && sub->children[0] != nullptr) {
+                    sub = sub->children[0].get();
+                    continue;
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+bool IsBoundedPureScalarFilterExpr(const Expression* expr, size_t& budget) noexcept {
+    if (!expr || budget == 0) {
+        return false;
+    }
+    --budget;
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF:
+        case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
+        case ExpressionType::BOUND_PARAM:
+            return true;
+        case ExpressionType::BOUND_CAST:
+            return IsBoundedPureScalarFilterExpr(
+                static_cast<const BoundCastExpression*>(expr)->child.get(), budget);
+        case ExpressionType::BOUND_CONJUNCTION: {
+            for (const auto& ch : static_cast<const BoundConjunctionExpression*>(expr)->children) {
+                if (!IsBoundedPureScalarFilterExpr(ch.get(), budget)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : c->case_checks) {
+                if (!IsBoundedPureScalarFilterExpr(chk.when_expr.get(), budget) ||
+                    !IsBoundedPureScalarFilterExpr(chk.then_expr.get(), budget)) {
+                    return false;
+                }
+            }
+            return !c->else_expr || IsBoundedPureScalarFilterExpr(c->else_expr.get(), budget);
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->winref != 0 || fn->filter_expr != nullptr) {
+                return false;
+            }
+            for (const auto& ch : fn->children) {
+                if (!IsBoundedPureScalarFilterExpr(ch.get(), budget)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool CanRewritePulledUpSingleOrConstFilter(
+    const Expression* expr,
+    const std::map<std::pair<size_t, size_t>, Expression*>& replacements,
+    size_t& budget) noexcept {
+    if (!expr || budget == 0) {
+        return false;
+    }
+    --budget;
+    switch (expr->type) {
+        case ExpressionType::BOUND_COLUMN_REF: {
+            const auto* col = static_cast<const BoundColumnRefExpression*>(expr);
+            auto it = replacements.find(
+                {col->binding.table_index.index, col->binding.column_index.index});
+            if (it == replacements.end()) {
+                return true;
+            }
+            size_t rep_budget = 64;
+            return IsBoundedPureScalarFilterExpr(it->second, rep_budget);
+        }
+        case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_SQL_VALUE:
+        case ExpressionType::BOUND_PARAM:
+            return true;
+        case ExpressionType::BOUND_CAST:
+            return CanRewritePulledUpSingleOrConstFilter(
+                static_cast<const BoundCastExpression*>(expr)->child.get(), replacements, budget);
+        case ExpressionType::BOUND_CONJUNCTION: {
+            for (const auto& ch : static_cast<const BoundConjunctionExpression*>(expr)->children) {
+                if (!CanRewritePulledUpSingleOrConstFilter(ch.get(), replacements, budget)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : c->case_checks) {
+                if (!CanRewritePulledUpSingleOrConstFilter(chk.when_expr.get(), replacements, budget) ||
+                    !CanRewritePulledUpSingleOrConstFilter(chk.then_expr.get(), replacements, budget)) {
+                    return false;
+                }
+            }
+            return !c->else_expr ||
+                   CanRewritePulledUpSingleOrConstFilter(c->else_expr.get(), replacements, budget);
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->winref != 0 || fn->filter_expr != nullptr) {
+                return false;
+            }
+            for (const auto& ch : fn->children) {
+                if (!CanRewritePulledUpSingleOrConstFilter(ch.get(), replacements, budget)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
 bool IsDummyRootedGateSubtree(const LogicalOperator* op) {
     if (!op) {
         return false;
@@ -1086,14 +1326,17 @@ size_t FindMaxTableIndexInPlan(const LogicalOperator* op) {
     return best;
 }
 
-void ForceSubtreeScansEmptyIfSafe(LogicalOperator* op) {
+void ForceSubtreeScansEmptyIfSafe(LogicalOperator* op,
+                                  bool from_runtime_contradiction = false) {
     if (!op) {
         return;
     }
     if (SubtreeIsPullUpEmpty(op)) {
-        ForceSubtreeScansEmpty(op, /*preserve_limit_barrier=*/false);
+        ForceSubtreeScansEmpty(op, /*preserve_limit_barrier=*/false,
+                               /*clear_onetime_gates=*/false, from_runtime_contradiction);
     } else if (IsSubplanGuaranteedNonThrowing(op)) {
-        ForceSubtreeScansEmpty(op, /*preserve_limit_barrier=*/true);
+        ForceSubtreeScansEmpty(op, /*preserve_limit_barrier=*/true,
+                               /*clear_onetime_gates=*/false, from_runtime_contradiction);
     }
 }
 
@@ -1807,9 +2050,45 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoProjection(std::unique_
 
     auto projection_plan = std::move(filter_plan->children[0]);
     auto* projection = static_cast<LogicalProjection*>(projection_plan.get());
-    if (projection->children.size() != 1 || !projection->children[0]) {
+    if (projection->children.size() != 1 || !projection->children[0] ||
+        (projection->preserve_throwing_expressions &&
+         projection->output_names.size() == 1 &&
+         projection->output_names[0] == "__yaap_onetime_gate")) {
         return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));
     }
+
+    auto has_any_delim_get = [](auto&& self, const LogicalOperator* op) -> bool {
+        if (!op) return false;
+        if (op->type == LogicalOperatorType::LOGICAL_DELIM_GET) return true;
+        for (const auto& ch : op->children) {
+            if (self(self, ch.get())) return true;
+        }
+        return false;
+    };
+    auto is_uncorr_single_link = [&](const LogicalOperator* op) -> bool {
+        if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+            op->children.size() != 2 || !op->children[0] || !op->children[1]) {
+            return false;
+        }
+        const auto* sj = static_cast<const LogicalComparisonJoin*>(op);
+        return sj->join_type == JOIN_SINGLE &&
+               !sj->dependent &&
+               !sj->has_mark_index &&
+               sj->conditions.empty() &&
+               !has_any_delim_get(has_any_delim_get, sj->children[1].get());
+    };
+    std::set<size_t> chain_single_tables;
+    const LogicalOperator* cursor = projection->children[0].get();
+    bool has_single_chain = false;
+    while (is_uncorr_single_link(cursor)) {
+        has_single_chain = true;
+        CollectOutputTables(cursor->children[1].get(), chain_single_tables);
+        cursor = cursor->children[0].get();
+    }
+    const bool can_extract_pulled_up_gate =
+        cursor != nullptr &&
+        !IsDummyRootedGateSubtree(cursor) &&
+        !SubtreeBlocksSubqueryPullup(cursor);
 
     std::map<std::pair<size_t, size_t>, Expression*> replacements;
     for (size_t i = 0; i < projection->expressions.size(); ++i) {
@@ -1818,20 +2097,75 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoProjection(std::unique_
 
     std::vector<std::unique_ptr<Expression>> keep_filters;
     std::vector<std::unique_ptr<Expression>> push_filters;
+    std::vector<std::unique_ptr<Expression>> zero_table_gate_filters;
     for (auto& expression : filter->expressions) {
         if (CanRewriteProjectionFilter(expression.get(), replacements)) {
             auto rewritten = CloneExpressionWithExpressionReplacements(expression.get(), replacements);
             if (!IsExpressionStaticallyTrue(rewritten.get())) {
                 push_filters.push_back(std::move(rewritten));
             }
-        } else {
-            keep_filters.push_back(std::move(expression));
+            continue;
         }
+        size_t filter_budget = 64;
+        if (can_extract_pulled_up_gate &&
+            CanRewritePulledUpSingleOrConstFilter(expression.get(), replacements, filter_budget)) {
+            auto rewritten = CloneExpressionWithExpressionReplacements(expression.get(), replacements);
+            FoldConstantNullExpr(rewritten, /*in_filter_truth_context=*/true);
+            std::set<size_t> refs;
+            CollectReferencedTables(rewritten.get(), refs);
+            if (IsSubset(refs, chain_single_tables)) {
+                if (!IsExpressionStaticallyTrue(rewritten.get())) {
+                    if (has_single_chain) {
+                        push_filters.push_back(std::move(rewritten));
+                    } else {
+                        zero_table_gate_filters.push_back(std::move(rewritten));
+                    }
+                }
+                continue;
+            }
+        }
+        keep_filters.push_back(std::move(expression));
     }
 
     if (!push_filters.empty()) {
         projection->children[0] = Rewrite(MakeFilterNode(std::move(projection->children[0]), std::move(push_filters)));
         projection_plan->estimated_cardinality = projection->children[0]->estimated_cardinality;
+    }
+
+    if (!zero_table_gate_filters.empty()) {
+        bool zero_gate_safe = true;
+        for (const auto& zf : zero_table_gate_filters) {
+            if (ExprMayThrow(zf.get())) {
+                zero_gate_safe = false;
+                break;
+            }
+        }
+        const bool plan_pullup_empty =
+            SubtreeIsPlanTimePullUpEmpty(projection->children[0].get()) &&
+            IsSubplanGuaranteedNonThrowing(projection->children[0].get());
+        if (plan_pullup_empty ||
+            (zero_gate_safe &&
+             SubtreeIsPullUpEmpty(projection->children[0].get()) &&
+             IsSubplanGuaranteedNonThrowing(projection->children[0].get()))) {
+            ForceSubtreeScansEmpty(
+                projection->children[0].get(),
+                /*preserve_limit_barrier=*/false,
+                /*clear_onetime_gates=*/plan_pullup_empty,
+                /*from_runtime_contradiction=*/!plan_pullup_empty);
+            projection_plan->estimated_cardinality = 0;
+        } else {
+            std::unique_ptr<LogicalOperator> gate_plan =
+                std::make_unique<LogicalDummyScan>(AllocTableIndex());
+            gate_plan->estimated_cardinality = 1;
+            gate_plan = Rewrite(MakeFilterNode(std::move(gate_plan), std::move(zero_table_gate_filters)));
+            auto cp = std::make_unique<LogicalCrossProduct>();
+            cp->estimated_cardinality =
+                (gate_plan->estimated_cardinality == 0) ? 0 : projection->children[0]->estimated_cardinality;
+            cp->children.push_back(std::move(projection->children[0]));
+            cp->children.push_back(std::move(gate_plan));
+            projection_plan->estimated_cardinality = cp->estimated_cardinality;
+            projection->children[0] = std::move(cp);
+        }
     }
 
     if (keep_filters.empty()) {
@@ -2005,13 +2339,34 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 
     auto* filter = static_cast<LogicalFilter*>(plan.get());
     SplitConjunctions(filter->expressions);
+
+    if (plan->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+        plan->children[0]->children.size() == 1 &&
+        plan->children[0]->children[0] &&
+        !ExprListHasConstFalseOrNull(filter->expressions)) {
+        return PushIntoProjection(std::move(plan));
+    }
+
     if (HasContradictoryConjuncts(filter->expressions)) {
-        ForceSubtreeScansEmpty(plan->children[0].get());
-        if (ExprListHasConstFalseOrNull(filter->expressions) ||
-            !ExprListHasNoExecAcl(filter->expressions)) {
+        const bool has_plan_false = ExprListHasPlanTimeConstFalseOrNull(filter->expressions);
+        const bool has_const_false = has_plan_false || ExprListHasConstFalseOrNull(filter->expressions);
+        if (has_const_false) {
+            ForceSubtreeScansEmpty(
+                plan->children[0].get(),
+                /*preserve_limit_barrier=*/false,
+                /*clear_onetime_gates=*/has_plan_false,
+                /*from_runtime_contradiction=*/false);
+        } else {
+            ForceSubtreeScansEmptyIfSafe(
+                plan->children[0].get(),
+                /*from_runtime_contradiction=*/true);
+        }
+        if (has_const_false ||
+            (!ExprListHasNoExecAcl(filter->expressions) &&
+             IsSubplanGuaranteedNonThrowing(plan->children[0].get()))) {
             filter->expressions.clear();
             filter->expressions.push_back(
-                std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+                MakeFalseConstant(/*from_runtime_contradiction=*/!has_const_false));
         }
         plan->estimated_cardinality = 0;
         return plan;
@@ -2036,12 +2391,323 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
         child->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
         auto join_plan = std::move(child);
         auto* join = static_cast<LogicalComparisonJoin*>(join_plan.get());
-        auto push_policy = GetJoinConditionPushPolicy(*join_plan);
 
         std::set<size_t> left_tables;
         std::set<size_t> right_tables;
         CollectOutputTables(join->children[0].get(), left_tables);
         CollectOutputTables(join->children[1].get(), right_tables);
+
+        /*
+         * Outer-join null-rejection reduction (matching PostgreSQL's
+         * reduce_outer_joins): if any top-level WHERE predicate cannot evaluate
+         * to TRUE when all columns of the nullable side are NULL, NULL-extended
+         * rows are guaranteed to be rejected and the outer join reduces to an
+         * inner (or one-sided outer) join.
+         */
+        if (join_plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+            !join->dependent &&
+            (join->join_type == JOIN_LEFT ||
+             join->join_type == JOIN_RIGHT ||
+             join->join_type == JOIN_FULL)) {
+            enum class NullEvalState : uint8_t {
+                ALWAYS_NULL,
+                ALWAYS_FALSE,
+                NEVER_TRUE,
+                ALWAYS_TRUE,
+                ALWAYS_NON_NULL,
+                UNKNOWN,
+            };
+            auto is_never_true = [](NullEvalState s) noexcept {
+                return s == NullEvalState::ALWAYS_NULL ||
+                       s == NullEvalState::ALWAYS_FALSE ||
+                       s == NullEvalState::NEVER_TRUE;
+            };
+            auto is_always_non_null = [](NullEvalState s) noexcept {
+                return s == NullEvalState::ALWAYS_TRUE ||
+                       s == NullEvalState::ALWAYS_FALSE ||
+                       s == NullEvalState::ALWAYS_NON_NULL;
+            };
+            auto eval_under_nulls = [&](auto&& self,
+                                        const Expression* e,
+                                        const std::set<size_t>& null_tbls) -> NullEvalState {
+                if (!e) {
+                    return NullEvalState::UNKNOWN;
+                }
+                switch (e->type) {
+                    case ExpressionType::BOUND_COLUMN_REF: {
+                        const auto* cr = static_cast<const BoundColumnRefExpression*>(e);
+                        return null_tbls.count(cr->binding.table_index.index) > 0
+                            ? NullEvalState::ALWAYS_NULL
+                            : NullEvalState::UNKNOWN;
+                    }
+                    case ExpressionType::BOUND_CONSTANT: {
+                        const auto* c = static_cast<const BoundConstantExpression*>(e);
+                        if (IsParamConstant(c)) {
+                            return NullEvalState::UNKNOWN;
+                        }
+                        if (c->IsNull()) {
+                            return NullEvalState::ALWAYS_NULL;
+                        }
+                        if (c->return_type.id == core::LogicalTypeId::BOOLEAN) {
+                            bool bval = false;
+                            if (c->val.HasInt64()) {
+                                bval = (c->val.GetInt64() != 0);
+                                return bval ? NullEvalState::ALWAYS_TRUE : NullEvalState::ALWAYS_FALSE;
+                            }
+                            const std::string& t = c->Text();
+                            if (t == "true" || t == "TRUE" || t == "t" || t == "1") {
+                                return NullEvalState::ALWAYS_TRUE;
+                            }
+                            if (t == "false" || t == "FALSE" || t == "f" || t == "0") {
+                                return NullEvalState::ALWAYS_FALSE;
+                            }
+                        }
+                        return NullEvalState::ALWAYS_NON_NULL;
+                    }
+                    case ExpressionType::BOUND_CAST: {
+                        const auto* cast = static_cast<const BoundCastExpression*>(e);
+                        const NullEvalState cs = self(self, cast->child.get(), null_tbls);
+                        if (cs == NullEvalState::ALWAYS_NULL && !cast->try_cast && cast->return_type.IsValid()) {
+                            return NullEvalState::ALWAYS_NULL;
+                        }
+                        return NullEvalState::UNKNOWN;
+                    }
+                    case ExpressionType::BOUND_CONJUNCTION: {
+                        const auto* conj = static_cast<const BoundConjunctionExpression*>(e);
+                        if (conj->conjunction_kind == ConjunctionKind::NOT) {
+                            if (conj->children.size() != 1) {
+                                return NullEvalState::UNKNOWN;
+                            }
+                            const NullEvalState cs = self(self, conj->children[0].get(), null_tbls);
+                            if (cs == NullEvalState::ALWAYS_NULL) return NullEvalState::ALWAYS_NULL;
+                            if (cs == NullEvalState::ALWAYS_FALSE) return NullEvalState::ALWAYS_TRUE;
+                            if (cs == NullEvalState::ALWAYS_TRUE) return NullEvalState::ALWAYS_FALSE;
+                            return NullEvalState::UNKNOWN;
+                        }
+                        if (conj->conjunction_kind == ConjunctionKind::AND) {
+                            bool saw_null = false;
+                            bool saw_never_true = false;
+                            bool saw_unknown = false;
+                            for (const auto& ch : conj->children) {
+                                const NullEvalState cs = self(self, ch.get(), null_tbls);
+                                if (cs == NullEvalState::ALWAYS_FALSE) return NullEvalState::ALWAYS_FALSE;
+                                if (cs == NullEvalState::ALWAYS_NULL) saw_null = true;
+                                else if (cs == NullEvalState::NEVER_TRUE) saw_never_true = true;
+                                else if (cs == NullEvalState::UNKNOWN) saw_unknown = true;
+                            }
+                            if (saw_null && !saw_never_true && !saw_unknown) {
+                                return NullEvalState::ALWAYS_NULL;
+                            }
+                            if (saw_null || saw_never_true) {
+                                return NullEvalState::NEVER_TRUE;
+                            }
+                            return saw_unknown ? NullEvalState::UNKNOWN : NullEvalState::ALWAYS_TRUE;
+                        }
+                        if (conj->conjunction_kind == ConjunctionKind::OR && !conj->children.empty()) {
+                            bool all_false = true;
+                            bool all_null = true;
+                            bool all_never_true = true;
+                            for (const auto& ch : conj->children) {
+                                const NullEvalState cs = self(self, ch.get(), null_tbls);
+                                if (cs == NullEvalState::ALWAYS_TRUE) return NullEvalState::ALWAYS_TRUE;
+                                if (cs != NullEvalState::ALWAYS_FALSE) all_false = false;
+                                if (cs != NullEvalState::ALWAYS_NULL) all_null = false;
+                                if (!is_never_true(cs)) all_never_true = false;
+                            }
+                            if (all_false) return NullEvalState::ALWAYS_FALSE;
+                            if (all_null) return NullEvalState::ALWAYS_NULL;
+                            if (all_never_true) return NullEvalState::NEVER_TRUE;
+                        }
+                        return NullEvalState::UNKNOWN;
+                    }
+                    case ExpressionType::BOUND_CASE: {
+                        const auto* cs = static_cast<const BoundCaseExpression*>(e);
+                        bool any_branch_possible = false;
+                        bool all_possible_null = true;
+                        bool all_possible_never_true = true;
+                        for (const auto& chk : cs->case_checks) {
+                            const NullEvalState ws = self(self, chk.when_expr.get(), null_tbls);
+                            if (is_never_true(ws)) {
+                                continue;
+                            }
+                            const NullEvalState ts = self(self, chk.then_expr.get(), null_tbls);
+                            if (ws == NullEvalState::ALWAYS_TRUE) {
+                                if (!any_branch_possible) {
+                                    return ts;
+                                }
+                                if (ts != NullEvalState::ALWAYS_NULL) all_possible_null = false;
+                                if (!is_never_true(ts)) all_possible_never_true = false;
+                                if (all_possible_null) return NullEvalState::ALWAYS_NULL;
+                                if (all_possible_never_true) return NullEvalState::NEVER_TRUE;
+                                return NullEvalState::UNKNOWN;
+                            }
+                            any_branch_possible = true;
+                            if (ts != NullEvalState::ALWAYS_NULL) all_possible_null = false;
+                            if (!is_never_true(ts)) all_possible_never_true = false;
+                        }
+                        const NullEvalState es = cs->else_expr
+                            ? self(self, cs->else_expr.get(), null_tbls)
+                            : NullEvalState::ALWAYS_NULL;
+                        if (!any_branch_possible) {
+                            return es;
+                        }
+                        if (es != NullEvalState::ALWAYS_NULL) all_possible_null = false;
+                        if (!is_never_true(es)) all_possible_never_true = false;
+                        if (all_possible_null) return NullEvalState::ALWAYS_NULL;
+                        if (all_possible_never_true) return NullEvalState::NEVER_TRUE;
+                        return NullEvalState::UNKNOWN;
+                    }
+                    case ExpressionType::BOUND_FUNCTION: {
+                        const auto* fn = static_cast<const BoundFunctionExpression*>(e);
+                        if (fn->winref != 0 || fn->filter_expr != nullptr) {
+                            return NullEvalState::UNKNOWN;
+                        }
+                        std::string lname = fn->function_name;
+                        std::transform(lname.begin(), lname.end(), lname.begin(),
+                                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                        if (fn->children.size() == 1) {
+                            const NullEvalState a0 = self(self, fn->children[0].get(), null_tbls);
+                            if (lname == "is_null" || lname == "is_unknown") {
+                                if (a0 == NullEvalState::ALWAYS_NULL) return NullEvalState::ALWAYS_TRUE;
+                                if (is_always_non_null(a0))
+                                    return NullEvalState::ALWAYS_FALSE;
+                                return NullEvalState::UNKNOWN;
+                            }
+                            if (lname == "is_not_null" || lname == "is_not_unknown") {
+                                if (a0 == NullEvalState::ALWAYS_NULL) return NullEvalState::ALWAYS_FALSE;
+                                if (is_always_non_null(a0))
+                                    return NullEvalState::ALWAYS_TRUE;
+                                return NullEvalState::UNKNOWN;
+                            }
+                            if (lname == "is_true") {
+                                if (a0 == NullEvalState::ALWAYS_TRUE) return NullEvalState::ALWAYS_TRUE;
+                                if (is_never_true(a0)) return NullEvalState::ALWAYS_FALSE;
+                                return NullEvalState::UNKNOWN;
+                            }
+                            if (lname == "is_not_true") {
+                                if (a0 == NullEvalState::ALWAYS_TRUE) return NullEvalState::ALWAYS_FALSE;
+                                if (is_never_true(a0)) return NullEvalState::ALWAYS_TRUE;
+                                return NullEvalState::UNKNOWN;
+                            }
+                            if (lname == "is_false") {
+                                if (a0 == NullEvalState::ALWAYS_FALSE) return NullEvalState::ALWAYS_TRUE;
+                                if (a0 == NullEvalState::ALWAYS_NULL || a0 == NullEvalState::ALWAYS_TRUE)
+                                    return NullEvalState::ALWAYS_FALSE;
+                                return NullEvalState::UNKNOWN;
+                            }
+                            if (lname == "is_not_false") {
+                                if (a0 == NullEvalState::ALWAYS_FALSE) return NullEvalState::ALWAYS_FALSE;
+                                if (a0 == NullEvalState::ALWAYS_NULL || a0 == NullEvalState::ALWAYS_TRUE)
+                                    return NullEvalState::ALWAYS_TRUE;
+                                return NullEvalState::UNKNOWN;
+                            }
+                            if (lname == "bool_not" || lname == "not" ||
+                                (fn->bound_fn.IsValid() &&
+                                 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
+                                 fn->bound_fn.native_kernel_id == core::NativeKernelId::kBoolNot)) {
+                                if (a0 == NullEvalState::ALWAYS_NULL) return NullEvalState::ALWAYS_NULL;
+                                if (a0 == NullEvalState::ALWAYS_FALSE) return NullEvalState::ALWAYS_TRUE;
+                                if (a0 == NullEvalState::ALWAYS_TRUE) return NullEvalState::ALWAYS_FALSE;
+                                return NullEvalState::UNKNOWN;
+                            }
+                        }
+                        if (lname == "coalesce" ||
+                            (fn->bound_fn.IsValid() &&
+                             fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
+                             fn->bound_fn.native_kernel_id == core::NativeKernelId::kCoalesce)) {
+                            bool all_null = true;
+                            bool all_never_true = true;
+                            for (const auto& ch : fn->children) {
+                                const NullEvalState cs = self(self, ch.get(), null_tbls);
+                                if (cs == NullEvalState::ALWAYS_NULL) continue;
+                                if (all_null && is_always_non_null(cs)) {
+                                    return cs;
+                                }
+                                all_null = false;
+                                if (!is_never_true(cs)) all_never_true = false;
+                            }
+                            if (all_null) return NullEvalState::ALWAYS_NULL;
+                            if (all_never_true) return NullEvalState::NEVER_TRUE;
+                            return NullEvalState::UNKNOWN;
+                        }
+                        const bool is_non_strict_special =
+                            lname == "is_distinct_from" ||
+                            lname == "is_not_distinct_from" ||
+                            lname == "nullif";
+                        const bool is_strict =
+                            !is_non_strict_special &&
+                            (lname == "=" || lname == "<>" || lname == "!=" ||
+                             lname == "<" || lname == "<=" || lname == ">" || lname == ">=" ||
+                             (fn->bound_fn.IsValid() &&
+                              fn->bound_fn.properties.default_null_behavior &&
+                              !(fn->bound_fn.provider == core::FunctionProviderKind::NATIVE &&
+                                fn->bound_fn.native_kernel_id == core::NativeKernelId::kInConstSet)));
+                        if (is_strict) {
+                            for (const auto& ch : fn->children) {
+                                if (self(self, ch.get(), null_tbls) == NullEvalState::ALWAYS_NULL) {
+                                    return NullEvalState::ALWAYS_NULL;
+                                }
+                            }
+                        }
+                        return NullEvalState::UNKNOWN;
+                    }
+                    default:
+                        return NullEvalState::UNKNOWN;
+                }
+            };
+            auto filters_reject_nulls = [&](const std::set<size_t>& null_tbls) -> bool {
+                if (null_tbls.empty()) {
+                    return false;
+                }
+                for (const auto& f : filter->expressions) {
+                    if (is_never_true(eval_under_nulls(eval_under_nulls, f.get(), null_tbls))) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (join->join_type == JOIN_LEFT) {
+                if (filters_reject_nulls(right_tables)) {
+                    join->join_type = JOIN_INNER;
+                    join_plan = PushJoinConditionFilters(*this, std::move(join_plan));
+                    if (join_plan->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+                        plan->children[0] = std::move(join_plan);
+                        return PushIntoCrossProduct(std::move(plan));
+                    }
+                    join = static_cast<LogicalComparisonJoin*>(join_plan.get());
+                }
+            } else if (join->join_type == JOIN_RIGHT) {
+                if (filters_reject_nulls(left_tables)) {
+                    join->join_type = JOIN_INNER;
+                    join_plan = PushJoinConditionFilters(*this, std::move(join_plan));
+                    if (join_plan->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+                        plan->children[0] = std::move(join_plan);
+                        return PushIntoCrossProduct(std::move(plan));
+                    }
+                    join = static_cast<LogicalComparisonJoin*>(join_plan.get());
+                }
+            } else if (join->join_type == JOIN_FULL) {
+                const bool rej_right = filters_reject_nulls(right_tables);
+                const bool rej_left = filters_reject_nulls(left_tables);
+                if (rej_right && rej_left) {
+                    join->join_type = JOIN_INNER;
+                } else if (rej_right) {
+                    join->join_type = JOIN_LEFT;
+                } else if (rej_left) {
+                    join->join_type = JOIN_RIGHT;
+                }
+                if (rej_right || rej_left) {
+                    join_plan = PushJoinConditionFilters(*this, std::move(join_plan));
+                    if (join_plan->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+                        plan->children[0] = std::move(join_plan);
+                        return PushIntoCrossProduct(std::move(plan));
+                    }
+                    join = static_cast<LogicalComparisonJoin*>(join_plan.get());
+                }
+            }
+        }
+
+        auto push_policy = GetJoinConditionPushPolicy(*join_plan);
 
         std::vector<std::unique_ptr<Expression>> keep_filters;
         std::vector<std::unique_ptr<Expression>> left_filters;
@@ -2078,25 +2744,16 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
         reject_throwing_setop_filters(left_filters);
         reject_throwing_setop_filters(right_filters);
         if (join->join_type == JOIN_SINGLE && !left_filters.empty() && !keep_filters.empty()) {
-            bool has_non_throwing_keep = false;
-            for (const auto& kf : keep_filters) {
-                if (!ExprMayThrow(kf.get())) {
-                    has_non_throwing_keep = true;
-                    break;
+            std::vector<std::unique_ptr<Expression>> safe_left;
+            safe_left.reserve(left_filters.size());
+            for (auto& lf : left_filters) {
+                if (ExprMayThrow(lf.get())) {
+                    keep_filters.push_back(std::move(lf));
+                } else {
+                    safe_left.push_back(std::move(lf));
                 }
             }
-            if (has_non_throwing_keep) {
-                std::vector<std::unique_ptr<Expression>> safe_left;
-                safe_left.reserve(left_filters.size());
-                for (auto& lf : left_filters) {
-                    if (ExprMayThrow(lf.get())) {
-                        keep_filters.push_back(std::move(lf));
-                    } else {
-                        safe_left.push_back(std::move(lf));
-                    }
-                }
-                left_filters = std::move(safe_left);
-            }
+            left_filters = std::move(safe_left);
         }
 
         const bool can_push_where_left =
@@ -2220,7 +2877,13 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 			/* Extract predicates referencing ONLY uncorrelated scalar subqueries
 			 * (or 0-table pseudoconstants) into an explicit 1-row LogicalDummyScan
 			 * gate so they evaluate once before scanning the base relation,
-			 * matching PostgreSQL's One-Time Filter over InitPlans. */
+			 * matching PostgreSQL's One-Time Filter over InitPlans.  When
+			 * `inner_op` sits behind a subquery pull-up barrier (such as LIMIT),
+			 * true bind-time One-Time Filters were already placed into
+			 * `__yaap_onetime_gate`; predicates whose column refs were only
+			 * folded away later remained per-row SubqueryScan Filters in
+			 * PostgreSQL, so never hoist throwing predicates ahead of `inner_op`. */
+			const bool inner_blocks_pullup = SubtreeBlocksSubqueryPullup(inner_op);
 			if (inner_op && !IsDummyRootedGateSubtree(inner_op)) {
 				std::vector<std::unique_ptr<Expression>> single_only_filters;
 				std::vector<std::unique_ptr<Expression>> non_single_filters;
@@ -2228,7 +2891,9 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 				for (auto& f : keep_filters) {
 					std::set<size_t> refs;
 					CollectReferencedTables(f.get(), refs);
-					if (IsSubset(refs, chain_single_tables)) {
+					const bool allow_hoist =
+						!inner_blocks_pullup || (chain_all_safe && !ExprMayThrow(f.get()));
+					if (allow_hoist && IsSubset(refs, chain_single_tables)) {
 						needed_single_tables.insert(refs.begin(), refs.end());
 						single_only_filters.push_back(std::move(f));
 					} else {
@@ -2335,11 +3000,22 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 						? std::move(join_plan)
 						: Rewrite(MakeFilterNode(std::move(join_plan), std::move(non_single_filters)));
 
+					const bool plan_pullup_empty = SubtreeIsPlanTimePullUpEmpty(base_plan.get());
 					if (SubtreeIsPullUpEmpty(base_plan.get()) &&
 						IsSubplanGuaranteedNonThrowing(base_plan.get())) {
-						ForceSubtreeScansEmpty(base_plan.get());
-						ForceSubtreeScansEmpty(gate_plan.get());
-						gate_plan->estimated_cardinality = 0;
+						ForceSubtreeScansEmpty(
+							base_plan.get(),
+							/*preserve_limit_barrier=*/false,
+							/*clear_onetime_gates=*/plan_pullup_empty,
+							/*from_runtime_contradiction=*/!plan_pullup_empty);
+						if (plan_pullup_empty || IsSubplanGuaranteedNonThrowing(gate_plan.get())) {
+							ForceSubtreeScansEmpty(
+								gate_plan.get(),
+								/*preserve_limit_barrier=*/false,
+								/*clear_onetime_gates=*/plan_pullup_empty,
+								/*from_runtime_contradiction=*/!plan_pullup_empty);
+							gate_plan->estimated_cardinality = 0;
+						}
 					}
 
 					auto cp = std::make_unique<LogicalCrossProduct>();
@@ -2928,7 +3604,7 @@ void PropagateEmptySubtreesIfSafe(LogicalOperator* op) {
     auto is_pullup_empty_vs_dummy_gate = [](const LogicalOperator* empty_side,
                                             const LogicalOperator* gate_side) {
         return empty_side && gate_side &&
-               SubtreeIsPullUpEmpty(empty_side) &&
+               SubtreeIsPlanTimePullUpEmpty(empty_side) &&
                IsSubplanGuaranteedNonThrowing(empty_side) &&
                IsDummyRootedGateSubtree(gate_side);
     };
@@ -2940,13 +3616,18 @@ void PropagateEmptySubtreesIfSafe(LogicalOperator* op) {
             is_pullup_empty_vs_dummy_gate(op->children[0].get(), op->children[1].get()) ||
             is_pullup_empty_vs_dummy_gate(op->children[1].get(), op->children[0].get());
         if (c0_auth_empty || c1_auth_empty || pullup_kills_gate) {
-            ForceSubtreeScansEmpty(op->children[0].get());
-            ForceSubtreeScansEmpty(op->children[1].get());
+            ForceSubtreeScansEmpty(op->children[0].get(), /*preserve_limit_barrier=*/false,
+                                   /*clear_onetime_gates=*/pullup_kills_gate);
+            ForceSubtreeScansEmpty(op->children[1].get(), /*preserve_limit_barrier=*/false,
+                                   /*clear_onetime_gates=*/pullup_kills_gate);
             op->estimated_cardinality = 0;
         } else if (SubtreeIsStaticallyEmpty(op->children[0].get()) ||
                    SubtreeIsStaticallyEmpty(op->children[1].get())) {
-            ForceSubtreeScansEmptyIfSafe(op->children[0].get());
-            ForceSubtreeScansEmptyIfSafe(op->children[1].get());
+            const bool plan_empty =
+                SubtreeIsPlanTimePullUpEmpty(op->children[0].get()) ||
+                SubtreeIsPlanTimePullUpEmpty(op->children[1].get());
+            ForceSubtreeScansEmptyIfSafe(op->children[0].get(), !plan_empty);
+            ForceSubtreeScansEmptyIfSafe(op->children[1].get(), !plan_empty);
             op->estimated_cardinality = 0;
         }
     } else if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||

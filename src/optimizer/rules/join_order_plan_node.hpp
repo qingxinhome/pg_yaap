@@ -26,5 +26,8 @@ public:
     size_t cardinality = 0;
 };
 
+class LogicalOperator;
+bool SubtreeMayThrowInCrossProduct(const LogicalOperator* op);
+
 } // namespace yaap
 

@@ -171,6 +171,7 @@ public:
 	core::Value val;
 	bool runtime_derived = false;
 	bool from_not_null_test = false;
+	bool from_runtime_contradiction = false;
 
 	explicit BoundConstantExpression(core::Value value)
 		: Expression(ExpressionType::BOUND_CONSTANT, value.type()),
@@ -190,6 +191,7 @@ public:
 		auto copy = std::make_unique<BoundConstantExpression>(val);
 		copy->runtime_derived = runtime_derived;
 		copy->from_not_null_test = from_not_null_test;
+		copy->from_runtime_contradiction = from_runtime_contradiction;
 		return copy;
 	}
 

@@ -893,6 +893,144 @@ ContainsPgSubLinkOnlyWalker(::Node *node, void *context)
 	return expression_tree_walker(node, ContainsPgSubLinkOnlyWalker, context);
 }
 
+inline bool
+IsPlanTimeNullBoundExpr(const yaap::Expression *e) noexcept
+{
+	while (e != nullptr && e->type == yaap::ExpressionType::BOUND_CAST)
+	{
+		const auto *cast = static_cast<const yaap::BoundCastExpression *>(e);
+		if (cast->try_cast)
+			return false;
+		if (cast->bound_fn.IsValid() &&
+			(cast->bound_fn.properties.env_deps & yaap::core::kFuncEnvDepNoExecAcl) != 0)
+			return false;
+		e = cast->child.get();
+	}
+	if (e == nullptr || e->type != yaap::ExpressionType::BOUND_CONSTANT)
+		return false;
+	const auto *c = static_cast<const yaap::BoundConstantExpression *>(e);
+	return c->IsNull() && !c->runtime_derived;
+}
+
+bool
+IsPgNodeGuaranteedPlanTimeNullRaw(const ::Node *n, int depth = 0)
+{
+	if (n == nullptr || depth > 24)
+		return false;
+	if (IsA(n, Const))
+		return reinterpret_cast<const Const *>(n)->constisnull;
+	if (IsA(n, RelabelType))
+		return IsPgNodeGuaranteedPlanTimeNullRaw(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const RelabelType *>(n)->arg),
+			depth + 1);
+	if (IsA(n, CollateExpr))
+		return IsPgNodeGuaranteedPlanTimeNullRaw(
+			reinterpret_cast<const ::Node *>(reinterpret_cast<const CollateExpr *>(n)->arg),
+			depth + 1);
+	if (IsA(n, CoerceViaIO))
+	{
+		const auto *cio = reinterpret_cast<const CoerceViaIO *>(n);
+		return !contain_volatile_functions(const_cast<::Node *>(n)) &&
+			   IsPgNodeGuaranteedPlanTimeNullRaw(
+				   reinterpret_cast<const ::Node *>(cio->arg), depth + 1);
+	}
+	if (IsA(n, CoerceToDomain))
+	{
+		const auto *ctd = reinterpret_cast<const CoerceToDomain *>(n);
+		return !DomainHasConstraints(ctd->resulttype) &&
+			   IsPgNodeGuaranteedPlanTimeNullRaw(
+				   reinterpret_cast<const ::Node *>(ctd->arg), depth + 1);
+	}
+	if (IsA(n, NullIfExpr))
+	{
+		const auto *ni = reinterpret_cast<const NullIfExpr *>(n);
+		if (list_length(ni->args) != 2)
+			return false;
+		Oid fid = ni->opfuncid;
+		if (!OidIsValid(fid))
+			fid = get_opcode(ni->opno);
+		if (OidIsValid(fid) && func_volatile(fid) == PROVOLATILE_VOLATILE)
+			return false;
+		if (contain_volatile_functions(reinterpret_cast<::Node *>(ni->args)))
+			return false;
+		return IsPgNodeGuaranteedPlanTimeNullRaw(
+			static_cast<const ::Node *>(linitial(ni->args)), depth + 1);
+	}
+	if (IsA(n, CoalesceExpr))
+	{
+		const auto *ce = reinterpret_cast<const CoalesceExpr *>(n);
+		if (ce->args == NIL)
+			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, ce->args)
+		{
+			if (!IsPgNodeGuaranteedPlanTimeNullRaw(
+					static_cast<const ::Node *>(lfirst(lc)), depth + 1))
+				return false;
+		}
+		return true;
+	}
+	if (IsA(n, FuncExpr))
+	{
+		const auto *fe = reinterpret_cast<const FuncExpr *>(n);
+		if (fe->funcretset || !OidIsValid(fe->funcid) ||
+			!func_strict(fe->funcid) || func_volatile(fe->funcid) == PROVOLATILE_VOLATILE)
+			return false;
+		if (contain_volatile_functions(reinterpret_cast<::Node *>(fe->args)))
+			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, fe->args)
+		{
+			const ::Node *a = static_cast<const ::Node *>(lfirst(lc));
+			if (a != nullptr && IsA(a, NamedArgExpr))
+				a = reinterpret_cast<const ::Node *>(reinterpret_cast<const NamedArgExpr *>(a)->arg);
+			if (IsPgNodeGuaranteedPlanTimeNullRaw(a, depth + 1))
+				return true;
+		}
+		return false;
+	}
+	if (IsA(n, OpExpr))
+	{
+		const auto *oe = reinterpret_cast<const OpExpr *>(n);
+		if (oe->opretset)
+			return false;
+		Oid fid = oe->opfuncid;
+		if (!OidIsValid(fid))
+			fid = get_opcode(oe->opno);
+		if (!OidIsValid(fid) || !func_strict(fid) || func_volatile(fid) == PROVOLATILE_VOLATILE)
+			return false;
+		if (contain_volatile_functions(reinterpret_cast<::Node *>(oe->args)))
+			return false;
+		const ListCell *lc = nullptr;
+		foreach(lc, oe->args)
+		{
+			if (IsPgNodeGuaranteedPlanTimeNullRaw(
+					static_cast<const ::Node *>(lfirst(lc)), depth + 1))
+				return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+inline bool
+PgArgListHasVolatile(const ::List *args)
+{
+	if (args == nullptr)
+		return false;
+	const ListCell *lc = nullptr;
+	foreach(lc, args)
+	{
+		::Node *an = static_cast<::Node *>(lfirst(lc));
+		if (an != nullptr &&
+			InvokePgKernelCall([an]() { return contain_volatile_functions(an); }))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 bool
 TryEvalStaticPgBool3Val(const ::Node *n,
 						bool &out_is_null,
@@ -1473,6 +1611,8 @@ CastOrAdoptType(std::unique_ptr<yaap::Expression> expr,
 			static_cast<yaap::BoundConstantExpression *>(expr.get())->val.SetType(target);
 		return expr;
 	}
+	if (IsPlanTimeNullBoundExpr(expr.get()))
+		return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(target));
 	if (expr->return_type.id == target.id &&
 		expr->return_type.scale == target.scale &&
 		expr->return_type.StoragePhysicalType() == target.StoragePhysicalType() &&
@@ -2523,14 +2663,71 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			}
 		}
 
-		std::vector<std::unique_ptr<yaap::Expression>> translated_args;
+		const bool fn_strict_nonvol = InvokePgKernelCall([fid = func->funcid]() {
+			return func_strict(fid) && func_volatile(fid) != PROVOLATILE_VOLATILE;
+		});
+		const int n_eff_args = list_length(effective_args);
+		std::vector<::Node *> raw_fn_args;
+		std::vector<bool> fn_arg_has_sublink;
+		raw_fn_args.reserve(static_cast<size_t>(std::max(0, n_eff_args)));
+		fn_arg_has_sublink.reserve(static_cast<size_t>(std::max(0, n_eff_args)));
+		bool saw_plan_null_arg = false;
 		ListCell *lc;
 		foreach(lc, effective_args)
 		{
-			auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
-			if (!ch)
+			::Node *an = static_cast<::Node *>(lfirst(lc));
+			raw_fn_args.push_back(an);
+			if (fn_strict_nonvol && !saw_plan_null_arg && an != nullptr &&
+				InvokePgKernelCall([an]() { return IsPgNodeGuaranteedPlanTimeNullRaw(an); }))
+			{
+				saw_plan_null_arg = true;
+			}
+			const bool has_sl = fn_strict_nonvol && an != nullptr &&
+				InvokePgKernelCall([an]() { return ContainsPgSubLinkOnlyWalker(an, nullptr); });
+			fn_arg_has_sublink.push_back(has_sl);
+		}
+		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
+		{
+			FunctionBinder::NoteHostAdapterBound();
+			const LogicalType ret_lt = TypeBinder::BindType(
+				static_cast<uint32_t>(func->funcresulttype),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(func->funccollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+		}
+		std::vector<std::unique_ptr<yaap::Expression>> arg_slots(raw_fn_args.size());
+		for (size_t i = 0; i < raw_fn_args.size(); ++i)
+		{
+			if (fn_arg_has_sublink[i])
+				continue;
+			arg_slots[i] = BindExpression(raw_fn_args[i]);
+			if (!arg_slots[i])
 				throw yaap::UnsupportedQueryException("Failed to bind FuncExpr argument");
-			translated_args.push_back(std::move(ch));
+			if (IsPlanTimeNullBoundExpr(arg_slots[i].get()))
+				saw_plan_null_arg = true;
+		}
+		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
+		{
+			FunctionBinder::NoteHostAdapterBound();
+			const LogicalType ret_lt = TypeBinder::BindType(
+				static_cast<uint32_t>(func->funcresulttype),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(func->funccollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+		}
+		std::vector<std::unique_ptr<yaap::Expression>> translated_args;
+		translated_args.reserve(raw_fn_args.size());
+		for (size_t i = 0; i < raw_fn_args.size(); ++i)
+		{
+			if (!arg_slots[i])
+			{
+				arg_slots[i] = BindExpression(raw_fn_args[i]);
+				if (!arg_slots[i])
+					throw yaap::UnsupportedQueryException("Failed to bind FuncExpr argument");
+			}
+			translated_args.push_back(std::move(arg_slots[i]));
 		}
 
 		auto bound_func_expr = FunctionBinder::BindFuncExpr(
@@ -2578,14 +2775,71 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		InvokePgKernelCall([&]() { set_opfuncid(op); });
 
 		const std::string op_name = LookupOpNameStr(op->opno);
-		std::vector<std::unique_ptr<yaap::Expression>> args;
+		const bool op_strict_nonvol = InvokePgKernelCall([fid = op->opfuncid]() {
+			return OidIsValid(fid) && func_strict(fid) && func_volatile(fid) != PROVOLATILE_VOLATILE;
+		});
+		const int n_op_args = list_length(op->args);
+		std::vector<::Node *> raw_op_args;
+		std::vector<bool> op_arg_has_sublink;
+		raw_op_args.reserve(static_cast<size_t>(std::max(0, n_op_args)));
+		op_arg_has_sublink.reserve(static_cast<size_t>(std::max(0, n_op_args)));
+		bool saw_op_plan_null = false;
 		ListCell *lc;
 		foreach(lc, op->args)
 		{
-			auto ch = BindExpression(static_cast<::Node *>(lfirst(lc)));
-			if (!ch)
+			::Node *an = static_cast<::Node *>(lfirst(lc));
+			raw_op_args.push_back(an);
+			if (op_strict_nonvol && !saw_op_plan_null && an != nullptr &&
+				InvokePgKernelCall([an]() { return IsPgNodeGuaranteedPlanTimeNullRaw(an); }))
+			{
+				saw_op_plan_null = true;
+			}
+			const bool has_sl = op_strict_nonvol && an != nullptr &&
+				InvokePgKernelCall([an]() { return ContainsPgSubLinkOnlyWalker(an, nullptr); });
+			op_arg_has_sublink.push_back(has_sl);
+		}
+		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
+		{
+			FunctionBinder::NoteHostAdapterBound();
+			const LogicalType ret_lt = TypeBinder::BindType(
+				static_cast<uint32_t>(op->opresulttype),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(op->opcollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+		}
+		std::vector<std::unique_ptr<yaap::Expression>> op_slots(raw_op_args.size());
+		for (size_t i = 0; i < raw_op_args.size(); ++i)
+		{
+			if (op_arg_has_sublink[i])
+				continue;
+			op_slots[i] = BindExpression(raw_op_args[i]);
+			if (!op_slots[i])
 				throw yaap::UnsupportedQueryException("Failed to bind OpExpr argument");
-			args.push_back(std::move(ch));
+			if (IsPlanTimeNullBoundExpr(op_slots[i].get()))
+				saw_op_plan_null = true;
+		}
+		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
+		{
+			FunctionBinder::NoteHostAdapterBound();
+			const LogicalType ret_lt = TypeBinder::BindType(
+				static_cast<uint32_t>(op->opresulttype),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(op->opcollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+		}
+		std::vector<std::unique_ptr<yaap::Expression>> args;
+		args.reserve(raw_op_args.size());
+		for (size_t i = 0; i < raw_op_args.size(); ++i)
+		{
+			if (!op_slots[i])
+			{
+				op_slots[i] = BindExpression(raw_op_args[i]);
+				if (!op_slots[i])
+					throw yaap::UnsupportedQueryException("Failed to bind OpExpr argument");
+			}
+			args.push_back(std::move(op_slots[i]));
 		}
 
 		/* Fold constant date +/- interval and date +/- int expressions cleanly at bind time */
@@ -2793,17 +3047,46 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (list_length(op->args) != 2)
 			throw yaap::UnsupportedQueryException("Unsupported NullIfExpr arity");
 
-		auto a = BindExpression(static_cast<::Node *>(list_nth(op->args, 0)));
-		auto b = BindExpression(static_cast<::Node *>(list_nth(op->args, 1)));
-		if (!a || !b)
-			throw yaap::UnsupportedQueryException("Failed to bind NullIfExpr operands");
-
+		::Node *raw_a = static_cast<::Node *>(list_nth(op->args, 0));
+		::Node *raw_b = static_cast<::Node *>(list_nth(op->args, 1));
 		LogicalType ret_lt = TypeBinder::BindType(
 			static_cast<uint32_t>(SafeExprType(pg_expr)),
 			SafeExprTypmod(pg_expr),
 			static_cast<uint32_t>(SafeExprCollation(pg_expr)),
 			type_registry_).logical_type;
 		const bool reconcile_untyped = (SafeExprTypmod(pg_expr) < VARHDRSZ);
+		const bool op_nonvol = InvokePgKernelCall([fid = op->opfuncid]() {
+			return !OidIsValid(fid) || func_volatile(fid) != PROVOLATILE_VOLATILE;
+		});
+
+		auto a = BindExpression(raw_a);
+		if (!a)
+			throw yaap::UnsupportedQueryException("Failed to bind NullIfExpr operands");
+		/*
+		 * Match PostgreSQL's eval_const_expressions_mutator (T_NullIfExpr):
+		 * if either input simplifies to a plan-time NULL Const (and neither the
+		 * equality operator nor a discarded sibling is volatile), return arg0
+		 * directly at plan time without executing arg1 or flattening SubLinks
+		 * inside arg1.
+		 */
+		if (op_nonvol && IsPlanTimeNullBoundExpr(a.get()) &&
+			!InvokePgKernelCall([raw_b]() { return raw_b != nullptr && contain_volatile_functions(raw_b); }))
+		{
+			FunctionBinder::NoteHostAdapterBound();
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+		}
+
+		auto b = BindExpression(raw_b);
+		if (!b)
+			throw yaap::UnsupportedQueryException("Failed to bind NullIfExpr operands");
+		if (op_nonvol && IsPlanTimeNullBoundExpr(b.get()))
+		{
+			FunctionBinder::NoteHostAdapterBound();
+			if (reconcile_untyped)
+				ret_lt = ReconcileUntypedDecimalBranches(ret_lt, {a.get()});
+			return CastOrAdoptType(std::move(a), ret_lt, type_registry_);
+		}
+
 		if (ExpressionContainsSubquery(a.get()))
 		{
 			BoundFunction placeholder = FunctionRegistry::Instance().MakeNativeBoundFunction(
@@ -3563,6 +3846,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		 */
 		if (inner->return_type.id == LogicalTypeId::DECIMAL && dst.id == LogicalTypeId::DECIMAL)
 			return inner;
+		if (IsPlanTimeNullBoundExpr(inner.get()) && dst.IsValid())
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(dst));
 		if (inner->return_type.id == dst.id &&
 			inner->return_type.physical_type == dst.physical_type)
 		{
@@ -3580,6 +3865,17 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		auto inner = BindExpression(reinterpret_cast<::Node *>(coercion->arg));
 		if (!inner)
 			return nullptr;
+		if (IsPlanTimeNullBoundExpr(inner.get()) &&
+			!InvokePgKernelCall([pg_expr]() { return contain_volatile_functions(pg_expr); }))
+		{
+			const LogicalType dst = TypeBinder::BindType(
+				static_cast<uint32_t>(coercion->resulttype),
+				-1,
+				static_cast<uint32_t>(coercion->resultcollid),
+				type_registry_).logical_type;
+			if (dst.IsValid())
+				return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(dst));
+		}
 		const Oid src_oid = coercion->arg ? SafeExprType(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
 		const int32 src_tm = coercion->arg ? SafeExprTypmod(reinterpret_cast<::Node *>(coercion->arg)) : -1;
 		const Oid src_coll = coercion->arg ? SafeExprCollation(reinterpret_cast<::Node *>(coercion->arg)) : InvalidOid;
@@ -3639,6 +3935,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			type_registry_).logical_type;
 
 		std::vector<std::unique_ptr<yaap::Expression>> raw_children;
+		std::vector<std::unique_ptr<yaap::Expression>> dropped_null_branches;
 		std::vector<const yaap::Expression *> branch_ptrs;
 		ListCell *lc;
 		foreach(lc, coalesce_expr->args)
@@ -3646,18 +3943,27 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			auto arg = BindExpression(static_cast<::Node *>(lfirst(lc)));
 			if (!arg)
 				throw yaap::UnsupportedQueryException("Failed to bind CoalesceExpr argument");
+			branch_ptrs.push_back(arg.get());
+			if (IsPlanTimeNullBoundExpr(arg.get()))
+			{
+				dropped_null_branches.push_back(std::move(arg));
+				continue;
+			}
 			const bool stop_after_const =
 				arg->type == yaap::ExpressionType::BOUND_CONSTANT &&
 				!static_cast<const yaap::BoundConstantExpression *>(arg.get())->IsNull() &&
 				!(static_cast<const yaap::BoundConstantExpression *>(arg.get())->Text().size() >= 6 &&
 				  static_cast<const yaap::BoundConstantExpression *>(arg.get())->Text().compare(0, 6, "param$") == 0);
-			branch_ptrs.push_back(arg.get());
 			raw_children.push_back(std::move(arg));
 			if (stop_after_const)
 				break;
 		}
 		if (coal_typmod < VARHDRSZ)
 			ret_lt = ReconcileUntypedDecimalBranches(ret_lt, branch_ptrs);
+		if (raw_children.empty())
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
+		if (raw_children.size() == 1)
+			return CastOrAdoptType(std::move(raw_children[0]), ret_lt, type_registry_);
 
 		std::vector<LogicalTypeId> arg_ids;
 		std::vector<std::unique_ptr<yaap::Expression>> children;

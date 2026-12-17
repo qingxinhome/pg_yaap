@@ -200,6 +200,307 @@ bool ExprReferencesAnyTable(const Expression* expr, const std::set<size_t>& tabl
     return found;
 }
 
+bool SubtreeReferencesAnyTable(const LogicalOperator* op, const std::set<size_t>& tables);
+
+bool IsPureOuterOnlyExpr(const Expression* expr, const std::set<size_t>& outer_tables) {
+    if (!expr || outer_tables.empty()) {
+        return false;
+    }
+    bool saw_outer = false;
+    bool saw_non_outer = false;
+    VisitColumnRefsInExpression(const_cast<Expression*>(expr), [&](BoundColumnRefExpression* cr) {
+        if (outer_tables.count(cr->binding.table_index.index) > 0) {
+            saw_outer = true;
+        } else {
+            saw_non_outer = true;
+        }
+    });
+    return saw_outer && !saw_non_outer;
+}
+
+bool ExprConjunctsArePureOuterOrUncorr(const Expression* expr,
+                                       const std::set<size_t>& outer_tables,
+                                       bool ancestor_has_throwing_inner,
+                                       bool& out_has_throwing_uncorr) {
+    if (!expr) {
+        return true;
+    }
+    if (expr->type == ExpressionType::BOUND_CONJUNCTION) {
+        const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+        if (conj->conjunction_kind == ConjunctionKind::AND) {
+            for (const auto& ch : conj->children) {
+                if (!ExprConjunctsArePureOuterOrUncorr(
+                        ch.get(), outer_tables, ancestor_has_throwing_inner, out_has_throwing_uncorr)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    if (ExprReferencesAnyTable(expr, outer_tables)) {
+        return !ancestor_has_throwing_inner && IsPureOuterOnlyExpr(expr, outer_tables);
+    }
+    if (!core::IsGuaranteedNonThrowingExpr(expr, true, false)) {
+        out_has_throwing_uncorr = true;
+    }
+    return true;
+}
+
+bool CanExtractPureOuterPredicatesFromSubtree(const LogicalOperator* op,
+                                              const std::set<size_t>& outer_tables,
+                                              bool ancestor_has_throwing_inner = false) {
+    if (!op) {
+        return true;
+    }
+    if (!SubtreeReferencesAnyTable(op, outer_tables)) {
+        return true;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET: {
+            const auto* get = static_cast<const LogicalGet*>(op);
+            bool dummy_throw = false;
+            for (const auto& f : get->filters) {
+                if (!ExprConjunctsArePureOuterOrUncorr(
+                        f.get(), outer_tables, ancestor_has_throwing_inner, dummy_throw)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            const auto* flt = static_cast<const LogicalFilter*>(op);
+            if (flt->children.size() != 1) {
+                return false;
+            }
+            bool local_throw = false;
+            for (const auto& e : flt->expressions) {
+                if (!ExprConjunctsArePureOuterOrUncorr(
+                        e.get(), outer_tables, ancestor_has_throwing_inner, local_throw)) {
+                    return false;
+                }
+            }
+            return CanExtractPureOuterPredicatesFromSubtree(
+                flt->children[0].get(), outer_tables, ancestor_has_throwing_inner || local_throw);
+        }
+        case LogicalOperatorType::LOGICAL_PROJECTION: {
+            const auto* proj = static_cast<const LogicalProjection*>(op);
+            if (proj->children.size() != 1) {
+                return false;
+            }
+            bool local_throw = false;
+            for (const auto& e : proj->expressions) {
+                if (ExprReferencesAnyTable(e.get(), outer_tables)) {
+                    return false;
+                }
+                if (e && !core::IsGuaranteedNonThrowingExpr(e.get(), true, false)) {
+                    local_throw = true;
+                }
+            }
+            return CanExtractPureOuterPredicatesFromSubtree(
+                proj->children[0].get(), outer_tables, ancestor_has_throwing_inner || local_throw);
+        }
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
+            return op->children.size() == 2 &&
+                   CanExtractPureOuterPredicatesFromSubtree(
+                       op->children[0].get(), outer_tables, ancestor_has_throwing_inner) &&
+                   CanExtractPureOuterPredicatesFromSubtree(
+                       op->children[1].get(), outer_tables, ancestor_has_throwing_inner);
+        }
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            const auto* join = static_cast<const LogicalComparisonJoin*>(op);
+            if (join->dependent || join->join_type != JOIN_INNER || join->children.size() != 2) {
+                return false;
+            }
+            bool local_throw = false;
+            for (const auto& c : join->conditions) {
+                if (!ExprConjunctsArePureOuterOrUncorr(
+                        c.get(), outer_tables, ancestor_has_throwing_inner, local_throw)) {
+                    return false;
+                }
+            }
+            return CanExtractPureOuterPredicatesFromSubtree(
+                       join->children[0].get(), outer_tables, ancestor_has_throwing_inner || local_throw) &&
+                   CanExtractPureOuterPredicatesFromSubtree(
+                       join->children[1].get(), outer_tables, ancestor_has_throwing_inner || local_throw);
+        }
+        default:
+            return false;
+    }
+}
+
+void ExtractPureOuterPredicatesFromSubtree(std::unique_ptr<LogicalOperator>& op,
+                                           const std::set<size_t>& outer_tables,
+                                           std::vector<std::unique_ptr<Expression>>& extracted) {
+    if (!op || !SubtreeReferencesAnyTable(op.get(), outer_tables)) {
+        return;
+    }
+    auto partition_list = [&](std::vector<std::unique_ptr<Expression>>& exprs) {
+        SplitConjunctionList(exprs);
+        std::vector<std::unique_ptr<Expression>> kept;
+        kept.reserve(exprs.size());
+        for (auto& e : exprs) {
+            if (IsPureOuterOnlyExpr(e.get(), outer_tables)) {
+                extracted.push_back(std::move(e));
+            } else {
+                kept.push_back(std::move(e));
+            }
+        }
+        exprs = std::move(kept);
+    };
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_GET:
+            partition_list(static_cast<LogicalGet*>(op.get())->filters);
+            return;
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            auto* flt = static_cast<LogicalFilter*>(op.get());
+            partition_list(flt->expressions);
+            if (!flt->children.empty()) {
+                ExtractPureOuterPredicatesFromSubtree(flt->children[0], outer_tables, extracted);
+            }
+            if (flt->expressions.empty() && flt->children.size() == 1) {
+                op = std::move(flt->children[0]);
+            }
+            return;
+        }
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+            if (!op->children.empty()) {
+                ExtractPureOuterPredicatesFromSubtree(op->children[0], outer_tables, extracted);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            for (auto& ch : op->children) {
+                ExtractPureOuterPredicatesFromSubtree(ch, outer_tables, extracted);
+            }
+            return;
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+            auto* join = static_cast<LogicalComparisonJoin*>(op.get());
+            partition_list(join->conditions);
+            for (auto& ch : join->children) {
+                ExtractPureOuterPredicatesFromSubtree(ch, outer_tables, extracted);
+            }
+            if (join->join_type == JOIN_INNER && join->conditions.empty() && join->children.size() == 2) {
+                auto cp = std::make_unique<LogicalCrossProduct>();
+                cp->estimated_cardinality =
+                    std::max<size_t>(1, join->children[0]->estimated_cardinality) *
+                    std::max<size_t>(1, join->children[1]->estimated_cardinality);
+                cp->children.push_back(std::move(join->children[0]));
+                cp->children.push_back(std::move(join->children[1]));
+                op = std::move(cp);
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+bool IsConstTrueFilterExpr(const Expression* e) noexcept {
+    if (!e || e->type != ExpressionType::BOUND_CONSTANT) {
+        return false;
+    }
+    const auto* c = static_cast<const BoundConstantExpression*>(e);
+    if (c->IsNull() || c->return_type.id != core::LogicalTypeId::BOOLEAN) {
+        return false;
+    }
+    if (c->val.HasInt64()) {
+        return c->val.GetInt64() != 0;
+    }
+    const std::string& t = c->Text();
+    return t == "true" || t == "TRUE" || t == "t" || t == "1";
+}
+
+bool SubtreeIsNonThrowingForLimitCap(const LogicalOperator* op) {
+    if (!op) {
+        return true;
+    }
+    bool safe = true;
+    if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+         op->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+         op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+        static_cast<const LogicalComparisonJoin*>(op)->join_type == JOIN_SINGLE) {
+        return false;
+    }
+    VisitOperatorDirectExpressions(const_cast<LogicalOperator*>(op), [&](Expression* e) {
+        if (e && !core::IsGuaranteedNonThrowingExpr(e, true, false)) {
+            safe = false;
+        }
+    });
+    if (!safe) {
+        return false;
+    }
+    for (const auto& ch : op->children) {
+        if (!SubtreeIsNonThrowingForLimitCap(ch.get())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CapUncorrelatedCrossArmsUnderLimit(std::unique_ptr<LogicalOperator>& op, int64_t limit_val) {
+    if (!op || limit_val <= 0) {
+        return;
+    }
+    LogicalOperator* cur = op.get();
+    std::unique_ptr<LogicalOperator>* slot = &op;
+    while (cur) {
+        if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION && cur->children.size() == 1) {
+            bool all_safe = true;
+            for (const auto& e : static_cast<LogicalProjection*>(cur)->expressions) {
+                if (e && !core::IsGuaranteedNonThrowingExpr(e.get(), true, false)) {
+                    all_safe = false;
+                    break;
+                }
+            }
+            if (!all_safe) {
+                return;
+            }
+            slot = &cur->children[0];
+            cur = slot->get();
+            continue;
+        }
+        if (cur->type == LogicalOperatorType::LOGICAL_FILTER && cur->children.size() == 1) {
+            bool all_true = true;
+            for (const auto& e : static_cast<LogicalFilter*>(cur)->expressions) {
+                if (!IsConstTrueFilterExpr(e.get())) {
+                    all_true = false;
+                    break;
+                }
+            }
+            if (!all_true) {
+                return;
+            }
+            slot = &cur->children[0];
+            cur = slot->get();
+            continue;
+        }
+        break;
+    }
+    if (!cur || cur->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+        cur->children.size() != 2 || !cur->children[0] || !cur->children[1]) {
+        return;
+    }
+    if (!SubtreeIsNonThrowingForLimitCap(cur->children[0].get()) ||
+        !SubtreeIsNonThrowingForLimitCap(cur->children[1].get())) {
+        return;
+    }
+    const size_t cap = static_cast<size_t>(limit_val);
+    for (size_t s = 0; s < 2; ++s) {
+        auto& arm = cur->children[s];
+        if (arm->type == LogicalOperatorType::LOGICAL_LIMIT ||
+            arm->estimated_cardinality <= cap) {
+            continue;
+        }
+        auto arm_lim = std::make_unique<LogicalLimit>();
+        arm_lim->limit_count = std::make_unique<BoundConstantExpression>(core::Value::Bigint(limit_val));
+        arm_lim->estimated_cardinality = std::min(arm->estimated_cardinality, cap);
+        arm_lim->children.push_back(std::move(arm));
+        arm = std::move(arm_lim);
+    }
+    cur->estimated_cardinality =
+        cur->children[0]->estimated_cardinality * cur->children[1]->estimated_cardinality;
+    (void)slot;
+}
+
 bool SubtreeReferencesAnyTable(const LogicalOperator* op, const std::set<size_t>& tables) {
     if (!op || tables.empty()) {
         return false;
@@ -1380,6 +1681,8 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                     if (!ValidateDecorrelatedLimitSpecs(lim, eff_count, eff_offset)) {
                         return false;
                     }
+                    int64_t const_limit_val = -1;
+                    bool have_const_limit = false;
                     size_t clamped_card = std::max<size_t>(1, node->estimated_cardinality);
                     if (!lim->limit_with_ties && eff_count != nullptr &&
                         eff_count->type == ExpressionType::BOUND_CONSTANT) {
@@ -1401,6 +1704,8 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                                 }
                             }
                             if (have_lv && lv >= 0) {
+                                const_limit_val = lv;
+                                have_const_limit = true;
                                 clamped_card = std::min<size_t>(
                                     clamped_card,
                                     std::max<size_t>(1, static_cast<size_t>(lv)));
@@ -1408,60 +1713,107 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                         }
                     }
                     if (!SubtreeReferencesAnyTable(node.get(), exposed_left_tables)) {
+                        if (have_const_limit && const_limit_val > 0 &&
+                            lim->children.size() == 1 && lim->children[0]) {
+                            CapUncorrelatedCrossArmsUnderLimit(lim->children[0], const_limit_val);
+                        }
                         auto dg = make_delim_get(out_delim_bindings);
                         auto cp = std::make_unique<LogicalCrossProduct>();
                         cp->estimated_cardinality = clamped_card * delim_cardinality;
-                        cp->children.push_back(std::move(node));
                         cp->children.push_back(std::move(dg));
+                        cp->children.push_back(std::move(node));
                         node = std::move(cp);
                         return true;
                     }
                     if (!lim->limit_with_ties && eff_offset == nullptr &&
                         !ExprReferencesAnyTable(lim->limit_count.get(), exposed_left_tables) &&
                         !ExprReferencesAnyTable(lim->limit_offset.get(), exposed_left_tables) &&
-                        lim->children.size() == 1 && lim->children[0] &&
-                        lim->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
-                        lim->children[0]->children.size() == 1 && lim->children[0]->children[0] &&
-                        !SubtreeReferencesAnyTable(lim->children[0]->children[0].get(), exposed_left_tables)) {
-                        auto proj_node = std::move(lim->children[0]);
-                        auto* proj = static_cast<LogicalProjection*>(proj_node.get());
-                        lim->children[0] = std::move(proj->children[0]);
-                        auto dg = make_delim_get(out_delim_bindings);
-                        auto cp = std::make_unique<LogicalCrossProduct>();
-                        cp->estimated_cardinality = clamped_card * delim_cardinality;
-                        cp->children.push_back(std::move(node));
-                        cp->children.push_back(std::move(dg));
-                        auto rep = build_replacements(out_delim_bindings);
-                        for (auto& expr : proj->expressions) {
-                            RewriteExprBindingsInPlace(expr.get(), rep);
-                        }
-                        for (size_t i = 0; i < out_delim_bindings.size(); ++i) {
-                            const ColumnBinding src_b = out_delim_bindings[i];
-                            ssize_t existing_idx = -1;
-                            for (size_t p = 0; p < proj->expressions.size(); ++p) {
-                                if (proj->expressions[p] &&
-                                    proj->expressions[p]->type == ExpressionType::BOUND_COLUMN_REF) {
-                                    const auto* cr = static_cast<const BoundColumnRefExpression*>(proj->expressions[p].get());
-                                    if (cr->binding.table_index.index == src_b.table_index.index &&
-                                        cr->binding.column_index.index == src_b.column_index.index) {
-                                        existing_idx = static_cast<ssize_t>(p);
-                                        break;
-                                    }
+                        lim->children.size() == 1 && lim->children[0]) {
+                        const bool has_top_proj =
+                            lim->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                            lim->children[0]->children.size() == 1 &&
+                            lim->children[0]->children[0] != nullptr;
+                        bool top_proj_outer_exprs_safe = true;
+                        if (has_top_proj) {
+                            const auto* cand_proj = static_cast<const LogicalProjection*>(lim->children[0].get());
+                            for (const auto& pe : cand_proj->expressions) {
+                                if (ExprReferencesAnyTable(pe.get(), exposed_left_tables) &&
+                                    !core::IsGuaranteedNonThrowingExpr(pe.get(), true, false)) {
+                                    top_proj_outer_exprs_safe = false;
+                                    break;
                                 }
                             }
-                            if (existing_idx < 0) {
-                                existing_idx = static_cast<ssize_t>(proj->expressions.size());
-                                proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
-                                    src_b, "delim", outer_descs[i].name, outer_descs[i].type));
-                                proj->output_names.push_back(outer_descs[i].name);
-                            }
-                            out_delim_bindings[i] = ColumnBinding{
-                                proj->table_index, ProjectionIndex{static_cast<size_t>(existing_idx)}};
                         }
-                        proj->estimated_cardinality = cp->estimated_cardinality;
-                        proj->children[0] = std::move(cp);
-                        node = std::move(proj_node);
-                        return true;
+                        const LogicalOperator* sub_below_proj = has_top_proj
+                            ? lim->children[0]->children[0].get()
+                            : lim->children[0].get();
+                        if (top_proj_outer_exprs_safe &&
+                            CanExtractPureOuterPredicatesFromSubtree(sub_below_proj, exposed_left_tables)) {
+                            std::unique_ptr<LogicalOperator> proj_node;
+                            LogicalProjection* proj = nullptr;
+                            if (has_top_proj) {
+                                proj_node = std::move(lim->children[0]);
+                                proj = static_cast<LogicalProjection*>(proj_node.get());
+                                lim->children[0] = std::move(proj->children[0]);
+                            }
+                            std::vector<std::unique_ptr<Expression>> outer_only_preds;
+                            ExtractPureOuterPredicatesFromSubtree(
+                                lim->children[0], exposed_left_tables, outer_only_preds);
+                            if (have_const_limit && const_limit_val > 0) {
+                                CapUncorrelatedCrossArmsUnderLimit(lim->children[0], const_limit_val);
+                            }
+                            lim->estimated_cardinality = clamped_card;
+                            std::unique_ptr<LogicalOperator> dg_side = make_delim_get(out_delim_bindings);
+                            auto rep = build_replacements(out_delim_bindings);
+                            if (!outer_only_preds.empty()) {
+                                for (auto& p : outer_only_preds) {
+                                    RewriteExprBindingsInPlace(p.get(), rep);
+                                }
+                                auto dg_flt = std::make_unique<LogicalFilter>();
+                                dg_flt->estimated_cardinality = delim_cardinality;
+                                dg_flt->expressions = std::move(outer_only_preds);
+                                dg_flt->children.push_back(std::move(dg_side));
+                                dg_side = std::move(dg_flt);
+                            }
+                            auto cp = std::make_unique<LogicalCrossProduct>();
+                            cp->estimated_cardinality = clamped_card * delim_cardinality;
+                            cp->children.push_back(std::move(dg_side));
+                            cp->children.push_back(std::move(node));
+                            if (proj != nullptr) {
+                                for (auto& expr : proj->expressions) {
+                                    RewriteExprBindingsInPlace(expr.get(), rep);
+                                }
+                                for (size_t i = 0; i < out_delim_bindings.size(); ++i) {
+                                    const ColumnBinding src_b = out_delim_bindings[i];
+                                    ssize_t existing_idx = -1;
+                                    for (size_t p = 0; p < proj->expressions.size(); ++p) {
+                                        if (proj->expressions[p] &&
+                                            proj->expressions[p]->type == ExpressionType::BOUND_COLUMN_REF) {
+                                            const auto* cr = static_cast<const BoundColumnRefExpression*>(proj->expressions[p].get());
+                                            if (cr->binding.table_index.index == src_b.table_index.index &&
+                                                cr->binding.column_index.index == src_b.column_index.index) {
+                                                existing_idx = static_cast<ssize_t>(p);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (existing_idx < 0) {
+                                        existing_idx = static_cast<ssize_t>(proj->expressions.size());
+                                        proj->expressions.push_back(std::make_unique<BoundColumnRefExpression>(
+                                            src_b, "delim", outer_descs[i].name, outer_descs[i].type));
+                                        proj->output_names.push_back(outer_descs[i].name);
+                                    }
+                                    out_delim_bindings[i] = ColumnBinding{
+                                        proj->table_index, ProjectionIndex{static_cast<size_t>(existing_idx)}};
+                                }
+                                proj->estimated_cardinality = cp->estimated_cardinality;
+                                proj->children[0] = std::move(cp);
+                                node = std::move(proj_node);
+                            } else {
+                                node = std::move(cp);
+                            }
+                            return true;
+                        }
                     }
                     std::vector<OrderByNode> orders;
                     std::unique_ptr<LogicalOperator> base = std::move(lim->children[0]);
@@ -1643,6 +1995,61 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                             node = std::move(flt);
                         }
                         out_delim_bindings = std::move(left_delim);
+                        return true;
+                    }
+                    if (!left_corr && !right_corr) {
+                        SplitConjunctionList(join->conditions);
+                        std::vector<std::unique_ptr<Expression>> uncorr_conds;
+                        std::vector<std::unique_ptr<Expression>> pure_outer_conds;
+                        std::vector<std::unique_ptr<Expression>> mixed_corr_conds;
+                        for (auto& cond : join->conditions) {
+                            if (!ExprReferencesAnyTable(cond.get(), exposed_left_tables)) {
+                                uncorr_conds.push_back(std::move(cond));
+                            } else if (IsPureOuterOnlyExpr(cond.get(), exposed_left_tables)) {
+                                pure_outer_conds.push_back(std::move(cond));
+                            } else {
+                                mixed_corr_conds.push_back(std::move(cond));
+                            }
+                        }
+                        join->conditions = std::move(uncorr_conds);
+                        std::unique_ptr<LogicalOperator> inner_join_side = std::move(node);
+                        if (join->conditions.empty()) {
+                            auto inner_cp = std::make_unique<LogicalCrossProduct>();
+                            inner_cp->estimated_cardinality =
+                                std::max<size_t>(1, join->children[0]->estimated_cardinality) *
+                                std::max<size_t>(1, join->children[1]->estimated_cardinality);
+                            inner_cp->children.push_back(std::move(join->children[0]));
+                            inner_cp->children.push_back(std::move(join->children[1]));
+                            inner_join_side = std::move(inner_cp);
+                        }
+                        std::unique_ptr<LogicalOperator> dg_side = make_delim_get(out_delim_bindings);
+                        auto rep = build_replacements(out_delim_bindings);
+                        if (!pure_outer_conds.empty()) {
+                            for (auto& p : pure_outer_conds) {
+                                RewriteExprBindingsInPlace(p.get(), rep);
+                            }
+                            auto dg_flt = std::make_unique<LogicalFilter>();
+                            dg_flt->estimated_cardinality = delim_cardinality;
+                            dg_flt->expressions = std::move(pure_outer_conds);
+                            dg_flt->children.push_back(std::move(dg_side));
+                            dg_side = std::move(dg_flt);
+                        }
+                        auto cp = std::make_unique<LogicalCrossProduct>();
+                        cp->estimated_cardinality =
+                            std::max<size_t>(1, inner_join_side->estimated_cardinality) * delim_cardinality;
+                        cp->children.push_back(std::move(dg_side));
+                        cp->children.push_back(std::move(inner_join_side));
+                        node = std::move(cp);
+                        if (!mixed_corr_conds.empty()) {
+                            for (auto& m : mixed_corr_conds) {
+                                RewriteExprBindingsInPlace(m.get(), rep);
+                            }
+                            auto flt = std::make_unique<LogicalFilter>();
+                            flt->estimated_cardinality = node->estimated_cardinality;
+                            flt->expressions = std::move(mixed_corr_conds);
+                            flt->children.push_back(std::move(node));
+                            node = std::move(flt);
+                        }
                         return true;
                     }
                     std::unique_ptr<LogicalOperator>& chosen = right_corr ? join->children[1] : join->children[0];

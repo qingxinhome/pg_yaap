@@ -3708,6 +3708,286 @@ ANALYZE r49517_big;
         )
 
 
+def test_sqlsmith_run_49773216798_fixes():
+    """Regression coverage for Nightly SQLsmith Run #49773216798 (Issues #97-#101 & all 6 categories)."""
+    unpriv_role = f'yaap_r49773_unpriv_{os.getpid()}'
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP ROLE IF EXISTS {unpriv_role};
+CREATE ROLE {unpriv_role} NOLOGIN;
+
+CREATE TABLE r49773_base (
+    id int NOT NULL,
+    bad_flags text NOT NULL,
+    bad_guc text NOT NULL,
+    bad_year int NOT NULL
+);
+INSERT INTO r49773_base VALUES
+  (20, 'invalid_flags', 'no_such_yaap_pkg.missing_guc', -999999),
+  (30, 'invalid_flags', 'no_such_yaap_pkg.missing_guc', -999999);
+
+CREATE TABLE r49773_one (
+    val int NOT NULL,
+    utf8_txt text NOT NULL
+);
+INSERT INTO r49773_one VALUES (1, '中文_non_ascii');
+
+CREATE TABLE r49773_orders (
+    id int NOT NULL,
+    cust_id int NOT NULL
+);
+INSERT INTO r49773_orders SELECT i, (i % 5) + 1 FROM generate_series(1, 80) i;
+
+CREATE TABLE r49773_items (
+    order_id int NOT NULL,
+    qty int NOT NULL
+);
+INSERT INTO r49773_items SELECT (i % 80) + 1, i * 10 FROM generate_series(1, 240) i;
+
+CREATE TABLE r49773_dirty_empty (
+    id int NOT NULL,
+    payload text
+);
+ANALYZE r49773_base;
+ANALYZE r49773_one;
+ANALYZE r49773_orders;
+ANALYZE r49773_items;
+
+BEGIN;
+INSERT INTO r49773_dirty_empty SELECT i, repeat('x', 64) FROM generate_series(1, 250) i;
+ROLLBACK;
+ANALYZE r49773_dirty_empty;
+
+CREATE TABLE r49773_roworder (
+    rn int NOT NULL,
+    denom int NOT NULL,
+    flags text NOT NULL
+);
+INSERT INTO r49773_roworder VALUES
+  (1, 1, 'invalid_flags'),
+  (2, 0, '[]');
+ANALYZE r49773_roworder;
+
+CREATE FUNCTION {SCHEMA}.r49773_denied_fn(int4) RETURNS int4
+  AS 'int4inc' LANGUAGE internal IMMUTABLE STRICT PARALLEL SAFE;
+REVOKE ALL ON FUNCTION {SCHEMA}.r49773_denied_fn(int4) FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA {SCHEMA} TO {unpriv_role};
+GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dirty_empty, r49773_roworder TO {unpriv_role};
+""")
+    role_setup = f'SET ROLE {unpriv_role};\n'
+    try:
+        # 1. Category A (Issues #98, #99, #101): bind-time plan-const NULL folding across
+        #    NullIfExpr, CoalesceExpr, casts, and strict FuncExpr/OpExpr skips ACL & arg errors,
+        #    while runtime NULLIF(col, col) still enforces function ACL.
+        assert_parity(
+            'r49773_nullif_const_null_skips_strict_sibling_acl',
+            f'SELECT a.id FROM r49773_base a '
+            f'WHERE CAST(NULLIF(NULL, NULL) AS int4) < {SCHEMA}.r49773_denied_fn(a.id);',
+            expect_yaap=True,
+            extra_setup=role_setup,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49773_coalesce_const_null_folds_strict_range_regclass_timestamp',
+            'SELECT '
+            '  (CAST(COALESCE(NULL, NULL) AS int4range) < pg_catalog.int4range(NULL, NULL, a.bad_flags)) IS NULL AS c0, '
+            '  (CAST(NULLIF(NULL, NULL) AS regclass) = pg_catalog.regclass(a.bad_flags)) IS NULL AS c1, '
+            '  pg_catalog.make_timestamp(COALESCE(NULL, NULL::int4), a.bad_year, 99, 0, 0, 0) IS NULL AS c2 '
+            'FROM r49773_base a;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_error(
+            'r49773_runtime_nullif_still_enforces_function_acl',
+            f'SELECT a.id FROM r49773_base a '
+            f'WHERE NULLIF(a.id, a.id) < {SCHEMA}.r49773_denied_fn(a.id);',
+            'permission denied for function',
+            expect_yaap=True,
+            extra_setup=role_setup,
+            workers_list=(1, 2),
+        )
+
+        # 2. Category B (Issue #97): correlated LATERAL (... INNER JOIN ... LIMIT K) with
+        #    outer-only WHERE filter flattens without materializing outer x inner window.
+        assert_parity(
+            'r49773_correlated_lateral_limit_over_uncorrelated_inner_join',
+            'SELECT a.id, sub.oid, sub.qty '
+            'FROM (VALUES (-1), (20), (30)) AS a(id), '
+            'LATERAL ('
+            '  SELECT o.id AS oid, i.qty AS qty, a.id AS aid '
+            '  FROM r49773_orders o INNER JOIN r49773_items i ON o.id = i.order_id '
+            '  WHERE a.id > 0 '
+            '  ORDER BY o.id, i.qty '
+            '  LIMIT 5'
+            ') sub '
+            'ORDER BY a.id, sub.oid, sub.qty;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 3. Category C (8925461efbc2, 9a2b0808f49f, 0b7869327ab1): runtime-empty dirty table
+        #    CROSS JOIN throwing lateral, InitPlan One-Time Filter gate, and throwing JOIN_SINGLE guard.
+        assert_parity(
+            'r49773_dirty_empty_cross_join_throwing_to_ascii_lateral',
+            'SELECT e.id, sub.s '
+            'FROM r49773_dirty_empty e, '
+            'LATERAL (SELECT pg_catalog.to_ascii(o.utf8_txt) AS s '
+            '         FROM r49773_one o CROSS JOIN r49773_orders ord LIMIT ALL) sub;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49773_initplan_onetime_filter_short_circuits_throwing_base_filter',
+            'SELECT a.id FROM r49773_base a '
+            'WHERE (SELECT max(val) FROM r49773_one) > 100 '
+            '  AND pg_catalog.current_setting(a.bad_guc) IS NOT NULL;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49773_throwing_single_join_guard_runs_before_throwing_base_filter',
+            'SELECT a.id FROM r49773_base a '
+            'WHERE (10 / (SELECT max(val) FROM r49773_one)) > a.id '
+            "  AND pg_catalog.int4range(NULL, NULL, a.bad_flags) = pg_catalog.int4range(1, 2, '[]');",
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 4. Category D (Issue #100, 49120f7dd418): self-comparison contradiction (col > col)
+        #    must NOT swallow pulled-up InitPlan errors, LIMIT-barrier subquery errors, or plan-time const errors.
+        for qname, qsql, err_sub, exp_yaap in (
+            (
+                'r49773_pulled_up_initplan_error_preserved_under_self_contradiction',
+                'SELECT sub.c0 FROM ('
+                '  SELECT a.id, (SELECT pg_catalog.int4range(NULL, NULL, o.utf8_txt) FROM r49773_one o) AS c0 '
+                '  FROM r49773_base a'
+                ') sub WHERE sub.id > sub.id AND sub.c0 IS NOT NULL;',
+                'invalid range bound flags',
+                True,
+            ),
+            (
+                'r49773_limit_barrier_constant_prop_preserves_subquery_error',
+                'SELECT sub.k, sub.r FROM ('
+                '  SELECT 1 AS k, pg_catalog.int4range(NULL, NULL, a.bad_flags) AS r '
+                '  FROM r49773_base a LIMIT 1'
+                ') sub WHERE sub.k < 0;',
+                'invalid range bound flags',
+                True,
+            ),
+            (
+                'r49773_plan_time_const_error_behind_gt_self_contradiction',
+                "SELECT 1 FROM r49773_base a WHERE (a.id > a.id) AND (pg_catalog.int4range(10, 1, '[]') @> 5);",
+                'range lower bound',
+                None,
+            ),
+        ):
+            pg_err = run_sql(setup_prefix(workers=1, enabled=False) + qsql)
+            if pg_err.returncode == 0 or err_sub.lower() not in pg_err.stderr.lower():
+                raise AssertionError(f'{qname} PG baseline did not raise {err_sub!r}:\n{pg_err.stderr}')
+            assert_error(qname, qsql, err_sub, expect_yaap=exp_yaap, workers_list=(1, 2))
+
+        # 5. Category E (dfbd01268273): outer-join null-rejection reduction parity (strict WHERE vs IS NULL).
+        assert_parity(
+            'r49773_left_join_null_rejecting_where_reduces_cleanly',
+            'SELECT o.id, i.qty '
+            'FROM r49773_orders o LEFT JOIN r49773_items i ON o.id = i.order_id AND i.qty < 0 '
+            'WHERE i.qty > 0;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49773_left_join_is_null_where_preserves_null_extended_rows',
+            'SELECT count(*) '
+            'FROM r49773_orders o LEFT JOIN r49773_items i ON o.id = i.order_id AND i.qty < 0 '
+            'WHERE i.qty IS NULL;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 6. Category F (7e938347e737): multi-throwing-step vectorized row-order error parity.
+        roworder_sql = (
+            'SELECT (10 / s.denom)::text || pg_catalog.int4range(1, 2, s.flags)::text '
+            'FROM (SELECT rn, denom, flags FROM r49773_roworder ORDER BY rn LIMIT ALL) s;'
+        )
+        pg_ro = run_sql(setup_prefix(workers=1, enabled=False) + roworder_sql)
+        if pg_ro.returncode == 0 or 'invalid range bound flags' not in pg_ro.stderr.lower():
+            raise AssertionError(f'r49773_roworder PG baseline mismatch:\n{pg_ro.stderr}')
+        assert_error(
+            'r49773_multi_throwing_step_row_order_error_parity',
+            roworder_sql,
+            'invalid range bound flags',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 7. Post-review regressions:
+        #    (a) Strict op with throwing SubLink sibling + plan-NULL NullIfExpr(NULL, SubLink)
+        #        folds upfront without leaving an orphaned JOIN_SINGLE;
+        #    (b) Correlated LATERAL (... INNER JOIN ... LIMIT K) with 0 qualifying outer rows
+        #        gates and short-circuits a throwing expression inside the uncorrelated inner join;
+        #    (c) Star join with a throwing dimension filter flattens without CROSS_PRODUCT;
+        #    (d) Outer-join null-rejection reduction handles COALESCE(rhs.col, non_bool_const) IS NULL.
+        assert_parity(
+            'r49773_rv_sublink_sibling_with_nullif_sublink_no_orphan_single',
+            'SELECT a.id FROM r49773_base a '
+            'WHERE (SELECT pg_catalog.int4range(NULL, NULL, b.bad_flags) FROM r49773_base b LIMIT 1) = '
+            '      CAST(NULLIF(NULL, (SELECT o.utf8_txt FROM r49773_one o)) AS int4range);',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49773_rv_correlated_lateral_limit_empty_outer_short_circuits_throwing_inner',
+            'SELECT a.id, sub.oid, sub.r '
+            'FROM r49773_base a, '
+            'LATERAL ('
+            '  SELECT o.id AS oid, pg_catalog.int4range(NULL, NULL, o.id::text) AS r, a.id AS aid '
+            '  FROM r49773_orders o INNER JOIN r49773_items i ON o.id = i.order_id '
+            '  WHERE a.id > 1000 '
+            '  LIMIT 5'
+            ') sub;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        star_sql = (
+            'SELECT f.id, d1.q '
+            'FROM (SELECT id, 100 / id AS q FROM r49773_base LIMIT ALL) d1, '
+            '     r49773_one d2, '
+            '     r49773_orders f '
+            'WHERE f.cust_id = d2.val AND f.id = d1.id '
+            'ORDER BY f.id;'
+        )
+        star_exp = checked_sql(setup_prefix(workers=2, enabled=True) + f'EXPLAIN (COSTS OFF) {star_sql}')
+        if 'CROSS_PRODUCT' in star_exp:
+            raise AssertionError(f'Star join unexpectedly retained CROSS_PRODUCT:\n{star_exp}')
+        assert_parity(
+            'r49773_rv_star_join_with_throwing_dim_eliminates_cross_product',
+            star_sql,
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49773_rv_left_join_coalesce_const_is_null_reduces_cleanly',
+            'SELECT o.id '
+            'FROM r49773_orders o LEFT JOIN r49773_items i ON o.id = i.order_id AND i.qty < 0 '
+            'WHERE COALESCE(i.qty, 42) IS NULL;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49773_rv_union_all_zero_table_gate_preserves_branch_width',
+            "SELECT s, id FROM ("
+            "  SELECT pg_catalog.btrim('abc'::text) AS s, id FROM r49773_base WHERE id = 20 "
+            "  UNION ALL "
+            "  SELECT bad_flags AS s, id FROM r49773_base WHERE id = 999"
+            ") u WHERE u.s = 'abc' ORDER BY id;",
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+    finally:
+        run_sql(f'DROP ROLE IF EXISTS {unpriv_role};')
+
+
 def main():
     setup_schema()
     try:
@@ -3750,6 +4030,7 @@ def main():
         test_pr81_review_fixes()
         test_sqlsmith_run_49517828515_fixes()
         test_sqlsmith_run_49589314924_fixes()
+        test_sqlsmith_run_49773216798_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()

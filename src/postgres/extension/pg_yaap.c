@@ -2034,6 +2034,172 @@ pg_yaap_prune_const_false_quals(Node *qual)
 }
 
 static void
+pg_yaap_collect_nonnullable_rtindexes(Node *jtnode, Bitmapset **out)
+{
+	if (jtnode == NULL)
+		return;
+	if (IsA(jtnode, RangeTblRef))
+	{
+		*out = bms_add_member(*out, ((RangeTblRef *) jtnode)->rtindex);
+		return;
+	}
+	if (IsA(jtnode, FromExpr))
+	{
+		FromExpr   *fe = (FromExpr *) jtnode;
+		ListCell   *lc;
+
+		foreach(lc, fe->fromlist)
+			pg_yaap_collect_nonnullable_rtindexes((Node *) lfirst(lc), out);
+		return;
+	}
+	if (IsA(jtnode, JoinExpr))
+	{
+		JoinExpr   *je = (JoinExpr *) jtnode;
+
+		switch (je->jointype)
+		{
+			case JOIN_INNER:
+				pg_yaap_collect_nonnullable_rtindexes(je->larg, out);
+				pg_yaap_collect_nonnullable_rtindexes(je->rarg, out);
+				break;
+			case JOIN_LEFT:
+			case JOIN_SEMI:
+			case JOIN_ANTI:
+				pg_yaap_collect_nonnullable_rtindexes(je->larg, out);
+				break;
+			case JOIN_RIGHT:
+				pg_yaap_collect_nonnullable_rtindexes(je->rarg, out);
+				break;
+			default:
+				break;
+		}
+	}
+}
+
+static bool
+pg_yaap_is_simple_pullup_subquery(const Query *subq)
+{
+	if (subq == NULL ||
+		subq->commandType != CMD_SELECT ||
+		subq->setOperations != NULL ||
+		subq->hasAggs ||
+		subq->hasWindowFuncs ||
+		subq->hasTargetSRFs ||
+		subq->hasModifyingCTE ||
+		subq->hasForUpdate ||
+		subq->rowMarks != NIL ||
+		subq->groupClause != NIL ||
+		subq->groupingSets != NIL ||
+		subq->havingQual != NULL ||
+		subq->windowClause != NIL ||
+		subq->distinctClause != NIL ||
+		subq->limitOffset != NULL ||
+		subq->limitCount != NULL ||
+		subq->cteList != NIL ||
+		subq->hasGroupRTE)
+		return false;
+	if ((subq->jointree == NULL || subq->jointree->fromlist == NIL) &&
+		contain_volatile_functions((Node *) subq->targetList))
+		return false;
+	return true;
+}
+
+typedef struct YaapInlineSubqConstCtx
+{
+	Query	   *query;
+	Bitmapset  *pullup_rtes;
+	int			sublevels_up;
+} YaapInlineSubqConstCtx;
+
+static Node *
+pg_yaap_inline_subq_const_mutator(Node *node, YaapInlineSubqConstCtx *ictx)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if (v->varlevelsup == (Index) ictx->sublevels_up &&
+			v->varattno > 0 &&
+			bms_is_empty(v->varnullingrels) &&
+			bms_is_member(v->varno, ictx->pullup_rtes))
+		{
+			RangeTblEntry *rte = rt_fetch(v->varno, ictx->query->rtable);
+
+			if (rte != NULL && rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+				v->varattno <= list_length(rte->subquery->targetList))
+			{
+				TargetEntry *tle = list_nth_node(TargetEntry,
+												 rte->subquery->targetList,
+												 v->varattno - 1);
+
+				if (tle != NULL && tle->expr != NULL && IsA(tle->expr, Const))
+					return (Node *) copyObject(tle->expr);
+			}
+		}
+		return (Node *) copyObject(v);
+	}
+	if (IsA(node, Query))
+	{
+		Node	   *res;
+
+		ictx->sublevels_up++;
+		res = (Node *) query_tree_mutator((Query *) node,
+										  pg_yaap_inline_subq_const_mutator,
+										  (void *) ictx,
+										  QTW_DONT_COPY_QUERY);
+		ictx->sublevels_up--;
+		return res;
+	}
+	return expression_tree_mutator(node, pg_yaap_inline_subq_const_mutator, (void *) ictx);
+}
+
+static void
+pg_yaap_inline_pulled_up_subquery_consts(Query *q)
+{
+	Bitmapset  *nonnullable_rtes = NULL;
+	Bitmapset  *pullup_rtes = NULL;
+	int			rtindex = -1;
+
+	if (q == NULL || q->jointree == NULL)
+		return;
+	pg_yaap_collect_nonnullable_rtindexes((Node *) q->jointree, &nonnullable_rtes);
+	while ((rtindex = bms_next_member(nonnullable_rtes, rtindex)) >= 0)
+	{
+		RangeTblEntry *rte;
+
+		if (rtindex <= 0 || rtindex > list_length(q->rtable))
+			continue;
+		rte = rt_fetch(rtindex, q->rtable);
+		if (rte != NULL && rte->rtekind == RTE_SUBQUERY &&
+			pg_yaap_is_simple_pullup_subquery(rte->subquery))
+		{
+			pg_yaap_inline_pulled_up_subquery_consts(rte->subquery);
+			rte->subquery->targetList = (List *) eval_const_expressions(
+				NULL, (Node *) rte->subquery->targetList);
+			pullup_rtes = bms_add_member(pullup_rtes, rtindex);
+		}
+	}
+	if (!bms_is_empty(pullup_rtes))
+	{
+		YaapInlineSubqConstCtx ictx;
+
+		ictx.query = q;
+		ictx.pullup_rtes = pullup_rtes;
+		ictx.sublevels_up = 0;
+		q->targetList = (List *) pg_yaap_inline_subq_const_mutator((Node *) q->targetList, &ictx);
+		q->jointree = (FromExpr *) pg_yaap_inline_subq_const_mutator((Node *) q->jointree, &ictx);
+		if (q->havingQual != NULL)
+			q->havingQual = pg_yaap_inline_subq_const_mutator(q->havingQual, &ictx);
+		if (q->limitOffset != NULL)
+			q->limitOffset = pg_yaap_inline_subq_const_mutator(q->limitOffset, &ictx);
+		if (q->limitCount != NULL)
+			q->limitCount = pg_yaap_inline_subq_const_mutator(q->limitCount, &ictx);
+	}
+}
+
+static void
 pg_yaap_prune_jointree_const_false_quals(Node *jtnode)
 {
 	if (jtnode == NULL)
@@ -2099,6 +2265,8 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 				CurrentResourceOwner = tmp_resowner;
 				MemoryContextSwitchTo(tmp_cxt);
 				qcopy = copyObject(query);
+				if (ctx->rtable == NULL)
+					pg_yaap_inline_pulled_up_subquery_consts(qcopy);
 				qcopy->targetList = (List *) eval_const_expressions(NULL, (Node *) qcopy->targetList);
 				if (qcopy->jointree != NULL)
 				{
