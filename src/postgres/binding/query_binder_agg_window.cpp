@@ -46,6 +46,16 @@ CollectQueryAggregates(::Query *pg_query)
 	}
 	if (pg_query->havingQual != nullptr)
 		CollectAggrefNodesWalker(pg_query->havingQual, &aggrefs);
+	if (pg_query->distinctClause != nullptr)
+	{
+		foreach(lc, pg_query->distinctClause)
+		{
+			auto *sgc = reinterpret_cast<SortGroupClause *>(lfirst(lc));
+			auto *tle = get_sortgroupref_tle(sgc->tleSortGroupRef, pg_query->targetList);
+			if (tle != nullptr && tle->resjunk)
+				CollectAggrefNodesWalker(reinterpret_cast<Node *>(tle->expr), &aggrefs);
+		}
+	}
 	if (pg_query->sortClause != nullptr)
 	{
 		foreach(lc, pg_query->sortClause)
@@ -974,7 +984,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			std::vector<std::string> cte_names(n_levels - 1);
 			std::vector<std::vector<std::string>> cte_out_names(n_levels - 1);
 			std::vector<std::vector<yaap::ColumnTypeInfo>> cte_out_types(n_levels - 1);
-			std::vector<size_t> cte_cards(n_levels - 1, 1);
 			std::vector<std::vector<ssize_t>> level_group_pos(
 				n_levels, std::vector<ssize_t>(group_exprs.size(), -1));
 			std::vector<size_t> level_ngroups(n_levels, 0);
@@ -1029,10 +1038,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						}
 					}
 					agg_l->children.push_back(std::move(input));
-					if (agg_l->groups.empty())
-						agg_l->estimated_cardinality = 1;
-					else
-						PropagateUnaryCardinality(*agg_l);
 				}
 				else
 				{
@@ -1042,7 +1047,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						scan_ti, cte_tis[prev], cte_names[prev]);
 					prev_ref->output_names = cte_out_names[prev];
 					prev_ref->output_types = cte_out_types[prev];
-					prev_ref->estimated_cardinality = cte_cards[prev];
 
 					for (size_t g = 0; g < group_exprs.size(); ++g)
 					{
@@ -1090,8 +1094,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						}
 					}
 					agg_l->children.push_back(std::move(prev_ref));
-					agg_l->estimated_cardinality = agg_l->groups.empty()
-						? 1 : std::max<size_t>(1, cte_cards[prev] / 4);
 				}
 
 				level_ngroups[lvl] = agg_l->groups.size();
@@ -1123,7 +1125,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						mat_proj->output_names.push_back("__dummy");
 						out_types.emplace_back(LogicalType::Integer());
 					}
-					mat_proj->estimated_cardinality = agg_l->estimated_cardinality;
 					mat_proj->children.push_back(std::move(agg_l));
 
 					yaap::TableIndex cte_ti = GenerateTableIndex();
@@ -1136,7 +1137,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 					cte_names[lvl] = cte_name;
 					cte_out_names[lvl] = cte_l->output_names;
 					cte_out_types[lvl] = std::move(out_types);
-					cte_cards[lvl] = mat_proj->estimated_cardinality;
 					cte_l->children.push_back(std::move(mat_proj));
 					ctes.push_back(std::move(cte_l));
 				}
@@ -1163,7 +1163,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 						scan_ti, cte_tis[lvl], cte_names[lvl]);
 					cte_ref->output_names = cte_out_names[lvl];
 					cte_ref->output_types = cte_out_types[lvl];
-					cte_ref->estimated_cardinality = cte_cards[lvl];
 					grp_ti = scan_ti;
 					agg_ti = scan_ti;
 					agg_col_offset = level_ngroups[lvl];
@@ -1268,7 +1267,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 				}
 				proj_s->output_names = unified_names;
 				proj_s->children.push_back(std::move(branch_in));
-				PropagateUnaryCardinality(*proj_s);
 
 				if (!union_tree)
 				{
@@ -1279,10 +1277,8 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 					auto setop = std::make_unique<yaap::LogicalSetOperation>(
 						GenerateTableIndex(), yaap::SetOperationType::UNION, true);
 					setop->output_names = unified_names;
-					const size_t card = union_tree->estimated_cardinality + proj_s->estimated_cardinality;
 					setop->children.push_back(std::move(union_tree));
 					setop->children.push_back(std::move(proj_s));
-					setop->estimated_cardinality = card;
 					union_tree = std::move(setop);
 				}
 			}
@@ -1296,7 +1292,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			for (size_t i = ctes.size(); i > 0; --i)
 			{
 				auto &cte_node = ctes[i - 1];
-				cte_node->estimated_cardinality = wrapped->estimated_cardinality;
 				cte_node->children.push_back(std::move(wrapped));
 				wrapped = std::move(cte_node);
 			}
@@ -1332,7 +1327,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			}
 		}
 		input_proj->children.push_back(std::move(input));
-		PropagateUnaryCardinality(*input_proj);
 
 		yaap::TableIndex cte_ti = GenerateTableIndex();
 		std::string cte_name = "__yaap_gset_" + std::to_string(cte_ti.index);
@@ -1340,7 +1334,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 		cte->output_names = input_proj->output_names;
 		for (size_t k = 0; k < input_proj->expressions.size(); ++k)
 			cte->output_bindings.push_back(yaap::ColumnBinding{input_proj->table_index, yaap::ProjectionIndex{k}});
-		const size_t cte_card = input_proj->estimated_cardinality;
 		cte->children.push_back(std::move(input_proj));
 
 		std::unique_ptr<yaap::LogicalOperator> union_tree;
@@ -1351,7 +1344,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			auto cte_ref = std::make_unique<yaap::LogicalCTERef>(scan_ti, cte_ti, cte_name);
 			cte_ref->output_names = cte->output_names;
 			cte_ref->output_types = cte_types;
-			cte_ref->estimated_cardinality = cte_card;
 
 			std::map<std::pair<size_t, size_t>, yaap::ColumnBinding> bmap;
 			for (size_t k = 0; k < input_refs.size(); ++k)
@@ -1377,10 +1369,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 				agg_s->aggregate_names.push_back(agg_names[a]);
 			}
 			agg_s->children.push_back(std::move(cte_ref));
-			if (agg_s->groups.empty())
-				agg_s->estimated_cardinality = 1;
-			else
-				PropagateUnaryCardinality(*agg_s);
 
 			auto proj_s = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 			for (size_t g = 0; g < group_exprs.size(); ++g)
@@ -1412,7 +1400,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			}
 			proj_s->output_names = unified_names;
 			proj_s->children.push_back(std::move(agg_s));
-			PropagateUnaryCardinality(*proj_s);
 
 			if (!union_tree)
 			{
@@ -1423,10 +1410,8 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 				auto setop = std::make_unique<yaap::LogicalSetOperation>(
 					GenerateTableIndex(), yaap::SetOperationType::UNION, true);
 				setop->output_names = unified_names;
-				const size_t card = union_tree->estimated_cardinality + proj_s->estimated_cardinality;
 				setop->children.push_back(std::move(union_tree));
 				setop->children.push_back(std::move(proj_s));
-				setop->estimated_cardinality = card;
 				union_tree = std::move(setop);
 			}
 		}
@@ -1435,7 +1420,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 			static_cast<yaap::LogicalSetOperation *>(union_tree.get())->output_semantic_keys = unified_keys;
 		else if (union_tree->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION)
 			static_cast<yaap::LogicalProjection *>(union_tree.get())->output_semantic_keys = unified_keys;
-		cte->estimated_cardinality = union_tree->estimated_cardinality;
 		cte->children.push_back(std::move(union_tree));
 		return cte;
 	}
@@ -1475,10 +1459,6 @@ QueryBinder::BindAggregate(::Query *pg_query, std::unique_ptr<yaap::LogicalOpera
 	}
 
 	aggregate->children.push_back(std::move(input));
-	if (aggregate->groups.empty())
-		aggregate->estimated_cardinality = 1;
-	else
-		PropagateUnaryCardinality(*aggregate);
 	return aggregate;
 }
 
@@ -1631,8 +1611,9 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			auto pexpr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!pexpr)
 				throw yaap::UnsupportedQueryException("Failed to bind window partition expression");
-			PromoteScalarSubqueryExpression(pexpr, input, *this);
 			pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr));
+			if (PromoteScalarSubqueryExpression(pexpr, input, *this))
+				pexpr = RewriteToProducedBinding(input.get(), std::move(pexpr));
 			window->partitions.push_back(std::move(pexpr));
 		}
 
@@ -1654,8 +1635,9 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind window order expression");
-			PromoteScalarSubqueryExpression(order_node.expression, input, *this);
 			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+			if (PromoteScalarSubqueryExpression(order_node.expression, input, *this))
+				order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
 			window->orders.push_back(std::move(order_node));
 		}
 
@@ -1771,7 +1753,6 @@ QueryBinder::BindWindow(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 		}
 
 		window->children.push_back(std::move(input));
-		PropagateUnaryCardinality(*window);
 		input = std::move(window);
 	}
 	return input;

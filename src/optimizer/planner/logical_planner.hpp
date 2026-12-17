@@ -7,6 +7,17 @@ namespace yaap {
 class LogicalOperator;
 class StatsProvider;
 
+enum class PlannerPass {
+	DECORRELATE_DEPENDENT_JOIN,
+	EXISTS_STYLE_MARK_CLEANUP,
+	REDUNDANT_DELIM_CLEANUP
+};
+
+/*
+ * Pass orchestrator for logical normalization and correlated subquery
+ * decorrelation. Individual lowering, folding, pruning, and decorrelation
+ * passes live in planner/lowering/, planner/decorrelation/, and rewrite/.
+ */
 class LogicalPlanner {
 public:
 	explicit LogicalPlanner(const StatsProvider *stats_provider = nullptr) noexcept
@@ -15,6 +26,9 @@ public:
 	std::unique_ptr<LogicalOperator> Normalize(std::unique_ptr<LogicalOperator> plan);
 
 private:
+	void RunPass(PlannerPass pass, std::unique_ptr<LogicalOperator> &plan, bool &changed);
+	void RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan, bool &changed);
+
 	const StatsProvider *stats_provider_ = nullptr;
 };
 

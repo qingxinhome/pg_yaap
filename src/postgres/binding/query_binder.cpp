@@ -1,4 +1,5 @@
 #include "postgres/binding/query_binder_internal.hpp"
+#include "postgres/catalog/pg_stats_provider.hpp"
 
 extern "C" bool contain_agg_clause(::Node *clause);
 
@@ -377,17 +378,7 @@ QueryBinder::EstimateBaseCardinality(::RangeTblEntry *rte)
 {
 	if (rte->rtekind != RTE_RELATION || !OidIsValid(rte->relid))
 		return 0;
-	ScopedRelation rel_guard = ScopedRelation::Open(rte->relid, NoLock);
-	Relation rel = rel_guard.get();
-	if (rel == nullptr)
-		return 0;
-	BlockNumber pages = 0;
-	double reltuples = 0;
-	double allvisfrac = 0;
-	InvokePgKernelCall([&]() { estimate_rel_size(rel, nullptr, &pages, &reltuples, &allvisfrac); });
-	if (reltuples <= 0)
-		return 0;
-	return std::max<size_t>(1, static_cast<size_t>(std::ceil(reltuples)));
+	return PgStatsProvider::EstimateBaseRelationCardinality(static_cast<uint32_t>(rte->relid), 0);
 }
 
 void
@@ -426,23 +417,6 @@ QueryBinder::RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::Log
 	}
 }
 
-void
-QueryBinder::PropagateUnaryCardinality(yaap::LogicalOperator &op)
-{
-	if (op.children.size() == 1 && op.children[0] != nullptr)
-		op.estimated_cardinality = op.children[0]->estimated_cardinality;
-}
-
-void
-QueryBinder::PropagateCrossProductCardinality(yaap::LogicalCrossProduct &op)
-{
-	if (op.children.size() != 2)
-		return;
-	const size_t l = op.children[0]->estimated_cardinality;
-	const size_t r = op.children[1]->estimated_cardinality;
-	op.estimated_cardinality = (l == 0 || r == 0) ? 0 : l * r;
-}
-
 
 
 std::unique_ptr<yaap::LogicalOperator>
@@ -466,7 +440,8 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 			throw yaap::UnsupportedQueryException("Failed to bind projection expression");
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
 		const yaap::LogicalOperator *prev_input = input.get();
-		PromoteScalarSubqueryExpression(proj_expr, input, *this);
+		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
+			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
 		if (projection->preserve_throwing_expressions && input.get() != prev_input)
 		{
 			bool pin_promoted = false;
@@ -527,14 +502,14 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 		if (!proj_expr)
 			throw yaap::UnsupportedQueryException("Failed to bind sort-junk projection expression");
 		proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
-		PromoteScalarSubqueryExpression(proj_expr, input, *this);
+		if (PromoteScalarSubqueryExpression(proj_expr, input, *this))
+			proj_expr = RewriteToProducedBinding(input.get(), std::move(proj_expr));
 		projection->expressions.push_back(std::move(proj_expr));
 		projection->output_names.push_back(
 			tle->resname ? tle->resname : DerivedColumnName(projection->expressions.back().get(), projection->output_names.size()));
 	}
 
 	projection->children.push_back(std::move(input));
-	PropagateUnaryCardinality(*projection);
 	return projection;
 }
 
@@ -568,8 +543,9 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 				part_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 				if (!part_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind DISTINCT ON partition expression");
-				PromoteScalarSubqueryExpression(part_expr, input, *this);
 				part_expr = RewriteToProducedBinding(input.get(), std::move(part_expr));
+				if (PromoteScalarSubqueryExpression(part_expr, input, *this))
+					part_expr = RewriteToProducedBinding(input.get(), std::move(part_expr));
 			}
 			window->partitions.push_back(std::move(part_expr));
 		}
@@ -600,8 +576,9 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 					order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 					if (!order_node.expression)
 						throw yaap::UnsupportedQueryException("Failed to bind DISTINCT ON order expression");
-					PromoteScalarSubqueryExpression(order_node.expression, input, *this);
 					order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+					if (PromoteScalarSubqueryExpression(order_node.expression, input, *this))
+						order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
 				}
 				window->orders.push_back(std::move(order_node));
 			}
@@ -620,7 +597,6 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 		window->output_names.push_back("row_number");
 
 		window->children.push_back(std::move(input));
-		PropagateUnaryCardinality(*window);
 
 		const yaap::TableIndex win_table = window->table_index;
 		auto rn_ref = std::make_unique<yaap::BoundColumnRefExpression>(
@@ -631,7 +607,6 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 		filter_op->expressions.push_back(
 			yaap::MakeBoundComparison("=", std::move(rn_ref), std::move(one_const)));
 		filter_op->children.push_back(std::move(window));
-		PropagateUnaryCardinality(*filter_op);
 
 		auto post_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 		post_proj->expressions.reserve(inner_outputs.size());
@@ -642,10 +617,10 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 			post_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
 				out_col.binding, out_col.table_name, out_col.name, out_col.logical_type));
 			post_proj->output_names.push_back(out_col.name);
-			post_proj->output_semantic_keys.push_back(out_col.semantic_key);
+			post_proj->output_semantic_keys.push_back(
+				!out_col.raw_semantic_key.empty() ? out_col.raw_semantic_key : out_col.semantic_key);
 		}
 		post_proj->children.push_back(std::move(filter_op));
-		PropagateUnaryCardinality(*post_proj);
 
 		auto post_outputs = CollectProducedOutputs(post_proj.get());
 		for (auto &entry : pg_bindings_)
@@ -679,14 +654,14 @@ QueryBinder::BindDistinct(::Query *pg_query, std::unique_ptr<yaap::LogicalOperat
 			distinct_expr = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!distinct_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind DISTINCT expression");
-			PromoteScalarSubqueryExpression(distinct_expr, input, *this);
 			distinct_expr = RewriteToProducedBinding(input.get(), std::move(distinct_expr));
+			if (PromoteScalarSubqueryExpression(distinct_expr, input, *this))
+				distinct_expr = RewriteToProducedBinding(input.get(), std::move(distinct_expr));
 		}
 		distinct->expressions.push_back(std::move(distinct_expr));
 	}
 
 	distinct->children.push_back(std::move(input));
-	PropagateUnaryCardinality(*distinct);
 	return distinct;
 }
 
@@ -719,14 +694,14 @@ QueryBinder::BindOrder(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 			order_node.expression = BindExpression(reinterpret_cast<::Node *>(tle->expr));
 			if (!order_node.expression)
 				throw yaap::UnsupportedQueryException("Failed to bind order by expression");
-			PromoteScalarSubqueryExpression(order_node.expression, input, *this);
 			order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
+			if (PromoteScalarSubqueryExpression(order_node.expression, input, *this))
+				order_node.expression = RewriteToProducedBinding(input.get(), std::move(order_node.expression));
 		}
 		order_op->orders.push_back(std::move(order_node));
 	}
 
 	order_op->children.push_back(std::move(input));
-	PropagateUnaryCardinality(*order_op);
 	return order_op;
 }
 
@@ -755,7 +730,6 @@ QueryBinder::BindLimit(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator>
 	}
 
 	limit->children.push_back(std::move(input));
-	PropagateUnaryCardinality(*limit);
 	return limit;
 }
 
@@ -988,14 +962,12 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 			outer_proj->output_names.push_back(visible_names[i]);
 		}
 		outer_proj->children.push_back(std::move(plan));
-		PropagateUnaryCardinality(*outer_proj);
 		plan = std::move(outer_proj);
 	}
 
 	for (auto it = local_recursive_ctes.rbegin(); it != local_recursive_ctes.rend(); ++it)
 	{
 		(*it)->children.push_back(std::move(plan));
-		(*it)->estimated_cardinality = (*it)->children[2]->estimated_cardinality;
 		plan = std::move(*it);
 	}
 

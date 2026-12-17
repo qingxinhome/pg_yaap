@@ -480,9 +480,6 @@ BuildDependentJoin(QueryBinder &binder,
 		join->has_mark_index = true;
 	}
 
-	if (!join->children.empty() && join->children[0] != nullptr)
-		join->estimated_cardinality = join->children[0]->estimated_cardinality;
-
 	std::set<size_t> left_tables;
 	CollectOutputTables(join->children[0].get(), left_tables);
 	join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
@@ -506,8 +503,6 @@ BuildDependentJoin(QueryBinder &binder,
 			auto lim = std::make_unique<yaap::LogicalLimit>();
 			lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(
 				yaap::core::Value::Bigint(1));
-			lim->estimated_cardinality =
-				std::min<size_t>(1, join->children[1]->estimated_cardinality);
 			lim->children.push_back(std::move(join->children[1]));
 			join->children[1] = std::move(lim);
 		}
@@ -574,7 +569,8 @@ TryRewriteToProducedOutput(yaap::LogicalOperator *input,
 	if (matched_output == nullptr)
 	{
 		matched_output = find_unique([&](const ProducedOutput &output) {
-			return !output.semantic_key.empty() && output.semantic_key == fingerprint;
+			return (!output.semantic_key.empty() && output.semantic_key == fingerprint) ||
+				   (!output.raw_semantic_key.empty() && output.raw_semantic_key == fingerprint);
 		});
 	}
 	if (matched_output == nullptr)
@@ -628,12 +624,18 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 				std::string name = idx < projection->output_names.size()
 					? projection->output_names[idx]
 					: "col" + std::to_string(idx + 1);
-				outputs.push_back(MakeProducedOutput(
+				auto out = MakeProducedOutput(
 					yaap::ColumnBinding{projection->table_index, yaap::ProjectionIndex{idx}},
 					DerivedTableName(source, "proj"),
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
-					source));
+					source);
+				if (idx < projection->output_semantic_keys.size() &&
+					!projection->output_semantic_keys[idx].empty())
+				{
+					out.raw_semantic_key = projection->output_semantic_keys[idx];
+				}
+				outputs.push_back(std::move(out));
 			}
 			break;
 		}
@@ -646,12 +648,15 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 				std::string name = idx < aggregate->group_names.size()
 					? aggregate->group_names[idx]
 					: "group" + std::to_string(idx + 1);
-				outputs.push_back(MakeProducedOutput(
+				auto out = MakeProducedOutput(
 					yaap::ColumnBinding{aggregate->group_index, yaap::ProjectionIndex{idx}},
 					DerivedTableName(source, "group"),
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
-					source));
+					source);
+				if (idx < aggregate->raw_group_keys.size() && !aggregate->raw_group_keys[idx].empty())
+					out.raw_semantic_key = aggregate->raw_group_keys[idx];
+				outputs.push_back(std::move(out));
 			}
 			for (size_t idx = 0; idx < aggregate->expressions.size(); ++idx)
 			{
@@ -659,12 +664,15 @@ CollectProducedOutputs(yaap::LogicalOperator *input)
 				std::string name = idx < aggregate->aggregate_names.size()
 					? aggregate->aggregate_names[idx]
 					: "agg" + std::to_string(idx + 1);
-				outputs.push_back(MakeProducedOutput(
+				auto out = MakeProducedOutput(
 					yaap::ColumnBinding{aggregate->aggregate_index, yaap::ProjectionIndex{idx}},
 					"agg",
 					std::move(name),
 					source != nullptr ? source->return_type : LogicalType::Invalid(),
-					source));
+					source);
+				if (idx < aggregate->raw_aggregate_keys.size() && !aggregate->raw_aggregate_keys[idx].empty())
+					out.raw_semantic_key = aggregate->raw_aggregate_keys[idx];
+				outputs.push_back(std::move(out));
 			}
 			break;
 		}
@@ -1328,7 +1336,6 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 			for (auto &f : get->filters)
 				f = WrapFilterWithGuardCase(guard_expr, std::move(f));
 			auto flt = std::make_unique<yaap::LogicalFilter>();
-			flt->estimated_cardinality = op->estimated_cardinality;
 			flt->expressions.push_back(guard_expr.Copy());
 			flt->children.push_back(std::move(op));
 			op = std::move(flt);
@@ -1340,7 +1347,6 @@ InjectSubqueryBranchGuard(std::unique_ptr<yaap::LogicalOperator> &op,
 		case yaap::LogicalOperatorType::LOGICAL_DELIM_GET:
 		{
 			auto flt = std::make_unique<yaap::LogicalFilter>();
-			flt->estimated_cardinality = op->estimated_cardinality;
 			flt->expressions.push_back(guard_expr.Copy());
 			flt->children.push_back(std::move(op));
 			op = std::move(flt);
@@ -1759,7 +1765,6 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 			join->has_branch_guard = guard_has_outer_refs;
 			join->children.push_back(std::move(plan));
 			join->children.push_back(std::move(subquery_plan));
-			join->estimated_cardinality = join->children[0]->estimated_cardinality;
 			std::set<size_t> left_tables;
 			CollectOutputTables(join->children[0].get(), left_tables);
 			join->correlated_columns = CollectCorrelatedColumnsFromPlan(join->children[1].get(), left_tables);
@@ -1958,8 +1963,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 					auto filter = std::make_unique<yaap::LogicalFilter>();
 					filter->expressions = std::move(safe_early);
 					filter->children.push_back(std::move(target_plan));
-					if (filter->children.size() == 1 && filter->children[0] != nullptr)
-						filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
 					target_plan = std::move(filter);
 				}
 			}
@@ -1971,8 +1974,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			auto filter = std::make_unique<yaap::LogicalFilter>();
 			filter->expressions = std::move(rem);
 			filter->children.push_back(std::move(target_plan));
-			if (filter->children.size() == 1 && filter->children[0] != nullptr)
-				filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
 			target_plan = std::move(filter);
 		}
 		return target_plan;
@@ -2171,7 +2172,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			{
 				auto filter = std::make_unique<yaap::LogicalFilter>();
 				filter->expressions.push_back(MakeTypedBoolConst(false));
-				filter->estimated_cardinality = 0;
 				filter->children.push_back(std::move(plan));
 				return filter;
 			}
@@ -2216,8 +2216,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		auto filter = std::make_unique<yaap::LogicalFilter>();
 		filter->expressions = std::move(pure_filters);
 		filter->children.push_back(std::move(plan));
-		if (filter->children.size() == 1 && filter->children[0] != nullptr)
-			filter->estimated_cardinality = filter->children[0]->estimated_cardinality;
 		plan = std::move(filter);
 	}
 
@@ -2230,7 +2228,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		if (!onetime_pure_filters.empty())
 		{
 			auto gflt = std::make_unique<yaap::LogicalFilter>();
-			gflt->estimated_cardinality = 1;
 			gflt->expressions = std::move(onetime_pure_filters);
 			gflt->children.push_back(std::move(gate_plan));
 			gate_plan = std::move(gflt);
@@ -2275,7 +2272,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		if (!onetime_subq_conjuncts.empty())
 			gate_plan = apply_subq_conjuncts(std::move(gate_plan), onetime_subq_conjuncts);
 		auto gproj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-		gproj->estimated_cardinality = 1;
+		gproj->is_onetime_gate = true;
 		gproj->preserve_throwing_expressions = plan_blocks_pg_pullup(plan_blocks_pg_pullup, plan.get());
 		gproj->expressions.push_back(MakeTypedBoolConst(true));
 		gproj->output_names.push_back("__yaap_onetime_gate");
@@ -2293,10 +2290,9 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		}
 
 		auto is_explicit_onetime_gate = [](const yaap::LogicalOperator *op) noexcept {
-			if (op == nullptr || op->type != yaap::LogicalOperatorType::LOGICAL_PROJECTION)
-				return false;
-			const auto *p = static_cast<const yaap::LogicalProjection *>(op);
-			return p->output_names.size() == 1 && p->output_names[0] == "__yaap_onetime_gate";
+			return op != nullptr &&
+				   op->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION &&
+				   static_cast<const yaap::LogicalProjection *>(op)->is_onetime_gate;
 		};
 		if (*gate_slot != nullptr &&
 			(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
@@ -2314,13 +2310,12 @@ BindFilterWithSubqueries(QueryBinder &binder,
 				inner_gate_proj->preserve_throwing_expressions ||
 				gproj->preserve_throwing_expressions;
 			auto gate_cp = std::make_unique<yaap::LogicalCrossProduct>();
-			gate_cp->estimated_cardinality = 1;
 			gate_cp->children.push_back(std::move((*gate_slot)->children[1]));
 			gate_cp->children.push_back(std::move(gproj));
 
 			auto combined_gproj =
 				std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-			combined_gproj->estimated_cardinality = 1;
+			combined_gproj->is_onetime_gate = true;
 			combined_gproj->preserve_throwing_expressions = combined_preserve;
 			combined_gproj->expressions.push_back(MakeTypedBoolConst(true));
 			combined_gproj->output_names.push_back("__yaap_onetime_gate");
@@ -2330,7 +2325,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		else
 		{
 			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
-			cp->estimated_cardinality = (*gate_slot != nullptr) ? (*gate_slot)->estimated_cardinality : 1;
 			cp->children.push_back(std::move(*gate_slot));
 			cp->children.push_back(std::move(gproj));
 			*gate_slot = std::move(cp);
@@ -2400,19 +2394,39 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		return expression;
 
 	yaap::LogicalOperator *eff_input = SkipTransparentOperators(input);
-	while (eff_input &&
-		   ((eff_input->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
-			 eff_input->children.size() == 2 && eff_input->children[1] != nullptr) ||
-			(eff_input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE &&
-			 eff_input->children.size() == 3 && eff_input->children[2] != nullptr)))
+	while (eff_input)
 	{
-		eff_input = SkipTransparentOperators(
-			eff_input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE
-				? eff_input->children[2].get()
-				: eff_input->children[1].get());
+		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+			eff_input->children.size() == 2 && eff_input->children[1] != nullptr)
+		{
+			eff_input = SkipTransparentOperators(eff_input->children[1].get());
+			continue;
+		}
+		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE &&
+			eff_input->children.size() == 3 && eff_input->children[2] != nullptr)
+		{
+			eff_input = SkipTransparentOperators(eff_input->children[2].get());
+			continue;
+		}
+		if ((eff_input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			 eff_input->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+			 eff_input->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+			eff_input->children.size() == 2 && eff_input->children[0] != nullptr)
+		{
+			auto *j = static_cast<yaap::LogicalComparisonJoin *>(eff_input);
+			if (j->join_type == yaap::JOIN_SINGLE ||
+				j->join_type == yaap::JOIN_MARK ||
+				j->join_type == yaap::JOIN_SEMI ||
+				j->join_type == yaap::JOIN_ANTI)
+			{
+				eff_input = SkipTransparentOperators(eff_input->children[0].get());
+				continue;
+			}
+		}
+		break;
 	}
 
-	if (ExprHasDynamicProducedRef(expression.get()))
+	if (eff_input != nullptr && ExprHasDynamicProducedRef(expression.get()))
 	{
 		const std::string raw_fp = ExpressionSemanticKey(expression.get());
 		if (eff_input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
@@ -2471,7 +2485,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 			auto *proj = static_cast<yaap::LogicalProjection *>(eff_input);
 			for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 			{
-				if (ExpressionSemanticKey(proj->expressions[idx].get()) == raw_fp)
+				if (ExpressionSemanticKey(proj->expressions[idx].get()) == raw_fp ||
+					(idx < proj->output_semantic_keys.size() &&
+					 !proj->output_semantic_keys[idx].empty() &&
+					 proj->output_semantic_keys[idx] == raw_fp))
 				{
 					auto *src = proj->expressions[idx].get();
 					const LogicalType lt = MergeRewrittenColumnType(
@@ -2819,7 +2836,10 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		auto *proj = static_cast<yaap::LogicalProjection *>(input);
 		for (size_t idx = 0; idx < proj->expressions.size(); ++idx)
 		{
-			if (ExpressionSemanticKey(proj->expressions[idx].get()) == fingerprint)
+			if (ExpressionSemanticKey(proj->expressions[idx].get()) == fingerprint ||
+				(idx < proj->output_semantic_keys.size() &&
+				 !proj->output_semantic_keys[idx].empty() &&
+				 proj->output_semantic_keys[idx] == fingerprint))
 			{
 				auto *src = proj->expressions[idx].get();
 				const LogicalType lt = MergeRewrittenColumnType(
@@ -3009,13 +3029,21 @@ RewriteToProducedBinding(yaap::LogicalOperator *input,
 		return false;
 	};
 
-	if (input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	if ((input->type == yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+		 input->type == yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+		 input->type == yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
 		input->children.size() == 2 && input->children[0] != nullptr)
 	{
 		auto *join = static_cast<yaap::LogicalComparisonJoin *>(input);
-		if ((join->join_type == yaap::JOIN_SEMI || join->join_type == yaap::JOIN_ANTI) &&
-			is_setop_chain(input->children[0].get()))
+		if (join->join_type == yaap::JOIN_SINGLE ||
+			join->join_type == yaap::JOIN_MARK ||
+			join->join_type == yaap::JOIN_SEMI ||
+			join->join_type == yaap::JOIN_ANTI)
+		{
+			if (auto produced = TryRewriteToProducedOutput(input, expression.get(), fingerprint))
+				return produced;
 			return RewriteToProducedBinding(input->children[0].get(), std::move(expression));
+		}
 	}
 
 	if (input->type == yaap::LogicalOperatorType::LOGICAL_SET_OPERATION)
@@ -3202,7 +3230,6 @@ WrapArraySublinkPlan(QueryBinder &binder,
 
 	auto agg_op = std::make_unique<yaap::LogicalAggregate>(
 		binder.GenerateTableIndex(), binder.GenerateTableIndex());
-	agg_op->estimated_cardinality = 1;
 	agg_op->aggregate_names.push_back("array_agg");
 	agg_op->expressions.push_back(std::move(agg_fn));
 	agg_op->children.push_back(std::move(agg_input));
@@ -3221,7 +3248,6 @@ WrapArraySublinkPlan(QueryBinder &binder,
 	coal_fn->children.push_back(std::move(empty_arr_const));
 
 	auto out_proj = std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
-	out_proj->estimated_cardinality = 1;
 	out_proj->output_names.push_back("array");
 	out_proj->expressions.push_back(std::move(coal_fn));
 	out_proj->children.push_back(std::move(agg_op));

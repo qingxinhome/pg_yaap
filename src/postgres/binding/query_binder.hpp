@@ -108,8 +108,6 @@ private:
 	bool TryLookupRegisteredColumnType(::Var *var, yaap::core::LogicalType &out_lt);
 	size_t EstimateBaseCardinality(::RangeTblEntry *rte);
 	void RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::LogicalOperator *plan);
-	void PropagateUnaryCardinality(yaap::LogicalOperator &op);
-	void PropagateCrossProductCardinality(yaap::LogicalCrossProduct &op);
 
 	yaap::core::TypeRegistry &type_registry_;
 	QueryBinder *parent_ = nullptr;
