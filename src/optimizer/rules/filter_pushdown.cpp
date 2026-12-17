@@ -597,6 +597,7 @@ bool SubtreeIsStaticallyEmpty(const LogicalOperator* op) {
 }
 
 bool SubtreeIsPullUpEmpty(const LogicalOperator* op);
+bool SubtreeIsPlanTimePullUpEmpty(const LogicalOperator* op);
 
 bool ExprContainsNoExecAcl(const Expression* e) noexcept {
     if (!e) {
@@ -657,6 +658,12 @@ bool ExprContainsNoExecAcl(const Expression* e) noexcept {
     }
 }
 
+std::unique_ptr<BoundConstantExpression> MakeFalseConstant(bool from_runtime_contradiction = false) {
+    auto c = std::make_unique<BoundConstantExpression>(core::Value::Boolean(false));
+    c->from_runtime_contradiction = from_runtime_contradiction;
+    return c;
+}
+
 bool ExprListHasConstFalseOrNull(const std::vector<std::unique_ptr<Expression>>& exprs) noexcept {
     for (const auto& e : exprs) {
         if (!e || e->type != ExpressionType::BOUND_CONSTANT) continue;
@@ -664,8 +671,10 @@ bool ExprListHasConstFalseOrNull(const std::vector<std::unique_ptr<Expression>>&
         /* Match PostgreSQL 18's restriction_is_always_false: top-level plan-time
          * FALSE/NULL and top-level NullTest (Var IS NULL / NOT (Var IS NOT NULL))
          * on a NOT NULL column turn the relation into a dummy One-Time Filter: false
-         * (pruning sibling quals), whereas CASE-folded runtime_derived FALSE keeps
-         * sibling quals so ExecutorStart enforces function ACLs. */
+         * (pruning sibling quals), whereas CASE-folded runtime_derived FALSE or
+         * runtime self-comparison contradictions (col > col) do not become
+         * plan-time dummy paths in PostgreSQL. */
+        if (c->from_runtime_contradiction) continue;
         if (c->runtime_derived && !c->from_not_null_test) continue;
         if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0) continue;
         if (c->IsNull()) return true;
@@ -682,7 +691,7 @@ bool ExprListHasPlanTimeConstFalseOrNull(const std::vector<std::unique_ptr<Expre
     for (const auto& e : exprs) {
         if (!e || e->type != ExpressionType::BOUND_CONSTANT) continue;
         const auto* c = static_cast<const BoundConstantExpression*>(e.get());
-        if (c->runtime_derived) continue;
+        if (c->runtime_derived || c->from_runtime_contradiction) continue;
         if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0) continue;
         if (c->IsNull()) return true;
         if (c->return_type.id == core::LogicalTypeId::BOOLEAN &&
@@ -706,7 +715,8 @@ bool IsDummyRootedGateSubtree(const LogicalOperator* op);
 
 void ForceSubtreeScansEmpty(LogicalOperator* op,
                             bool preserve_limit_barrier = false,
-                            bool clear_onetime_gates = false) {
+                            bool clear_onetime_gates = false,
+                            bool from_runtime_contradiction = false) {
     if (!op) {
         return;
     }
@@ -726,17 +736,19 @@ void ForceSubtreeScansEmpty(LogicalOperator* op,
     op->estimated_cardinality = 0;
     if (op->type == LogicalOperatorType::LOGICAL_GET) {
         auto* get = static_cast<LogicalGet*>(op);
+        const bool keep_plan_false = ExprListHasConstFalseOrNull(get->filters);
         get->filters.clear();
         get->filters.push_back(
-            std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+            MakeFalseConstant(from_runtime_contradiction && !keep_plan_false));
         return;
     }
     if (op->type == LogicalOperatorType::LOGICAL_FILTER &&
         (clear_onetime_gates || !preserve_limit_barrier || SubtreeIsPullUpEmpty(op))) {
         auto* filter = static_cast<LogicalFilter*>(op);
+        const bool keep_plan_false = ExprListHasConstFalseOrNull(filter->expressions);
         filter->expressions.clear();
         filter->expressions.push_back(
-            std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+            MakeFalseConstant(from_runtime_contradiction && !keep_plan_false));
     }
     if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
         auto* agg = static_cast<LogicalAggregate*>(op);
@@ -746,13 +758,15 @@ void ForceSubtreeScansEmpty(LogicalOperator* op,
             op->estimated_cardinality = 1;
             if (!op->children.empty()) {
                 ForceSubtreeScansEmpty(
-                    op->children[0].get(), preserve_limit_barrier, clear_onetime_gates);
+                    op->children[0].get(), preserve_limit_barrier,
+                    clear_onetime_gates, from_runtime_contradiction);
             }
             return;
         }
     }
     for (auto& ch : op->children) {
-        ForceSubtreeScansEmpty(ch.get(), preserve_limit_barrier, clear_onetime_gates);
+        ForceSubtreeScansEmpty(ch.get(), preserve_limit_barrier,
+                               clear_onetime_gates, from_runtime_contradiction);
     }
 }
 
@@ -954,6 +968,66 @@ bool SubtreeIsPullUpEmpty(const LogicalOperator* op) {
             }
             const bool l_empty = SubtreeIsPullUpEmpty(j->children[0].get());
             const bool r_empty = SubtreeIsPullUpEmpty(j->children[1].get());
+            if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI) {
+                return l_empty || r_empty;
+            }
+            if (j->join_type == JOIN_LEFT || j->join_type == JOIN_ANTI ||
+                j->join_type == JOIN_MARK || j->join_type == JOIN_SINGLE) {
+                return l_empty;
+            }
+            if (j->join_type == JOIN_RIGHT) {
+                return r_empty;
+            }
+            if (j->join_type == JOIN_FULL) {
+                return l_empty && r_empty;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+bool SubtreeIsPlanTimePullUpEmpty(const LogicalOperator* op) {
+    if (!op) {
+        return false;
+    }
+    switch (op->type) {
+        case LogicalOperatorType::LOGICAL_LIMIT:
+        case LogicalOperatorType::LOGICAL_WINDOW:
+        case LogicalOperatorType::LOGICAL_DISTINCT:
+            return false;
+        case LogicalOperatorType::LOGICAL_FILTER: {
+            const auto* f = static_cast<const LogicalFilter*>(op);
+            if (ExprListHasConstFalseOrNull(f->expressions)) {
+                return true;
+            }
+            return !f->children.empty() && SubtreeIsPlanTimePullUpEmpty(f->children[0].get());
+        }
+        case LogicalOperatorType::LOGICAL_GET:
+            return ExprListHasConstFalseOrNull(static_cast<const LogicalGet*>(op)->filters);
+        case LogicalOperatorType::LOGICAL_VALUES:
+            return static_cast<const LogicalValues*>(op)->rows.empty();
+        case LogicalOperatorType::LOGICAL_PROJECTION:
+        case LogicalOperatorType::LOGICAL_ORDER:
+        case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+            return !op->children.empty() && SubtreeIsPlanTimePullUpEmpty(op->children[0].get());
+        case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+            return op->children.size() == 2 &&
+                   (SubtreeIsPlanTimePullUpEmpty(op->children[0].get()) ||
+                    SubtreeIsPlanTimePullUpEmpty(op->children[1].get()));
+        case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+        case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+        case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+            const auto* j = static_cast<const LogicalComparisonJoin*>(op);
+            if (j->children.size() != 2) {
+                return false;
+            }
+            if (j->join_type == JOIN_INNER && ExprListHasConstFalseOrNull(j->conditions)) {
+                return true;
+            }
+            const bool l_empty = SubtreeIsPlanTimePullUpEmpty(j->children[0].get());
+            const bool r_empty = SubtreeIsPlanTimePullUpEmpty(j->children[1].get());
             if (j->join_type == JOIN_INNER || j->join_type == JOIN_SEMI) {
                 return l_empty || r_empty;
             }
@@ -1252,14 +1326,17 @@ size_t FindMaxTableIndexInPlan(const LogicalOperator* op) {
     return best;
 }
 
-void ForceSubtreeScansEmptyIfSafe(LogicalOperator* op) {
+void ForceSubtreeScansEmptyIfSafe(LogicalOperator* op,
+                                  bool from_runtime_contradiction = false) {
     if (!op) {
         return;
     }
     if (SubtreeIsPullUpEmpty(op)) {
-        ForceSubtreeScansEmpty(op, /*preserve_limit_barrier=*/false);
+        ForceSubtreeScansEmpty(op, /*preserve_limit_barrier=*/false,
+                               /*clear_onetime_gates=*/false, from_runtime_contradiction);
     } else if (IsSubplanGuaranteedNonThrowing(op)) {
-        ForceSubtreeScansEmpty(op, /*preserve_limit_barrier=*/true);
+        ForceSubtreeScansEmpty(op, /*preserve_limit_barrier=*/true,
+                               /*clear_onetime_gates=*/false, from_runtime_contradiction);
     }
 }
 
@@ -2055,10 +2132,6 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoProjection(std::unique_
         projection_plan->estimated_cardinality = projection->children[0]->estimated_cardinality;
     }
 
-    std::unique_ptr<LogicalOperator> result_plan = keep_filters.empty()
-        ? std::move(projection_plan)
-        : MakeFilterNode(std::move(projection_plan), std::move(keep_filters));
-
     if (!zero_table_gate_filters.empty()) {
         bool zero_gate_safe = true;
         for (const auto& zf : zero_table_gate_filters) {
@@ -2067,29 +2140,38 @@ std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoProjection(std::unique_
                 break;
             }
         }
-        auto* base_proj = static_cast<LogicalProjection*>(
-            result_plan->type == LogicalOperatorType::LOGICAL_PROJECTION
-                ? result_plan.get()
-                : result_plan->children[0].get());
-        if (zero_gate_safe &&
-            SubtreeIsPullUpEmpty(base_proj->children[0].get()) &&
-            IsSubplanGuaranteedNonThrowing(base_proj->children[0].get())) {
-            ForceSubtreeScansEmpty(base_proj->children[0].get());
-            result_plan->estimated_cardinality = 0;
-            return result_plan;
+        const bool plan_pullup_empty =
+            SubtreeIsPlanTimePullUpEmpty(projection->children[0].get()) &&
+            IsSubplanGuaranteedNonThrowing(projection->children[0].get());
+        if (plan_pullup_empty ||
+            (zero_gate_safe &&
+             SubtreeIsPullUpEmpty(projection->children[0].get()) &&
+             IsSubplanGuaranteedNonThrowing(projection->children[0].get()))) {
+            ForceSubtreeScansEmpty(
+                projection->children[0].get(),
+                /*preserve_limit_barrier=*/false,
+                /*clear_onetime_gates=*/plan_pullup_empty,
+                /*from_runtime_contradiction=*/!plan_pullup_empty);
+            projection_plan->estimated_cardinality = 0;
+        } else {
+            std::unique_ptr<LogicalOperator> gate_plan =
+                std::make_unique<LogicalDummyScan>(AllocTableIndex());
+            gate_plan->estimated_cardinality = 1;
+            gate_plan = Rewrite(MakeFilterNode(std::move(gate_plan), std::move(zero_table_gate_filters)));
+            auto cp = std::make_unique<LogicalCrossProduct>();
+            cp->estimated_cardinality =
+                (gate_plan->estimated_cardinality == 0) ? 0 : projection->children[0]->estimated_cardinality;
+            cp->children.push_back(std::move(projection->children[0]));
+            cp->children.push_back(std::move(gate_plan));
+            projection_plan->estimated_cardinality = cp->estimated_cardinality;
+            projection->children[0] = std::move(cp);
         }
-        std::unique_ptr<LogicalOperator> gate_plan =
-            std::make_unique<LogicalDummyScan>(AllocTableIndex());
-        gate_plan->estimated_cardinality = 1;
-        gate_plan = Rewrite(MakeFilterNode(std::move(gate_plan), std::move(zero_table_gate_filters)));
-        auto cp = std::make_unique<LogicalCrossProduct>();
-        cp->estimated_cardinality =
-            (gate_plan->estimated_cardinality == 0) ? 0 : result_plan->estimated_cardinality;
-        cp->children.push_back(std::move(result_plan));
-        cp->children.push_back(std::move(gate_plan));
-        return cp;
     }
-    return result_plan;
+
+    if (keep_filters.empty()) {
+        return projection_plan;
+    }
+    return MakeFilterNode(std::move(projection_plan), std::move(keep_filters));
 }
 
 std::unique_ptr<LogicalOperator> FilterPushdown::PushIntoAggregate(std::unique_ptr<LogicalOperator> filter_plan) {
@@ -2272,16 +2354,19 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
             ForceSubtreeScansEmpty(
                 plan->children[0].get(),
                 /*preserve_limit_barrier=*/false,
-                /*clear_onetime_gates=*/has_plan_false);
+                /*clear_onetime_gates=*/has_plan_false,
+                /*from_runtime_contradiction=*/false);
         } else {
-            ForceSubtreeScansEmptyIfSafe(plan->children[0].get());
+            ForceSubtreeScansEmptyIfSafe(
+                plan->children[0].get(),
+                /*from_runtime_contradiction=*/true);
         }
         if (has_const_false ||
             (!ExprListHasNoExecAcl(filter->expressions) &&
              IsSubplanGuaranteedNonThrowing(plan->children[0].get()))) {
             filter->expressions.clear();
             filter->expressions.push_back(
-                std::make_unique<BoundConstantExpression>(core::Value::Boolean(false)));
+                MakeFalseConstant(/*from_runtime_contradiction=*/!has_const_false));
         }
         plan->estimated_cardinality = 0;
         return plan;
@@ -2915,11 +3000,20 @@ std::unique_ptr<LogicalOperator> FilterPushdown::Rewrite(std::unique_ptr<Logical
 						? std::move(join_plan)
 						: Rewrite(MakeFilterNode(std::move(join_plan), std::move(non_single_filters)));
 
+					const bool plan_pullup_empty = SubtreeIsPlanTimePullUpEmpty(base_plan.get());
 					if (SubtreeIsPullUpEmpty(base_plan.get()) &&
 						IsSubplanGuaranteedNonThrowing(base_plan.get())) {
-						ForceSubtreeScansEmpty(base_plan.get());
-						if (IsSubplanGuaranteedNonThrowing(gate_plan.get())) {
-							ForceSubtreeScansEmpty(gate_plan.get());
+						ForceSubtreeScansEmpty(
+							base_plan.get(),
+							/*preserve_limit_barrier=*/false,
+							/*clear_onetime_gates=*/plan_pullup_empty,
+							/*from_runtime_contradiction=*/!plan_pullup_empty);
+						if (plan_pullup_empty || IsSubplanGuaranteedNonThrowing(gate_plan.get())) {
+							ForceSubtreeScansEmpty(
+								gate_plan.get(),
+								/*preserve_limit_barrier=*/false,
+								/*clear_onetime_gates=*/plan_pullup_empty,
+								/*from_runtime_contradiction=*/!plan_pullup_empty);
 							gate_plan->estimated_cardinality = 0;
 						}
 					}
@@ -3510,7 +3604,7 @@ void PropagateEmptySubtreesIfSafe(LogicalOperator* op) {
     auto is_pullup_empty_vs_dummy_gate = [](const LogicalOperator* empty_side,
                                             const LogicalOperator* gate_side) {
         return empty_side && gate_side &&
-               SubtreeIsPullUpEmpty(empty_side) &&
+               SubtreeIsPlanTimePullUpEmpty(empty_side) &&
                IsSubplanGuaranteedNonThrowing(empty_side) &&
                IsDummyRootedGateSubtree(gate_side);
     };
@@ -3522,13 +3616,18 @@ void PropagateEmptySubtreesIfSafe(LogicalOperator* op) {
             is_pullup_empty_vs_dummy_gate(op->children[0].get(), op->children[1].get()) ||
             is_pullup_empty_vs_dummy_gate(op->children[1].get(), op->children[0].get());
         if (c0_auth_empty || c1_auth_empty || pullup_kills_gate) {
-            ForceSubtreeScansEmpty(op->children[0].get());
-            ForceSubtreeScansEmpty(op->children[1].get());
+            ForceSubtreeScansEmpty(op->children[0].get(), /*preserve_limit_barrier=*/false,
+                                   /*clear_onetime_gates=*/pullup_kills_gate);
+            ForceSubtreeScansEmpty(op->children[1].get(), /*preserve_limit_barrier=*/false,
+                                   /*clear_onetime_gates=*/pullup_kills_gate);
             op->estimated_cardinality = 0;
         } else if (SubtreeIsStaticallyEmpty(op->children[0].get()) ||
                    SubtreeIsStaticallyEmpty(op->children[1].get())) {
-            ForceSubtreeScansEmptyIfSafe(op->children[0].get());
-            ForceSubtreeScansEmptyIfSafe(op->children[1].get());
+            const bool plan_empty =
+                SubtreeIsPlanTimePullUpEmpty(op->children[0].get()) ||
+                SubtreeIsPlanTimePullUpEmpty(op->children[1].get());
+            ForceSubtreeScansEmptyIfSafe(op->children[0].get(), !plan_empty);
+            ForceSubtreeScansEmptyIfSafe(op->children[1].get(), !plan_empty);
             op->estimated_cardinality = 0;
         }
     } else if ((op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||

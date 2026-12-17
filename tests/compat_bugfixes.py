@@ -3752,11 +3752,11 @@ ANALYZE r49773_base;
 ANALYZE r49773_one;
 ANALYZE r49773_orders;
 ANALYZE r49773_items;
-ANALYZE r49773_dirty_empty;
 
 BEGIN;
 INSERT INTO r49773_dirty_empty SELECT i, repeat('x', 64) FROM generate_series(1, 250) i;
 ROLLBACK;
+ANALYZE r49773_dirty_empty;
 
 CREATE TABLE r49773_roworder (
     rn int NOT NULL,
@@ -3832,7 +3832,8 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
             'r49773_dirty_empty_cross_join_throwing_to_ascii_lateral',
             'SELECT e.id, sub.s '
             'FROM r49773_dirty_empty e, '
-            'LATERAL (SELECT pg_catalog.to_ascii(o.utf8_txt) AS s FROM r49773_one o LIMIT ALL) sub;',
+            'LATERAL (SELECT pg_catalog.to_ascii(o.utf8_txt) AS s '
+            '         FROM r49773_one o CROSS JOIN r49773_orders ord LIMIT ALL) sub;',
             expect_yaap=True,
             workers_list=(1, 2),
         )
@@ -3848,7 +3849,7 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
             'r49773_throwing_single_join_guard_runs_before_throwing_base_filter',
             'SELECT a.id FROM r49773_base a '
             'WHERE (10 / (SELECT max(val) FROM r49773_one)) > a.id '
-            '  AND pg_catalog.int4range(NULL, NULL, a.bad_flags) IS NULL;',
+            "  AND pg_catalog.int4range(NULL, NULL, a.bad_flags) = pg_catalog.int4range(1, 2, '[]');",
             expect_yaap=True,
             workers_list=(1, 2),
         )
@@ -3970,6 +3971,16 @@ GRANT SELECT ON r49773_base, r49773_one, r49773_orders, r49773_items, r49773_dir
             'SELECT o.id '
             'FROM r49773_orders o LEFT JOIN r49773_items i ON o.id = i.order_id AND i.qty < 0 '
             'WHERE COALESCE(i.qty, 42) IS NULL;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49773_rv_union_all_zero_table_gate_preserves_branch_width',
+            "SELECT s, id FROM ("
+            "  SELECT pg_catalog.btrim('abc'::text) AS s, id FROM r49773_base WHERE id = 20 "
+            "  UNION ALL "
+            "  SELECT bad_flags AS s, id FROM r49773_base WHERE id = 999"
+            ") u WHERE u.s = 'abc' ORDER BY id;",
             expect_yaap=True,
             workers_list=(1, 2),
         )
