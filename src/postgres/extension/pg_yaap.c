@@ -2346,8 +2346,10 @@ typedef struct YaapInlineSubqConstCtx
 } YaapInlineSubqConstCtx;
 
 static Node *
-pg_yaap_inline_subq_const_mutator(Node *node, YaapInlineSubqConstCtx *ictx)
+pg_yaap_inline_subq_const_mutator(Node *node, void *context)
 {
+	YaapInlineSubqConstCtx *ictx = (YaapInlineSubqConstCtx *) context;
+
 	if (node == NULL)
 		return NULL;
 	if (IsA(node, Var))
@@ -2381,12 +2383,12 @@ pg_yaap_inline_subq_const_mutator(Node *node, YaapInlineSubqConstCtx *ictx)
 		ictx->sublevels_up++;
 		res = (Node *) query_tree_mutator((Query *) node,
 										  pg_yaap_inline_subq_const_mutator,
-										  (void *) ictx,
+										  context,
 										  QTW_DONT_COPY_QUERY);
 		ictx->sublevels_up--;
 		return res;
 	}
-	return expression_tree_mutator(node, pg_yaap_inline_subq_const_mutator, (void *) ictx);
+	return expression_tree_mutator(node, pg_yaap_inline_subq_const_mutator, context);
 }
 
 static void
