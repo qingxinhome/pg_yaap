@@ -286,6 +286,7 @@ def teardown_schema():
 DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;
 DROP ROLE IF EXISTS yaap_acl_unpriv_{os.getpid()};
 DROP ROLE IF EXISTS yaap_r49517_unpriv_{os.getpid()};
+DROP ROLE IF EXISTS yaap_r49844_unpriv_{os.getpid()};
 """)
 
 
@@ -4031,6 +4032,7 @@ def main():
         test_sqlsmith_run_49517828515_fixes()
         test_sqlsmith_run_49589314924_fixes()
         test_sqlsmith_run_49773216798_fixes()
+        test_sqlsmith_run_49844975630_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -4228,6 +4230,285 @@ ANALYZE r49589_bigger_throw;
         expect_yaap=False,
         workers_list=(1, 2),
     )
+
+
+def test_sqlsmith_run_49844975630_fixes():
+    """Regression coverage for Nightly SQLsmith Run #49844975630 (Issues #102-#106 & catalog permission parity)."""
+    unpriv_role = f'yaap_r49844_unpriv_{os.getpid()}'
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+DROP ROLE IF EXISTS {unpriv_role};
+CREATE ROLE {unpriv_role} NOLOGIN;
+
+CREATE TABLE r49844_extremes (
+    id int PRIMARY KEY,
+    i2 smallint,
+    i4 int,
+    f4 float4,
+    f8 float8,
+    b bool
+);
+INSERT INTO r49844_extremes VALUES
+  (1, 0,    2147483647, '-0.0'::float4, '-0.0'::float8, true),
+  (2, -100, 10,         '-0.0'::float4, '10.0'::float8, false),
+  (3, 42,   5,          '0.0'::float4,  '99.0'::float8, true);
+
+CREATE TABLE r49844_one (
+    id int PRIMARY KEY,
+    ch char(1) NOT NULL
+);
+INSERT INTO r49844_one VALUES (1, 'A');
+
+CREATE TABLE r49844_big (
+    id int PRIMARY KEY,
+    grp int NOT NULL,
+    payload text NOT NULL
+);
+INSERT INTO r49844_big
+SELECT g, g % 16, 'p_' || lpad((g % 50)::text, 4, '0')
+FROM generate_series(1, 400) g;
+
+ANALYZE r49844_extremes;
+ANALYZE r49844_one;
+ANALYZE r49844_big;
+
+GRANT USAGE ON SCHEMA {SCHEMA} TO {unpriv_role};
+GRANT SELECT ON r49844_extremes, r49844_one, r49844_big TO {unpriv_role};
+""")
+    role_setup = f'SET ROLE {unpriv_role};\n'
+    try:
+        # 1. Issue #102 (8d2f2a5ba782): NormalizeExistsStyleMarkFilters must NOT split a
+        #    throwing bpchar(..., i4=INT_MAX) conjunct below JOIN_SINGLE away from a cheaper
+        #    non-throwing JOIN_SINGLE conjunct that rejects the row first.
+        assert_parity(
+            'r49844_issue102_mark_cleanup_preserves_single_join_qual_ordering',
+            'SELECT NULL AS c4 FROM r49844_extremes AS ref_0 '
+            'WHERE pg_catalog.bpchar(NULLIF((SELECT ch FROM r49844_one LIMIT 1), (SELECT NULL)), ref_0.i4, ref_0.b) '
+            '      ~~ (SELECT NULL FROM r49844_one) '
+            '  AND (pg_catalog.float4(CAST((SELECT i2 FROM r49844_extremes ORDER BY id LIMIT 1 OFFSET 2) AS int2)) = ref_0.f8 '
+            '       OR CAST(NULL AS lseg) = CAST(NULL AS lseg));',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 2. Issue #103 (9210111d3f35): disconnected <= 1-row empty/singleton component
+        #    seeds JoinOrderOptimizer ahead of residual non-equi Cartesian joins.
+        assert_parity(
+            'r49844_issue103_disconnected_empty_component_seeds_before_residual_join',
+            'SELECT count(*) '
+            'FROM (SELECT id FROM r49844_one WHERE id < 0 LIMIT 1) tiny, '
+            '     r49844_big a '
+            'INNER JOIN r49844_big b ON a.id < b.id;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 3. Issue #104 (cedbaddf61e8): unreferenced non-throwing WINDOW over LATERAL
+        #    with a LOGICAL_DUMMY one-time gate prunes cleanly without hanging.
+        assert_parity(
+            'r49844_issue104_unused_window_over_lateral_with_dummy_gate_prunes',
+            'SELECT sub.id '
+            'FROM ('
+            '  SELECT a.id, '
+            '         row_number() OVER (PARTITION BY b.grp ORDER BY a.id, b.id) AS unused_rn '
+            '  FROM r49844_big a, '
+            '  LATERAL (SELECT id, grp FROM r49844_big WHERE (SELECT max(id) FROM r49844_one) = 1) b '
+            '  WHERE a.id = b.id '
+            '  LIMIT 20'
+            ') sub ORDER BY sub.id;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 4. Issue #106 (d5978db110a2): window AVG(-0.0::float4/float8) normalizes -0.0 to +0.0
+        #    across partitioned, running, sliding, and unpartitioned streaming frames.
+        assert_parity(
+            'r49844_issue106_window_avg_negative_zero_float_sign_parity',
+            'SELECT id, '
+            '  (avg(f8) OVER ())::text AS w_all_f8, '
+            '  (avg(f4) OVER ())::text AS w_all_f4, '
+            '  (avg(f8) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW))::text AS w_cur_f8, '
+            '  (avg(f4) OVER (PARTITION BY b ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW))::text AS w_slide_f4 '
+            'FROM r49844_extremes WHERE id <= 2 ORDER BY id;',
+            expect_yaap=True,
+            test_jit_modes=True,
+            workers_list=(1, 2),
+        )
+
+        # 4b. Pulled-up subquery constant propagation (71a7216e845f) folds NULLIF(s.c, s.c)
+        #     to plan-time NULL while preserving distinct branch constants in UNION ALL and
+        #     nullable grouping keys in ROLLUP.
+        assert_parity(
+            'r49844_pulled_up_const_nullif_and_union_all_rollup_safety',
+            'SELECT src, tag, cnt FROM ('
+            '  SELECT 1 AS src, s.c + 10 AS tag, count(*) AS cnt '
+            '  FROM (SELECT 5 AS c, id FROM r49844_extremes) s '
+            '  WHERE pg_catalog.bpchar(CAST(NULLIF(s.c, s.c)::text AS bpchar), 2147483647, true) IS NULL '
+            '  GROUP BY ROLLUP(s.c) '
+            '  UNION ALL '
+            '  SELECT 2 AS src, 99 AS tag, count(*) AS cnt FROM r49844_one'
+            ') u ORDER BY src, tag NULLS LAST;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 5. Catalog permission parity (26d92ab20e1d):
+        #    - Singleton FROM over unpulled RTE_SUBQUERY (LIMIT ALL / aggregate) or single-ref
+        #      inlined CTE with top-level constant-FALSE/NULL WHERE leaves the subquery unplanned
+        #      in PostgreSQL 18.3, raising 42501 on pg_catalog.pg_subscription;
+        #    - Multi-rel FROM, pulled-up simple subquery, MATERIALIZED CTE, or top-level FALSE AND SubLink
+        #      folds the dead SubLink during planning and succeeds with 0/1 rows.
+        for qname, qsql in (
+            (
+                'r49844_perm_singleton_limit_subq_where_null_raises_42501',
+                'SELECT NULL AS c1 FROM ('
+                '  SELECT WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                ') AS subq_0 WHERE NULL;',
+            ),
+            (
+                'r49844_perm_singleton_inlined_cte_limit_where_null_raises_42501',
+                'WITH c AS ('
+                '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                ') SELECT NULL FROM c WHERE NULL;',
+            ),
+            (
+                'r49844_perm_singleton_agg_subq_where_false_raises_42501',
+                'SELECT NULL FROM ('
+                '  SELECT count(*) FROM r49844_one '
+                '  WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription)'
+                ') s WHERE FALSE;',
+            ),
+        ):
+            pg_perm = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
+            if pg_perm.returncode == 0 or 'permission denied for table pg_subscription' not in pg_perm.stderr.lower():
+                raise AssertionError(f'{qname} PG baseline did not raise 42501:\n{pg_perm.stderr}')
+            assert_error(
+                qname,
+                qsql,
+                'permission denied for table pg_subscription',
+                expect_yaap=True,
+                extra_setup=role_setup,
+                workers_list=(1, 2),
+            )
+
+        for qname, qsql, exp_yaap in (
+            (
+                'r49844_perm_multirel_limit_subq_where_false_folds_sublink',
+                'SELECT NULL FROM ('
+                '  SELECT WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                ') s, r49844_one WHERE FALSE;',
+                True,
+            ),
+            (
+                'r49844_perm_pulled_up_subq_where_null_folds_sublink',
+                'SELECT NULL FROM ('
+                '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription)'
+                ') s WHERE NULL;',
+                True,
+            ),
+            (
+                'r49844_perm_materialized_cte_where_null_folds_sublink',
+                'WITH c AS MATERIALIZED ('
+                '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                ') SELECT NULL FROM c WHERE NULL;',
+                True,
+            ),
+            (
+                'r49844_perm_equi_left_join_on_false_folds_sublink',
+                'SELECT count(*) FROM r49844_one LEFT JOIN ('
+                '  SELECT 1 AS id WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                ') s ON r49844_one.id = s.id AND FALSE;',
+                False,
+            ),
+            (
+                'r49844_perm_nonequi_left_join_on_false_folds_sublink',
+                'SELECT count(*) FROM r49844_one LEFT JOIN ('
+                '  SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                ') s ON FALSE;',
+                False,
+            ),
+            (
+                'r49844_rv_perm_multirel_inlined_cte_where_null_folds_sublink',
+                'WITH c1 AS ('
+                '  SELECT 1 FROM r49844_one a, ('
+                '    SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                '  ) s_inner'
+                ') SELECT NULL FROM c1 WHERE NULL;',
+                True,
+            ),
+        ):
+            assert_parity(
+                qname,
+                qsql,
+                expect_yaap=exp_yaap,
+                extra_setup=role_setup,
+                workers_list=(1, 2),
+            )
+
+        # 6. Post-review regressions (R1, R2, R3):
+        #    - R2: nested pulled-up subquery or single-ref simple CTE wrapping an unpulled
+        #      LIMIT ALL subquery under outer WHERE NULL leaves the inner subquery unplanned
+        #      and raises 42501 like PostgreSQL 18.3;
+        #    - R1: geometric constants containing NaN (point / lseg) evaluate `x = x` to FALSE;
+        #    - R3: UNION ALL branch with pulled-up projection below JOIN_SINGLE chain hoists
+        #      cleanly and preserves cheaper non-throwing JOIN_SINGLE guard ordering.
+        for qname, qsql in (
+            (
+                'r49844_rv_perm_nested_pullup_subq_limit_where_null_raises_42501',
+                'SELECT NULL FROM ('
+                '  SELECT * FROM ('
+                '    SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                '  ) s_inner'
+                ') s_outer WHERE NULL;',
+            ),
+            (
+                'r49844_rv_perm_nested_simple_cte_limit_where_null_raises_42501',
+                'WITH c1 AS ('
+                '  SELECT * FROM ('
+                '    SELECT 1 WHERE NULL !~ (SELECT subconninfo FROM pg_catalog.pg_subscription) LIMIT ALL'
+                '  ) s_inner'
+                ') SELECT NULL FROM c1 WHERE NULL;',
+            ),
+        ):
+            pg_perm = run_sql(setup_prefix(workers=1, enabled=False, extra=role_setup) + qsql)
+            if pg_perm.returncode == 0 or 'permission denied for table pg_subscription' not in pg_perm.stderr.lower():
+                raise AssertionError(f'{qname} PG baseline did not raise 42501:\n{pg_perm.stderr}')
+            assert_error(
+                qname,
+                qsql,
+                'permission denied for table pg_subscription',
+                expect_yaap=True,
+                extra_setup=role_setup,
+                workers_list=(1, 2),
+            )
+
+        assert_parity(
+            'r49844_rv_geo_nan_reflexive_eq_stays_false',
+            "SELECT s.id FROM ("
+            "  SELECT id, lseg '[(NaN,0),(1,1)]' AS seg, box '((NaN,0),(1,1))' AS bx "
+            "  FROM r49844_one"
+            ") s "
+            "WHERE s.seg = s.seg "
+            "   OR s.bx = s.bx "
+            "   OR lseg '[(NaN,0),(1,1)]' = lseg '[(NaN,0),(1,1)]';",
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r49844_rv_union_all_pulled_up_proj_single_join_guard_ordering',
+            'SELECT id FROM ('
+            '  SELECT s.id FROM (SELECT id, i4, f8, b FROM r49844_extremes) s '
+            '  WHERE pg_catalog.bpchar(NULLIF((SELECT ch FROM r49844_one LIMIT 1), (SELECT NULL)), s.i4, s.b) '
+            '        ~~ (SELECT NULL FROM r49844_one) '
+            '    AND pg_catalog.float4(CAST((SELECT i2 FROM r49844_extremes ORDER BY id LIMIT 1 OFFSET 2) AS int2)) = s.f8 '
+            '  UNION ALL '
+            '  SELECT id FROM r49844_one'
+            ') u ORDER BY id;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+    finally:
+        run_sql(f'DROP ROLE IF EXISTS {unpriv_role};')
 
 
 if __name__ == '__main__':

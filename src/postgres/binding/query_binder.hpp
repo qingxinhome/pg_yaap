@@ -4,6 +4,7 @@
 #include "types/external_type.hpp"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -78,6 +79,9 @@ private:
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstNode(const ::Const *con);
 	std::unique_ptr<yaap::BoundConstantExpression> BindConstDatum(
 		uint32_t type_oid, int32_t typmod, uint32_t collid, uintptr_t datum_bits, bool is_null);
+	::Node *SubstitutePulledUpConsts(::Node *pg_expr) const;
+	void CollectPulledUpSubqueryConsts(int rtindex, ::Query *subq, const QueryBinder &child_binder);
+	void PruneNullablePulledUpConsts();
 
 	std::unique_ptr<yaap::LogicalOperator> BindAggregate(
 		::Query *pg_query, std::unique_ptr<yaap::LogicalOperator> input);
@@ -120,6 +124,9 @@ private:
 	size_t next_table_index_ = 0;
 	std::vector<PgBoundColumnEntry> pg_bindings_;
 	std::set<int> nullable_rtis_;
+	std::map<std::pair<int, int>, ::Const *> pulled_up_rte_consts_;
+	bool substituting_pulled_up_consts_ = false;
+	bool has_grouping_sets_ = false;
 	std::set<const ::Node *> verified_const_numeric_nodes_;
 	std::vector<uint32_t> owned_referenced_relids_;
 	std::vector<uint32_t> *referenced_relids_ = &owned_referenced_relids_;

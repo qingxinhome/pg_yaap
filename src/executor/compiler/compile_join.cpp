@@ -1118,14 +1118,19 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	{
 		const uint32_t rj_probe_pid = swap_sides ? right_child.pipeline_id : left_child.pipeline_id;
 		const uint32_t rj_build_pid = swap_sides ? left_child.pipeline_id : right_child.pipeline_id;
+		const bool rj_build_is_gate =
+			build_source_op != nullptr && IsPhysicalDummyRootedGate(*build_source_op);
+		const bool rj_probe_non_throwing =
+			probe_source_op != nullptr && IsPhysicalSubtreeNonThrowing(*probe_source_op);
 		const bool rj_gate_probe = !has_delim_correlation &&
 			probe_source_op != nullptr &&
-			IsPhysicalSubtreeNonThrowing(*probe_source_op);
+			(swap_sides || rj_build_is_gate || rj_probe_non_throwing);
 		const bool rj_gate_subpipes = rj_gate_probe &&
-			build_source_op != nullptr &&
-			(build_source_op->estimated_cardinality <= 1 ||
-			 IsPhysicalDummyRootedGate(*build_source_op) ||
-			 HasPhysicalCrossProduct(*probe_source_op));
+			(!rj_probe_non_throwing ||
+			 (build_source_op != nullptr &&
+			  (build_source_op->estimated_cardinality <= 1 ||
+			   rj_build_is_gate ||
+			   HasPhysicalCrossProduct(*probe_source_op))));
 		const uint32_t rj_probe_first_pid = swap_sides ? right_first_pid : left_first_pid;
 		const uint32_t rj_probe_end_pid = swap_sides ? right_end_pid : left_end_pid;
 		if (TryCompileRangeJoinNode(residuals,
@@ -1487,11 +1492,15 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 	hj_desc.secondary_channel_id = probe_ch_id;
 	lctx.builder->SetSinkPrebuilt(build_pid, hj_desc);
 	lctx.builder->AddDependency(probe_pid, build_pid);
+	const bool hj_build_is_gate =
+		build_source_op != nullptr && IsPhysicalDummyRootedGate(*build_source_op);
+	const bool hj_probe_non_throwing =
+		probe_source_op != nullptr && IsPhysicalSubtreeNonThrowing(*probe_source_op);
 	if (!has_delim_correlation &&
 		(join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
 		 join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI) &&
 		probe_source_op != nullptr &&
-		IsPhysicalSubtreeNonThrowing(*probe_source_op))
+		(swap_sides || hj_build_is_gate || hj_probe_non_throwing))
 	{
 		/* Always gate the probe MetaPipeline members: they already depend on
 		 * `build_pid` via `AddDependency(probe_pid, build_pid)` above, so
@@ -1501,15 +1510,16 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 			if (mpid != build_pid)
 				lctx.builder->AddGateChannel(mpid, hj_ch_id);
 		}
-		/* Only serialize and gate auxiliary sub-pipelines inside the probe
-		 * subtree when the build side is a gate / estimated <= 1 row or the
-		 * probe subtree contains a CROSS_PRODUCT, keeping multi-way dimension
-		 * hash builds concurrent on standard star/snowflake joins. */
+		/* Serialize and gate auxiliary sub-pipelines inside the probe subtree
+		 * whenever the probe subtree may throw (so 0 outer/left rows short-
+		 * circuit inner throwing pipelines), or when the build side is a gate /
+		 * estimated <= 1 row or the probe subtree contains a CROSS_PRODUCT. */
 		const bool gate_probe_subpipelines =
-			build_source_op != nullptr &&
-			(build_source_op->estimated_cardinality <= 1 ||
-			 IsPhysicalDummyRootedGate(*build_source_op) ||
-			 HasPhysicalCrossProduct(*probe_source_op));
+			!hj_probe_non_throwing ||
+			(build_source_op != nullptr &&
+			 (build_source_op->estimated_cardinality <= 1 ||
+			  hj_build_is_gate ||
+			  HasPhysicalCrossProduct(*probe_source_op)));
 		if (gate_probe_subpipelines)
 		{
 			const uint32_t gate_first_pid = swap_sides ? right_first_pid : left_first_pid;

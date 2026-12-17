@@ -75,6 +75,8 @@ private:
     TableIndex AllocTableIndex() noexcept { return TableIndex{next_free_table_index_++}; }
 
     size_t next_free_table_index_ = 100000;
+    size_t optimize_depth_ = 0;
+    std::set<size_t> ancestor_referenced_tables_;
 };
 
 class JoinPredicateExtraction : public OptimizerRule {

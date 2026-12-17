@@ -25,12 +25,15 @@ from tests.release_qualification.sqlsmith_diff import (  # noqa: E402
     BUG_WRONG_RESULT,
     FLOAT8OID,
     NUMERICOID,
+    NUMMULTIRANGEOID,
     NUMRANGEOID,
     STATUS_PASS,
     STATUS_SKIP_NON_DETERMINISTIC,
     SessionResult,
     SqlsmithHarness,
+    _canonical_sort_key,
     _classify_psycopg_error,
+    cell_values_equal,
     analyze_sql_determinism,
     compare_sqlsmith_results,
     compute_bug_fingerprint,
@@ -851,6 +854,23 @@ class TestNonUtf8AndBoundedLogTail(unittest.TestCase):
         self.assertEqual(len(res.rows), 1)
         self.assertEqual(res.rows[0][0], "ascii")
         self.assertIn("\\x80\\xffraw_bytea", res.rows[0][1] or "")
+
+
+    def test_nummultirange_bounded_and_sort_key(self) -> None:
+        a = "{[1.0000000,2.5000000),[10.00000,20.00005]}"
+        b = "{[1.0,2.5),[10,20.0001]}"
+        self.assertTrue(
+            cell_values_equal(a, b, type_oid=NUMMULTIRANGEOID, numeric_mode="bounded")
+        )
+        self.assertTrue(
+            cell_values_equal(a, b, type_oid=None, numeric_mode="bounded")
+        )
+        self.assertFalse(
+            cell_values_equal(a, b, type_oid=NUMMULTIRANGEOID, numeric_mode="strict")
+        )
+        k1 = _canonical_sort_key(("{[1.0000000,2.5000000),[10.00000,20.000]}",), (NUMMULTIRANGEOID,))
+        k2 = _canonical_sort_key(("{[1.0,2.5),[10,20]}",), (NUMMULTIRANGEOID,))
+        self.assertEqual(k1, k2)
 
 
 if __name__ == "__main__":

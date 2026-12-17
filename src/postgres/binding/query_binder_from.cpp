@@ -593,12 +593,15 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			QueryBinder child(type_registry_, this);
 			child.next_table_index_ = next_table_index_;
 			child.cte_scopes_ = cte_scopes_;
+			::Query *sub_q = reinterpret_cast<::Query *>(rte->subquery);
 			auto subquery = child.BindQuery(
-				reinterpret_cast<::Query *>(rte->subquery),
+				sub_q,
 				binding_setop_leaf_ && preserve_targetlist_throwing_exprs_);
 			if (!subquery)
 				throw yaap::UnsupportedQueryException("Failed to bind subquery RTE");
 			next_table_index_ = child.next_table_index_;
+			if (!binding_setop_leaf_ && !has_grouping_sets_ && !rte->security_barrier)
+				CollectPulledUpSubqueryConsts(rtref->rtindex, sub_q, child);
 			RegisterOutputBindings(rtref->rtindex, rte, subquery.get());
 			return subquery;
 		}
@@ -909,6 +912,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					join_op->conditions.push_back(std::move(join_cond));
 			}
 			MarkOuterJoinNullableRtes(jexpr, nullable_rtis_);
+			PruneNullablePulledUpConsts();
 			return join_op;
 		}
 
@@ -928,6 +932,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			join_op->conditions.push_back(std::move(join_cond));
 		}
 		MarkOuterJoinNullableRtes(jexpr, nullable_rtis_);
+		PruneNullablePulledUpConsts();
 		return join_op;
 	}
 

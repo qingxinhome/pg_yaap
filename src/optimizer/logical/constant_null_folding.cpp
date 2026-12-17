@@ -677,6 +677,63 @@ void FoldConstantNullExprImpl(std::unique_ptr<Expression>& expr,
                     }
                 }
             }
+            if (fn->function_name == "=" &&
+                fn->return_type.id == core::LogicalTypeId::BOOLEAN &&
+                fn->children.size() == 2 &&
+                fn->children[0] && fn->children[1] &&
+                fn->children[0]->type == ExpressionType::BOUND_CONSTANT &&
+                fn->children[1]->type == ExpressionType::BOUND_CONSTANT &&
+                (!fn->bound_fn.IsValid() ||
+                 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE) &&
+                IsNonVolatileFunction(fn) &&
+                !(fn->bound_fn.IsValid() &&
+                  (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0)) {
+                const auto* c0 = static_cast<const BoundConstantExpression*>(fn->children[0].get());
+                const auto* c1 = static_cast<const BoundConstantExpression*>(fn->children[1].get());
+                auto is_param_or_nan = [](const BoundConstantExpression* c) noexcept -> bool {
+                    if (c->IsNull()) return true;
+                    const std::string& t = c->Text();
+                    if (t.size() >= 6 && t.compare(0, 6, "param$") == 0) return true;
+                    return t == "NaN" || t == "nan" || t == "NAN";
+                };
+                auto is_reflexive_native_scalar_type = [](const core::LogicalType& t) noexcept -> bool {
+                    switch (t.id) {
+                        case core::LogicalTypeId::BOOLEAN:
+                        case core::LogicalTypeId::TINYINT:
+                        case core::LogicalTypeId::SMALLINT:
+                        case core::LogicalTypeId::INTEGER:
+                        case core::LogicalTypeId::BIGINT:
+                        case core::LogicalTypeId::HUGEINT:
+                        case core::LogicalTypeId::UINTEGER:
+                        case core::LogicalTypeId::REAL:
+                        case core::LogicalTypeId::DOUBLE:
+                        case core::LogicalTypeId::DECIMAL:
+                        case core::LogicalTypeId::DATE:
+                        case core::LogicalTypeId::TIME:
+                        case core::LogicalTypeId::TIMESTAMP:
+                        case core::LogicalTypeId::TIMESTAMPTZ:
+                        case core::LogicalTypeId::TIMETZ:
+                        case core::LogicalTypeId::INTERVAL:
+                        case core::LogicalTypeId::UUID:
+                        case core::LogicalTypeId::VARBINARY:
+                            return true;
+                        case core::LogicalTypeId::VARCHAR:
+                        case core::LogicalTypeId::BPCHAR:
+                            return t.SupportsByteHashEq();
+                        default:
+                            return false;
+                    }
+                };
+                if (!is_param_or_nan(c0) && !is_param_or_nan(c1) &&
+                    is_reflexive_native_scalar_type(c0->return_type) &&
+                    c0->return_type.ExactEquals(c1->return_type) &&
+                    c0->Text() == c1->Text()) {
+                    expr = MakeFoldedConst(
+                        core::Value::Boolean(true),
+                        c0->runtime_derived || c1->runtime_derived);
+                    return;
+                }
+            }
             if (IsStrictFoldableFunction(fn)) {
                 const bool fn_has_no_exec_acl =
                     fn->bound_fn.IsValid() &&
