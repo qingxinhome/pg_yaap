@@ -102,6 +102,60 @@ bool MayTriggerProsupportOnConstArg(const BoundFunctionExpression* fn) {
     return false;
 }
 
+bool IsPlanTimeDiscardableExpr(const Expression* expr) {
+    if (!expr) {
+        return true;
+    }
+    switch (expr->type) {
+        case ExpressionType::BOUND_CONSTANT:
+        case ExpressionType::BOUND_COLUMN_REF:
+            return true;
+        case ExpressionType::BOUND_CAST:
+            return IsPlanTimeDiscardableExpr(
+                static_cast<const BoundCastExpression*>(expr)->child.get());
+        case ExpressionType::BOUND_CONJUNCTION: {
+            const auto* conj = static_cast<const BoundConjunctionExpression*>(expr);
+            for (const auto& ch : conj->children) {
+                if (!IsPlanTimeDiscardableExpr(ch.get())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case ExpressionType::BOUND_CASE: {
+            const auto* c = static_cast<const BoundCaseExpression*>(expr);
+            for (const auto& chk : c->case_checks) {
+                if (!IsPlanTimeDiscardableExpr(chk.when_expr.get()) ||
+                    !IsPlanTimeDiscardableExpr(chk.then_expr.get())) {
+                    return false;
+                }
+            }
+            return IsPlanTimeDiscardableExpr(c->else_expr.get());
+        }
+        case ExpressionType::BOUND_FUNCTION: {
+            const auto* fn = static_cast<const BoundFunctionExpression*>(expr);
+            if (fn->bound_fn.IsValid() &&
+                (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0) {
+                return false;
+            }
+            if (MayTriggerProsupportOnConstArg(fn) || !IsNonVolatileFunction(fn)) {
+                return false;
+            }
+            if (!IsPlanTimeDiscardableExpr(fn->filter_expr.get())) {
+                return false;
+            }
+            for (const auto& ch : fn->children) {
+                if (!IsPlanTimeDiscardableExpr(ch.get())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
 bool IsPureFoldableExpr(const Expression* expr) {
     if (!expr) {
         return true;
@@ -623,35 +677,17 @@ void FoldConstantNullExprImpl(std::unique_ptr<Expression>& expr,
                     }
                 }
             }
-            if (in_filter_truth_context &&
-                (fn->function_name == "<" || fn->function_name == ">") &&
-                fn->children.size() == 2 &&
-                (!fn->bound_fn.IsValid() ||
-                 fn->bound_fn.provider == core::FunctionProviderKind::NATIVE) &&
-                fn->children[0] && fn->children[1] &&
-                fn->children[0]->type == ExpressionType::BOUND_COLUMN_REF &&
-                fn->children[1]->type == ExpressionType::BOUND_COLUMN_REF &&
-                fn->children[0]->return_type.ExactEquals(fn->children[1]->return_type)) {
-                const auto* lhs_col =
-                    static_cast<const BoundColumnRefExpression*>(fn->children[0].get());
-                const auto* rhs_col =
-                    static_cast<const BoundColumnRefExpression*>(fn->children[1].get());
-                if (lhs_col->binding == rhs_col->binding &&
-                    !ExprReferencesTableSet(fn, unsafe_single_tables)) {
-                    expr = MakeFoldedConst(core::Value::Boolean(false), /*runtime_derived=*/true);
-                    return;
-                }
-            }
-            if (IsStrictFoldableFunction(fn) &&
-                (!fn->bound_fn.IsValid() ||
-                 (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) == 0)) {
+            if (IsStrictFoldableFunction(fn)) {
+                const bool fn_has_no_exec_acl =
+                    fn->bound_fn.IsValid() &&
+                    (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNoExecAcl) != 0;
                 const bool is_nullif_eq =
                     fn->bound_fn.IsValid() &&
                     (fn->bound_fn.properties.env_deps & core::kFuncEnvDepNullIfEq) != 0;
                 bool has_plan_null_arg = false;
                 bool has_runtime_null_arg = false;
                 bool all_non_throwing = true;
-                bool all_plan_consts = true;
+                bool all_plan_discardable = true;
                 for (const auto& ch : fn->children) {
                     if (IsNullConstantExpr(ch.get())) {
                         if (IsRuntimeDerivedConst(ch.get())) {
@@ -664,22 +700,23 @@ void FoldConstantNullExprImpl(std::unique_ptr<Expression>& expr,
                         ExprReferencesTableSet(ch.get(), unsafe_single_tables)) {
                         all_non_throwing = false;
                     }
-                    if (!ch || ch->type != ExpressionType::BOUND_CONSTANT ||
-                        IsParamConstant(static_cast<const BoundConstantExpression*>(ch.get())) ||
-                        IsRuntimeDerivedConst(ch.get())) {
-                        all_plan_consts = false;
+                    if (!IsPlanTimeDiscardableExpr(ch.get())) {
+                        all_plan_discardable = false;
                     }
                 }
                 const bool can_strict_fold =
-                    IsPureFoldableExpr(fn) &&
-                    (has_plan_null_arg || has_runtime_null_arg) &&
-                    (is_nullif_eq ? all_non_throwing
-                                  : (has_plan_null_arg || all_non_throwing));
+                    !fn_has_no_exec_acl &&
+                    (has_plan_null_arg
+                         ? (is_nullif_eq ? (IsPureFoldableExpr(fn) && all_non_throwing)
+                                         : all_plan_discardable)
+                         : (has_runtime_null_arg &&
+                            IsPureFoldableExpr(fn) &&
+                            all_non_throwing));
                 if (can_strict_fold) {
                     const core::LogicalType null_type = fn->return_type.IsValid()
                         ? fn->return_type
                         : core::LogicalType::Boolean();
-                    const bool out_rd = is_nullif_eq ? !all_plan_consts : !has_plan_null_arg;
+                    const bool out_rd = !has_plan_null_arg;
                     expr = MakeFoldedConst(core::Value::Null(null_type), out_rd);
                     return;
                 }

@@ -2273,18 +2273,55 @@ BindFilterWithSubqueries(QueryBinder &binder,
 			   (*gate_slot)->children.size() == 1 &&
 			   (*gate_slot)->children[0] != nullptr &&
 			   ((*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_FILTER ||
-				(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_DISTINCT ||
 				(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_ORDER ||
 				(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_PROJECTION))
 		{
 			gate_slot = &(*gate_slot)->children[0];
 		}
 
-		auto cp = std::make_unique<yaap::LogicalCrossProduct>();
-		cp->estimated_cardinality = (*gate_slot != nullptr) ? (*gate_slot)->estimated_cardinality : 1;
-		cp->children.push_back(std::move(*gate_slot));
-		cp->children.push_back(std::move(gproj));
-		*gate_slot = std::move(cp);
+		auto is_explicit_onetime_gate = [](const yaap::LogicalOperator *op) noexcept {
+			if (op == nullptr || op->type != yaap::LogicalOperatorType::LOGICAL_PROJECTION)
+				return false;
+			const auto *p = static_cast<const yaap::LogicalProjection *>(op);
+			return p->output_names.size() == 1 && p->output_names[0] == "__yaap_onetime_gate";
+		};
+		if (*gate_slot != nullptr &&
+			(*gate_slot)->type == yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+			(*gate_slot)->children.size() == 2 &&
+			is_explicit_onetime_gate((*gate_slot)->children[1].get()))
+		{
+			/*
+			 * An inner simple subquery without a pull-up barrier was pulled up
+			 * by PostgreSQL ahead of the outer WHERE clause, so its One-Time
+			 * Filter evaluates first and gates the outer One-Time Filter.
+			 */
+			auto *inner_gate_proj =
+				static_cast<yaap::LogicalProjection *>((*gate_slot)->children[1].get());
+			const bool combined_preserve =
+				inner_gate_proj->preserve_throwing_expressions ||
+				gproj->preserve_throwing_expressions;
+			auto gate_cp = std::make_unique<yaap::LogicalCrossProduct>();
+			gate_cp->estimated_cardinality = 1;
+			gate_cp->children.push_back(std::move((*gate_slot)->children[1]));
+			gate_cp->children.push_back(std::move(gproj));
+
+			auto combined_gproj =
+				std::make_unique<yaap::LogicalProjection>(binder.GenerateTableIndex());
+			combined_gproj->estimated_cardinality = 1;
+			combined_gproj->preserve_throwing_expressions = combined_preserve;
+			combined_gproj->expressions.push_back(MakeTypedBoolConst(true));
+			combined_gproj->output_names.push_back("__yaap_onetime_gate");
+			combined_gproj->children.push_back(std::move(gate_cp));
+			(*gate_slot)->children[1] = std::move(combined_gproj);
+		}
+		else
+		{
+			auto cp = std::make_unique<yaap::LogicalCrossProduct>();
+			cp->estimated_cardinality = (*gate_slot != nullptr) ? (*gate_slot)->estimated_cardinality : 1;
+			cp->children.push_back(std::move(*gate_slot));
+			cp->children.push_back(std::move(gproj));
+			*gate_slot = std::move(cp);
+		}
 	}
 	return plan;
 }
