@@ -7,6 +7,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace buffer {
@@ -34,14 +35,15 @@ dsa_pointer
 YaapSegmentRowRefTableCreate(dsa_area *dsa, uint32_t capacity)
 {
 	if (dsa == nullptr || capacity == 0)
-		ereport(ERROR, (errmsg("pg_yaap: invalid segment row reference capacity")));
+		YAAP_ERROR("pg_yaap: invalid segment row reference capacity");
 	/* Estimates often exceed the actual row count by orders of magnitude.
 	 * Reserve one small directory page up front and grow in fixed chunks. */
 	(void) capacity;
-	volatile dsa_pointer table_dp = dsa_allocate0(dsa, sizeof(YaapSegmentRowRefTable));
-	volatile dsa_pointer refs_dp = InvalidDsaPointer;
-	PG_TRY();
-	{
+	dsa_pointer table_dp = InvalidDsaPointer;
+	dsa_pointer refs_dp = InvalidDsaPointer;
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
+			table_dp = dsa_allocate0(dsa, sizeof(YaapSegmentRowRefTable));
 			refs_dp = dsa_allocate0(dsa, sizeof(dsa_pointer));
 		auto *table = static_cast<YaapSegmentRowRefTable *>(dsa_get_address(dsa, table_dp));
 			table->capacity = kRowsPerPage;
@@ -49,15 +51,13 @@ YaapSegmentRowRefTableCreate(dsa_area *dsa, uint32_t capacity)
 		table->refs_dp = refs_dp;
 			table->page_count = 1;
 			table->_pad = 0;
-	}
-	PG_CATCH();
-	{
+			},
+		[&]() {
 		if (DsaPointerIsValid(refs_dp))
 			dsa_free(dsa, refs_dp);
-		dsa_free(dsa, table_dp);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+		if (DsaPointerIsValid(table_dp))
+			dsa_free(dsa, table_dp);
+			});
 	return table_dp;
 }
 
@@ -102,7 +102,7 @@ YaapSegmentRowRefAppend(dsa_area *dsa, YaapSegmentRowRefTable *table,
 			auto *new_directory = static_cast<dsa_pointer *>(dsa_get_address(dsa, new_directory_dp));
 			auto *old_directory = static_cast<const dsa_pointer *>(dsa_get_address(dsa, table->refs_dp));
 			if (new_directory == nullptr || old_directory == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: segment row reference directory growth failed")));
+				YAAP_ERROR("pg_yaap: segment row reference directory growth failed");
 			std::memcpy(new_directory, old_directory,
 				static_cast<size_t>(table->page_count) * sizeof(dsa_pointer));
 			dsa_free(dsa, table->refs_dp);
@@ -115,13 +115,13 @@ YaapSegmentRowRefAppend(dsa_area *dsa, YaapSegmentRowRefTable *table,
 	auto *directory = static_cast<dsa_pointer *>(dsa_get_address(dsa, table->refs_dp));
 	const uint32_t page = id >> kRowsPerPageShift;
 	if (page >= table->page_count)
-		ereport(ERROR, (errmsg("pg_yaap: segment row reference page index overflow")));
+		YAAP_ERROR("pg_yaap: segment row reference page index overflow");
 	if (!DsaPointerIsValid(directory[page]))
 		directory[page] = dsa_allocate(dsa,
 			static_cast<size_t>(kRowsPerPage) * sizeof(YaapSegmentRowRef));
 	auto *refs = static_cast<YaapSegmentRowRef *>(dsa_get_address(dsa, directory[page]));
 	if (refs == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: segment row reference page is missing")));
+		YAAP_ERROR("pg_yaap: segment row reference page is missing");
 	refs[id & kRowsPerPageMask] = ref;
 	pg_atomic_write_u32(&table->count, id + 1);
 	return id;

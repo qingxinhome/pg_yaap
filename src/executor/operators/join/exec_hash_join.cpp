@@ -231,7 +231,7 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 	if (shared_spill != nullptr)
 	{
 		if (!spill_or_already_evicted(shared_spill))
-			ereport(ERROR, (errmsg("pg_yaap: hash join tail spill failed")));
+			YAAP_ERROR("pg_yaap: hash join tail spill failed");
 		return;
 	}
 	buffer::YaapSpillStore spill(ctx.mcxt);
@@ -242,7 +242,7 @@ SpillDirectHashJoinTail(ExecCtx &ctx, buffer::YaapSegmentedTdc &tdc,
 		kind != nullptr ? kind : "data");
 	spill.AttachSharedFileSet(&ctx.control->spill_fileset, prefix);
 	if (!spill_or_already_evicted(&spill))
-		ereport(ERROR, (errmsg("pg_yaap: hash join tail spill failed")));
+		YAAP_ERROR("pg_yaap: hash join tail spill failed");
 }
 
 static void
@@ -391,7 +391,7 @@ GrowJoinTdc(ExecCtx &ctx,
 	dsa_pointer old_tdc_dp = *tdc_dp;
 	TupleDataCollection *old_tdc = ResolveTdc(ctx.dsa, *tdc_dp);
 	if (old_tdc == nullptr)
-		elog(ERROR, "pg_yaap: hash join TDC missing during grow");
+		YAAP_ERROR("pg_yaap: hash join TDC missing during grow");
 
 	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
 	uint32_t new_capacity = std::max(old_tdc->row_capacity * 2u, old_count + 1u);
@@ -428,7 +428,7 @@ GrowJoinTdc(ExecCtx &ctx,
 		uint8_t *dst = nullptr;
 		const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
 		if (copied_idx == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: hash join TDC grow overflow");
+			YAAP_ERROR("pg_yaap: hash join TDC grow overflow");
 		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
 		CopyBuildRow(layout, old_tdc, src, new_tdc, dst);
 	}
@@ -445,7 +445,7 @@ UpdateHashJoinLocalBuildRegistry(ExecCtx &ctx,
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
 	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= payload->local_state_slot_count)
-		elog(ERROR, "pg_yaap: hash join local build registry missing during grow");
+		YAAP_ERROR("pg_yaap: hash join local build registry missing during grow");
 	registry[slot].build_keys_dp = local.build_keys_dp;
 	registry[slot].build_rows_dp = local.build_rows_dp;
 }
@@ -485,7 +485,7 @@ EnsureJoinLocalCapacity(ExecCtx &ctx,
 			? local.build_keys
 			: ResolveTdc(ctx.dsa, local.build_rows_dp);
 		if (local.build_keys == nullptr || local.build_rows == nullptr)
-			elog(ERROR, "pg_yaap: hash join local build rows missing after grow");
+			YAAP_ERROR("pg_yaap: hash join local build rows missing after grow");
 		UpdateHashJoinLocalBuildRegistry(ctx, payload, local);
 	}
 }
@@ -503,7 +503,7 @@ EnsureJoinGlobalCapacity(ExecCtx &ctx,
 		? global.build_keys
 		: ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
 	if (global.build_keys == nullptr || global.build_rows == nullptr)
-		elog(ERROR, "pg_yaap: hash join global build rows missing before grow");
+		YAAP_ERROR("pg_yaap: hash join global build rows missing before grow");
 	while (TdcNeedsGrowForStoredRow(global.build_key_layout,
 			global.build_keys,
 			src_key_tdc,
@@ -544,7 +544,7 @@ EnsureJoinGlobalCapacity(ExecCtx &ctx,
 			? global.build_keys
 			: ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
 		if (global.build_keys == nullptr || global.build_rows == nullptr)
-			elog(ERROR, "pg_yaap: hash join global build rows missing after grow");
+			YAAP_ERROR("pg_yaap: hash join global build rows missing after grow");
 	}
 }
 
@@ -558,7 +558,7 @@ EnsureJoinPartitionCapacity(ExecCtx &ctx, HashJoinSharedPayload *payload,
 	auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
 	auto *rows = payload->build_rows_use_keys ? keys : ResolveTdc(ctx.dsa, part.build_rows_dp);
 	if (keys == nullptr || rows == nullptr)
-		elog(ERROR, "pg_yaap: hash join partition build store missing");
+		YAAP_ERROR("pg_yaap: hash join partition build store missing");
 	while (TdcNeedsGrowForStoredRow(key_layout, keys, src_keys, src_key) ||
 		(!payload->build_rows_use_keys && TdcNeedsGrowForStoredRow(row_layout, rows, src_rows, src_row)))
 	{
@@ -656,13 +656,13 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 				*store = static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa,
 					segment->payload_dp));
 				if (*store == nullptr)
-					ereport(ERROR, (errmsg("pg_yaap: hash join segment %u has no resident TDC after lease",
-					segment->segment_id)));
+					YAAP_ERROR("pg_yaap: hash join segment %u has no resident TDC after lease",
+					segment->segment_id);
 				const uint8_t *row = TupleDataCollectionGetRowConst(*store, ref->row_index);
 				if (row == nullptr)
-					ereport(ERROR, (errmsg("pg_yaap: hash join segment %u ref row %u exceeds row_count %u",
+					YAAP_ERROR("pg_yaap: hash join segment %u ref row %u exceeds row_count %u",
 					segment->segment_id, ref->row_index,
-					pg_atomic_read_u32(&(*store)->row_count))));
+					pg_atomic_read_u32(&(*store)->row_count));
 				return row;
 			}
 			/* A spiller may have claimed the segment just before this reader. */
@@ -701,7 +701,7 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 				const uint8_t *row = TupleDataCollectionGetRowConst(*store,
 					ref->row_index);
 				if (row == nullptr)
-					ereport(ERROR, (errmsg("pg_yaap: reloaded hash join segment row is missing")));
+					YAAP_ERROR("pg_yaap: reloaded hash join segment row is missing");
 				return row;
 			}
 			continue;
@@ -722,8 +722,8 @@ AcquireSegmentedHashJoinRowFromRefs(ExecCtx &ctx,
 		ctx.PollLeaderWork();
 		pg_usleep(kHashJoinSegmentWaitPollUs);
 	}
-	ereport(ERROR, (errmsg("pg_yaap: hash join timed out waiting for segment %u to become readable; state=%u",
-		segment->segment_id, pg_atomic_read_u32(&segment->state))));
+	YAAP_ERROR("pg_yaap: hash join timed out waiting for segment %u to become readable; state=%u",
+		segment->segment_id, pg_atomic_read_u32(&segment->state));
 	return nullptr;
 }
 
@@ -735,7 +735,7 @@ ExecHashJoin::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 {
 	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: hash join payload missing during COMBINE scheduling");
+		YAAP_ERROR("pg_yaap: hash join payload missing during COMBINE scheduling");
 	auto *payload = static_cast<HashJoinSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
 	/* Segmented writers finish publication within their complete RUN task.
 	 * Flat builds retain the RUN barrier before computing shared offsets. */
@@ -751,7 +751,7 @@ ExecHashJoin::GetFinalizeTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 {
 	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: hash join payload missing during FINALIZE scheduling");
+		YAAP_ERROR("pg_yaap: hash join payload missing during FINALIZE scheduling");
 	auto *payload = static_cast<HashJoinSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
 	if (!payload->direct_segmented_build || payload->build_partition_count <= 1 ||
 		payload->partition_probe_mode)
@@ -763,7 +763,7 @@ ExecHashJoin::GetFinalizeTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 	auto *registry = static_cast<const HashJoinLocalBuildRegistryEntry *>(
 		dsa_get_address(ctx.dsa, payload->local_build_registry_dp));
 	if (registry == nullptr)
-		elog(ERROR, "pg_yaap: hash join finalize registry missing");
+		YAAP_ERROR("pg_yaap: hash join finalize registry missing");
 	for (uint32_t part = 0; part < payload->build_partition_count; ++part)
 	{
 		uint64_t rows = 0;
@@ -784,7 +784,7 @@ ExecHashJoin::GetFinalizeTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 		dsa_get_address(ctx.dsa, ctx.control->buffer_state_root));
 	auto *arena = buffer::YaapSharedSegmentArenaResolve(ctx.dsa, payload->segment_arena_dp);
 	if (budget == nullptr || arena == nullptr)
-		elog(ERROR, "pg_yaap: hash join finalize memory budget missing");
+		YAAP_ERROR("pg_yaap: hash join finalize memory budget missing");
 	const uint64_t task_bytes = buckets * sizeof(uint32_t) +
 		largest_rows * (sizeof(uint32_t) * 3u + sizeof(int64_t)) +
 		4u * static_cast<uint64_t>(arena->segment_size);
@@ -848,11 +848,11 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 	const TupleDataLayout *build_key_layout = right_key_layout_;
 	const TupleDataLayout *build_layout = right_payload_layout_;
 	if (probe_key_layout == nullptr)
-		elog(ERROR, "pg_yaap: hash join missing probe-side key layout");
+		YAAP_ERROR("pg_yaap: hash join missing probe-side key layout");
 	if (build_key_layout == nullptr)
-		elog(ERROR, "pg_yaap: hash join missing build-side key layout");
+		YAAP_ERROR("pg_yaap: hash join missing build-side key layout");
 	if (build_layout == nullptr)
-		elog(ERROR, "pg_yaap: hash join missing build-side payload layout");
+		YAAP_ERROR("pg_yaap: hash join missing build-side payload layout");
 
 	dsa_pointer payload_dp = shared_payload_dp();
 	if (!DsaPointerIsValid(payload_dp))
@@ -955,7 +955,7 @@ ExecHashJoin::InitializeSharedSinkState(ExecCtx &ctx)
 			static_cast<size_t>(payload->build_partition_count) * sizeof(HashJoinPartition));
 		auto *partitions = ResolveHashJoinPartitions(ctx.dsa, payload);
 		if (partitions == nullptr)
-			elog(ERROR, "pg_yaap: hash join partition payload allocation failed");
+			YAAP_ERROR("pg_yaap: hash join partition payload allocation failed");
 		for (uint32_t partition_id = 0; partition_id < payload->build_partition_count; ++partition_id)
 		{
 			HashJoinPartition &part = partitions[partition_id];
@@ -1036,18 +1036,18 @@ ExecHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 	state->output_column_count = output_column_count_;
 	state->output_columns = state->output_column_count > 0 ? output_columns_ : nullptr;
 	if (state->probe_key_layout == nullptr)
-		elog(ERROR, "pg_yaap: hash join missing probe-side key layout");
+		YAAP_ERROR("pg_yaap: hash join missing probe-side key layout");
 	if (state->build_key_layout == nullptr)
-		elog(ERROR, "pg_yaap: hash join missing build-side key layout");
+		YAAP_ERROR("pg_yaap: hash join missing build-side key layout");
 	if (state->build_layout == nullptr)
-		elog(ERROR, "pg_yaap: hash join missing build-side payload layout");
+		YAAP_ERROR("pg_yaap: hash join missing build-side payload layout");
 
 	if (!DsaPointerIsValid(state->shared_payload_dp))
 		state->shared_payload_dp = LoadSharedPayloadFromDescriptor(this);
 	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 
 	if (state->payload == nullptr)
-		elog(ERROR, "pg_yaap: hash join shared payload not initialized");
+		YAAP_ERROR("pg_yaap: hash join shared payload not initialized");
 
 	state->build_keys = ResolveTdc(ctx.dsa, state->payload->build_keys_dp);
 	state->build_rows = state->payload->build_rows_use_keys
@@ -1055,10 +1055,10 @@ ExecHashJoin::GetGlobalSinkState(ExecCtx &ctx)
 		: ResolveTdc(ctx.dsa, state->payload->build_rows_dp);
 	if (state->build_keys == nullptr && state->payload->build_partition_count == 1 && !state->payload->segmented_build &&
 		!state->payload->direct_segmented_build)
-		elog(ERROR, "pg_yaap: hash join global build keys not initialized");
+		YAAP_ERROR("pg_yaap: hash join global build keys not initialized");
 	if (state->build_rows == nullptr && state->payload->build_partition_count == 1 && !state->payload->segmented_build &&
 		!state->payload->direct_segmented_build)
-		elog(ERROR, "pg_yaap: hash join global build rows not initialized");
+		YAAP_ERROR("pg_yaap: hash join global build rows not initialized");
 
 	state->local_state_slot_count = state->payload->local_state_slot_count;
 	state->finalized = state->payload->finalized;
@@ -1084,7 +1084,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	const uint32_t slot = ExecutionPartialSlot(ctx);
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-		elog(ERROR, "pg_yaap: hash join local build registry missing");
+		YAAP_ERROR("pg_yaap: hash join local build registry missing");
 
 	if (global.payload->direct_segmented_build &&
 		global.payload->build_partition_count > 1)
@@ -1104,7 +1104,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		auto *partition_state = static_cast<HashJoinLocalPartitionState *>(
 			dsa_get_address(ctx.dsa, state->partition_state_dp));
 		if (partition_state == nullptr)
-			elog(ERROR, "pg_yaap: segmented hash join local partition state missing");
+			YAAP_ERROR("pg_yaap: segmented hash join local partition state missing");
 		for (uint32_t partition_id = 0; partition_id < partition_count; ++partition_id)
 		{
 			partition_state[partition_id].build_key_segment_desc_dp = InvalidDsaPointer;
@@ -1131,7 +1131,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	{
 		auto *buffer_state = ResolveBufferState(ctx);
 		if (buffer_state == nullptr || ctx.control == nullptr)
-			elog(ERROR, "pg_yaap: direct segmented hash join buffer state missing");
+			YAAP_ERROR("pg_yaap: direct segmented hash join buffer state missing");
 		const dsa_pointer arena_dp = global.payload->segment_arena_dp;
 		/* A later hash join may need its first segment while an earlier join
 		 * already has published build segments.  Reclaim those victims before
@@ -1145,7 +1145,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 		const uint32_t segment_rows = DirectHashJoinSegmentRows(ctx,
 			state->build_key_layout, state->build_layout, arena_dp, max_rows_);
 		if (segment_rows == 0)
-			elog(ERROR, "pg_yaap: direct segmented hash join row capacity unavailable");
+			YAAP_ERROR("pg_yaap: direct segmented hash join row capacity unavailable");
 		const uint32_t key_heap = TupleDataCollectionDefaultHeapCapacity(state->build_key_layout,
 			segment_rows);
 		const auto key_handle = buffer::YaapSharedSegmentArenaAllocate(ctx.dsa, buffer_state,
@@ -1153,7 +1153,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 			global.payload->owner_tag, false);
 		auto *key_segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, key_handle);
 		if (key_segment == nullptr)
-			elog(ERROR, "pg_yaap: direct segmented hash join key segment missing");
+			YAAP_ERROR("pg_yaap: direct segmented hash join key segment missing");
 		state->build_keys_dp = key_segment->payload_dp;
 		state->build_keys = ResolveTdc(ctx.dsa, state->build_keys_dp);
 		TupleDataCollectionInit(state->build_keys, segment_rows,
@@ -1185,7 +1185,7 @@ ExecHashJoin::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 				global.payload->owner_tag, false);
 			auto *row_segment = buffer::YaapSharedSegmentResolve(ctx.dsa, arena_dp, row_handle);
 			if (row_segment == nullptr)
-				elog(ERROR, "pg_yaap: direct segmented hash join payload segment missing");
+				YAAP_ERROR("pg_yaap: direct segmented hash join payload segment missing");
 			state->build_rows_dp = row_segment->payload_dp;
 			state->build_rows = ResolveTdc(ctx.dsa, state->build_rows_dp);
 			TupleDataCollectionInit(state->build_rows, segment_rows,
@@ -1262,7 +1262,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 	if ((!local_partitioned_segmented &&
 		(local.build_keys == nullptr || local.build_rows == nullptr)) ||
 		local.build_key_layout == nullptr || local.build_layout == nullptr)
-		elog(ERROR, "pg_yaap: hash join local build rows not initialized");
+		YAAP_ERROR("pg_yaap: hash join local build rows not initialized");
 	const uint16_t logical_n = in.logical_count();
 	if (logical_n == 0)
 		return SinkResultType::NEED_MORE_INPUT;
@@ -1275,7 +1275,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 	{
 		const uint16_t slot = local.build_key_layout->columns[key_idx].src_col_idx;
 		if (slot >= kDataChunkMaxSlots)
-			elog(ERROR, "pg_yaap: hash join build key chunk slot out of range");
+			YAAP_ERROR("pg_yaap: hash join build key chunk slot out of range");
 		for (uint16_t s = 0; s < logical_n; ++s)
 		{
 			const uint16_t row_idx = in.physical_row(s);
@@ -1300,7 +1300,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				? static_cast<HashJoinLocalPartitionState *>(dsa_get_address(ctx.dsa,
 					local.partition_state_dp)) : nullptr;
 			if (buffer_state == nullptr || local_partitions == nullptr || ctx.control == nullptr)
-				elog(ERROR, "pg_yaap: partitioned segmented hash join local state missing");
+				YAAP_ERROR("pg_yaap: partitioned segmented hash join local state missing");
 
 			/* Segments are partition-local. Hybrid batches reconstruct row
 			 * references from their chains, avoiding permanent per-row directories.
@@ -1355,7 +1355,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				local.build_key_layout, local.build_layout,
 				global.payload->segment_arena_dp, max_rows_);
 			if (segment_rows == 0)
-				elog(ERROR, "pg_yaap: partitioned segmented hash join row capacity unavailable");
+				YAAP_ERROR("pg_yaap: partitioned segmented hash join row capacity unavailable");
 			auto initialize_writer = [&](buffer::YaapSegmentedTdc &writer,
 										const TupleDataLayout *layout,
 										dsa_pointer layout_dp,
@@ -1449,7 +1449,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				const uint64_t hash = batch_hashes[s];
 				const uint32_t partition_id = HashJoinPartitionIndex(hash, global.payload);
 				if (partition_id >= global.payload->build_partition_count)
-					elog(ERROR, "pg_yaap: hash join local radix partition out of range");
+					YAAP_ERROR("pg_yaap: hash join local radix partition out of range");
 				auto &part = local_partitions[partition_id];
 				if (!global.payload->partition_probe_mode && !DsaPointerIsValid(part.build_key_refs_dp))
 					part.build_key_refs_dp = buffer::YaapSegmentRowRefTableCreate(ctx.dsa, 8192u);
@@ -1464,7 +1464,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				uint8_t *key_row = nullptr;
 			if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
 					&key_writer, key_heap, &key_handle, &key_store, &key_row))
-					ereport(ERROR, (errmsg("pg_yaap: local radix build-key append failed")));
+					YAAP_ERROR("pg_yaap: local radix build-key append failed");
 				std::memset(key_row, 0, local.build_key_layout->row_width);
 				ScatterGroupOnly(local.build_key_layout, key_store, key_row, in, row_idx);
 				if (!global.payload->partition_probe_mode && buffer::YaapSegmentRowRefAppend(ctx.dsa,
@@ -1472,7 +1472,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 						part.build_key_refs_dp)),
 					buffer::YaapSegmentRowRef{key_handle.segment, key_handle.row_index}) ==
 					buffer::YAAP_INVALID_SEGMENT_ROW_REF)
-					ereport(ERROR, (errmsg("pg_yaap: local radix build-key reference append failed")));
+					YAAP_ERROR("pg_yaap: local radix build-key reference append failed");
 				if (global.payload->build_rows_use_keys)
 				{
 					part.build_row_refs_dp = part.build_key_refs_dp;
@@ -1492,7 +1492,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					uint8_t *row = nullptr;
 					if (!buffer::YaapSegmentedTdcAppendWithHeap(ctx.dsa, buffer_state,
 						&row_writer, row_heap, &row_handle, &row_store, &row))
-						ereport(ERROR, (errmsg("pg_yaap: local radix build-payload append failed")));
+						YAAP_ERROR("pg_yaap: local radix build-payload append failed");
 					std::memset(row, 0, local.build_layout->row_width);
 					ScatterGroupOnly(local.build_layout, row_store, row, in, row_idx);
 					if (!global.payload->partition_probe_mode && buffer::YaapSegmentRowRefAppend(ctx.dsa,
@@ -1500,7 +1500,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 							part.build_row_refs_dp)),
 						buffer::YaapSegmentRowRef{row_handle.segment, row_handle.row_index}) ==
 						buffer::YAAP_INVALID_SEGMENT_ROW_REF)
-						ereport(ERROR, (errmsg("pg_yaap: local radix build-payload reference append failed")));
+						YAAP_ERROR("pg_yaap: local radix build-payload reference append failed");
 				}
 				++part.row_count;
 			}
@@ -1513,7 +1513,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 		 * live, so spilling here would make reload fail at the hard limit. */
 		auto *buffer_state = ResolveBufferState(ctx);
 		if (buffer_state == nullptr)
-			elog(ERROR, "pg_yaap: direct segmented hash join buffer state missing");
+			YAAP_ERROR("pg_yaap: direct segmented hash join buffer state missing");
 		buffer::YaapSpillStore *local_spill = nullptr;
 		const uint32_t max_resident_published = std::max<uint32_t>(
 			32u,
@@ -1551,7 +1551,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					auto *store = active != nullptr && DsaPointerIsValid(active->payload_dp)
 						? static_cast<TupleDataCollection *>(dsa_get_address(ctx.dsa, active->payload_dp))
 						: nullptr;
-					ereport(ERROR, (errmsg("pg_yaap: direct segmented hash join key append failed (active=%u generation=%u state=%u row_capacity=%u rows=%u heap_need=%u heap_capacity=%u segment_used=%u segment_capacity=%u resident=%llu hard=%llu)",
+					YAAP_ERROR("pg_yaap: direct segmented hash join key append failed (active=%u generation=%u state=%u row_capacity=%u rows=%u heap_need=%u heap_capacity=%u segment_used=%u segment_capacity=%u resident=%llu hard=%llu)",
 						local.key_segmented.active.segment_id,
 						local.key_segmented.active.generation,
 						active != nullptr ? pg_atomic_read_u32(&active->state) : UINT32_MAX,
@@ -1562,7 +1562,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 						active != nullptr ? active->used : 0,
 						active != nullptr ? active->capacity : 0,
 						(unsigned long long) buffer::YaapBufferResidentBytes(buffer_state),
-						(unsigned long long) buffer_state->hard_limit)));
+						(unsigned long long) buffer_state->hard_limit);
 				}
 			std::memset(key_row, 0, local.build_key_layout->row_width);
 			ScatterGroupOnly(local.build_key_layout, key_store, key_row, in, row_idx);
@@ -1572,7 +1572,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 				static_cast<buffer::YaapSegmentRowRefTable *>(dsa_get_address(ctx.dsa,
 					local.key_refs_dp)), buffer::YaapSegmentRowRef{key_handle.segment,
 						key_handle.row_index}) == buffer::YAAP_INVALID_SEGMENT_ROW_REF)
-				ereport(ERROR, (errmsg("pg_yaap: direct segmented hash join key reference failed")));
+				YAAP_ERROR("pg_yaap: direct segmented hash join key reference failed");
 			if (!global.payload->build_rows_use_keys)
 			{
 				buffer::YaapSegmentedRowHandle row_handle;
@@ -1582,7 +1582,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					&local.row_segmented,
 					TupleDataCollectionRequiredHeapBytesForChunkRow(local.build_layout,
 						in, row_idx), &row_handle, &row_store, &row))
-					ereport(ERROR, (errmsg("pg_yaap: direct segmented hash join payload append failed")));
+					YAAP_ERROR("pg_yaap: direct segmented hash join payload append failed");
 				std::memset(row, 0, local.build_layout->row_width);
 				ScatterGroupOnly(local.build_layout, row_store, row, in, row_idx);
 					auto *row_segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
@@ -1591,7 +1591,7 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 					static_cast<buffer::YaapSegmentRowRefTable *>(dsa_get_address(ctx.dsa,
 						local.row_refs_dp)), buffer::YaapSegmentRowRef{row_handle.segment,
 							row_handle.row_index}) == buffer::YAAP_INVALID_SEGMENT_ROW_REF)
-					ereport(ERROR, (errmsg("pg_yaap: direct segmented hash join payload reference failed")));
+					YAAP_ERROR("pg_yaap: direct segmented hash join payload reference failed");
 			}
 		}
 		local.build_input_rows += logical_n;
@@ -1629,9 +1629,9 @@ ExecHashJoin::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &inpu
 			? key_appended
 			: TupleDataCollectionAppendRow(local.build_rows, &row_ptr);
 		if (key_appended == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: hash join local build key row capacity exceeded");
+			YAAP_ERROR("pg_yaap: hash join local build key row capacity exceeded");
 		if (appended == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: hash join local build row capacity exceeded");
+			YAAP_ERROR("pg_yaap: hash join local build row capacity exceeded");
 		if (global.payload->build_rows_use_keys)
 			row_ptr = key_row_ptr;
 		ScatterGroupOnly(local.build_key_layout, local.build_keys, key_row_ptr, in, row_idx);
@@ -1655,7 +1655,7 @@ AppendOrPublishSegmentedDesc(dsa_area *dsa,
 		dsa_get_address(dsa, existing_desc_dp));
 	auto *new_first = buffer::YaapSharedSegmentResolve(dsa, writer.arena_dp, writer.first);
 	if (desc == nullptr || new_first == nullptr)
-		elog(ERROR, "pg_yaap: hash join segmented descriptor append failed");
+		YAAP_ERROR("pg_yaap: hash join segmented descriptor append failed");
 	if (!DsaPointerIsValid(desc->first_desc_dp))
 	{
 		desc->first_desc_dp = new_first->self_dp;
@@ -1688,7 +1688,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		const uint32_t slot = ExecutionPartialSlot(ctx);
 		if (input.partition_id != UINT32_MAX || input.local_state == nullptr ||
 			slot >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: partitioned segmented hash join expects one producer Combine task per worker");
+			YAAP_ERROR("pg_yaap: partitioned segmented hash join expects one producer Combine task per worker");
 		auto &local = static_cast<HashJoinLocalSinkState &>(*input.local_state);
 		auto *local_parts = DsaPointerIsValid(local.partition_state_dp)
 			? static_cast<HashJoinLocalPartitionState *>(dsa_get_address(ctx.dsa,
@@ -1696,7 +1696,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 		if (local_parts == nullptr || registry == nullptr ||
 			slot >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: partitioned segmented hash join Combine state missing");
+			YAAP_ERROR("pg_yaap: partitioned segmented hash join Combine state missing");
 
 		for (uint32_t part_idx = 0; part_idx < global.payload->build_partition_count; ++part_idx)
 		{
@@ -1739,7 +1739,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 						? buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, part.build_row_segment_desc_dp)->row_count
 						: 0);
 				if (published_key_rows != part.row_count || published_row_rows != part.row_count)
-					elog(ERROR, "pg_yaap: local radix writer row count mismatch");
+					YAAP_ERROR("pg_yaap: local radix writer row count mismatch");
 			}
 			if (DsaPointerIsValid(part.build_key_refs_dp))
 				part.row_count = pg_atomic_read_u32(
@@ -1758,11 +1758,11 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (input.partition_id == UINT32_MAX)
 		{
 			if (input.local_state == nullptr)
-				elog(ERROR, "pg_yaap: hash join leader partition combine state missing");
+				YAAP_ERROR("pg_yaap: hash join leader partition combine state missing");
 			auto &leader_local = static_cast<HashJoinLocalSinkState &>(*input.local_state);
 			auto *parts = ResolveHashJoinPartitions(ctx.dsa, global.payload);
 			if (parts == nullptr || leader_local.build_keys == nullptr || leader_local.build_rows == nullptr)
-				elog(ERROR, "pg_yaap: hash join leader partition state missing");
+				YAAP_ERROR("pg_yaap: hash join leader partition state missing");
 			const uint32_t count = pg_atomic_read_u32(&leader_local.build_keys->row_count);
 			for (uint32_t row_idx = 0; row_idx < count; ++row_idx)
 			{
@@ -1782,7 +1782,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				uint8_t *dst_row = nullptr;
 				if (TupleDataCollectionAppendRow(keys, &dst_key) == TDC_INVALID_ROW_INDEX ||
 					(!global.payload->build_rows_use_keys && TupleDataCollectionAppendRow(rows, &dst_row) == TDC_INVALID_ROW_INDEX))
-					elog(ERROR, "pg_yaap: hash join leader partition append failed");
+					YAAP_ERROR("pg_yaap: hash join leader partition append failed");
 				if (global.payload->build_rows_use_keys)
 					dst_row = dst_key;
 				CopyBuildRow(global.build_key_layout, leader_local.build_keys, src_key, keys, dst_key);
@@ -1792,11 +1792,11 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			return SinkCombineResultType::FINISHED;
 		}
 		if (input.partition_id >= global.payload->build_partition_count)
-			elog(ERROR, "pg_yaap: hash join combine partition %u out of range", input.partition_id);
+			YAAP_ERROR("pg_yaap: hash join combine partition %u out of range", input.partition_id);
 		auto *partitions = ResolveHashJoinPartitions(ctx.dsa, global.payload);
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 		if (partitions == nullptr || registry == nullptr)
-			elog(ERROR, "pg_yaap: hash join partition state missing during combine");
+			YAAP_ERROR("pg_yaap: hash join partition state missing during combine");
 		HashJoinPartition &part = partitions[input.partition_id];
 		for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
 		{
@@ -1826,7 +1826,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				if (TupleDataCollectionAppendRow(keys, &dst_key) == TDC_INVALID_ROW_INDEX ||
 					(!global.payload->build_rows_use_keys &&
 					 TupleDataCollectionAppendRow(rows, &dst_row) == TDC_INVALID_ROW_INDEX))
-					elog(ERROR, "pg_yaap: hash join partition append failed");
+					YAAP_ERROR("pg_yaap: hash join partition append failed");
 				if (global.payload->build_rows_use_keys)
 					dst_row = dst_key;
 				CopyBuildRow(global.build_key_layout, local_keys, src_key, keys, dst_key);
@@ -1847,7 +1847,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 		const uint32_t slot = ExecutionPartialSlot(ctx);
 		if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: hash join published producer slot missing");
+			YAAP_ERROR("pg_yaap: hash join published producer slot missing");
 		const auto &entry = registry[slot];
 		if (!DsaPointerIsValid(entry.build_keys_dp) && entry.row_count == 0)
 			return SinkCombineResultType::FINISHED;
@@ -1863,7 +1863,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	HashJoinLocalSinkState *volatile local_ptr = static_cast<HashJoinLocalSinkState *>(local_state_ptr);
 	auto &local = *local_ptr;
 	if (local.build_keys == nullptr || local.build_rows == nullptr)
-		elog(ERROR, "pg_yaap: hash join combine local build rows missing");
+		YAAP_ERROR("pg_yaap: hash join combine local build rows missing");
 	if (global.payload->direct_segmented_build)
 	{
 		buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &local.key_segmented);
@@ -1872,7 +1872,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 		const uint32_t slot = ExecutionPartialSlot(ctx);
 		if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: direct segmented hash join registry missing");
+			YAAP_ERROR("pg_yaap: direct segmented hash join registry missing");
 		HashJoinLocalBuildRegistryEntry &entry = registry[slot];
 		if (local.key_segmented.row_count > 0 || !DsaPointerIsValid(entry.build_key_segment_desc_dp))
 		{
@@ -1908,7 +1908,7 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 	{
 		const uint32_t local_row_count = pg_atomic_read_u32(&local.build_keys->row_count);
 		if (local_row_count != pg_atomic_read_u32(&local.build_rows->row_count))
-			elog(ERROR, "pg_yaap: hash join local build key/payload row counts diverged");
+			YAAP_ERROR("pg_yaap: hash join local build key/payload row counts diverged");
 		uint32_t row_idx = 0;
 		while (row_idx < local_row_count)
 		{
@@ -1916,9 +1916,8 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				return SinkCombineResultType::FINISHED;
 			const uint32_t batch_end = std::min(row_idx + 64u, local_row_count);
 			::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::HASH_JOIN);
-			PG_TRY();
-			{
-				yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			yaap::postgres::InvokePgTryWithCleanup(
+				[&]() {
 					for (; row_idx < batch_end; ++row_idx)
 					{
 						const uint8_t *src_key_row = TupleDataCollectionGetRowConst(local.build_keys, row_idx);
@@ -1934,20 +1933,17 @@ ExecHashJoin::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 						const uint32_t key_appended = TupleDataCollectionAppendRow(global.build_keys, &dst_key_row);
 						const uint32_t appended = TupleDataCollectionAppendRow(global.build_rows, &dst_row);
 						if (key_appended == TDC_INVALID_ROW_INDEX)
-							elog(ERROR, "pg_yaap: hash join global build key row capacity exceeded during combine");
+							YAAP_ERROR("pg_yaap: hash join global build key row capacity exceeded during combine");
 						if (appended == TDC_INVALID_ROW_INDEX)
-							elog(ERROR, "pg_yaap: hash join global build row capacity exceeded during combine");
+							YAAP_ERROR("pg_yaap: hash join global build row capacity exceeded during combine");
 						CopyBuildRow(global.build_key_layout, local.build_keys, src_key_row, global.build_keys, dst_key_row);
 						CopyBuildRow(global.build_layout, local.build_rows, src_row, global.build_rows, dst_row);
 					}
-				});
-			}
-			PG_CATCH();
-			{
+				
+							},
+				[&]() {
 				LWLockRelease(&global.payload->mutex);
-				PG_RE_THROW();
-			}
-			PG_END_TRY();
+							});
 			LWLockRelease(&global.payload->mutex);
 		}
 
@@ -1983,11 +1979,11 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 	auto *payload = global.payload;
 	if (payload == nullptr || !payload->direct_segmented_build ||
 		payload->build_partition_count <= 1 || partition_id >= payload->build_partition_count)
-		elog(ERROR, "pg_yaap: invalid partitioned segmented hash join finalize request");
+		YAAP_ERROR("pg_yaap: invalid partitioned segmented hash join finalize request");
 	auto *partitions = ResolveHashJoinPartitions(ctx.dsa, payload);
 	auto *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
 	if (partitions == nullptr || registry == nullptr)
-		elog(ERROR, "pg_yaap: partitioned segmented hash join finalize state missing");
+		YAAP_ERROR("pg_yaap: partitioned segmented hash join finalize state missing");
 	HashJoinPartition &part = partitions[partition_id];
 	uint64_t total_rows = 0;
 	uint64_t all_partition_rows = payload->partition_probe_mode ? payload->segmented_row_count : 0;
@@ -1998,7 +1994,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		auto *local_parts = static_cast<HashJoinLocalPartitionState *>(
 			dsa_get_address(ctx.dsa, registry[slot].partition_state_dp));
 		if (local_parts == nullptr)
-			elog(ERROR, "pg_yaap: local radix partition registry is unmapped");
+			YAAP_ERROR("pg_yaap: local radix partition registry is unmapped");
 		if (!payload->partition_probe_mode)
 			for (uint32_t i = 0; i < payload->build_partition_count; ++i)
 				all_partition_rows += local_parts[i].row_count;
@@ -2012,9 +2008,8 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		}
 	}
 	if (total_rows > UINT32_MAX / 2u)
-		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-			errmsg("pg_yaap: hash join partition %u exceeds the supported row-index range",
-				partition_id)));
+		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: hash join partition %u exceeds the supported row-index range",
+				partition_id);
 	if (total_rows > 0)
 	{
 		part.row_count = static_cast<uint32_t>(total_rows);
@@ -2039,11 +2034,11 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		const uint64_t directory_bytes = static_cast<uint64_t>(capacity) * sizeof(uint32_t) +
 			static_cast<uint64_t>(part.row_count) * (sizeof(uint32_t) * 3u + entry_bytes);
 		if (buffer_state == nullptr)
-			elog(ERROR, "pg_yaap: partitioned segmented hash join buffer state missing during finalize");
+			YAAP_ERROR("pg_yaap: partitioned segmented hash join buffer state missing during finalize");
 		if (directory_bytes > buffer_state->hard_limit)
-			ereport(ERROR, (errmsg("pg_yaap: partitioned segmented hash join directory exceeds query memory limit (partition=%u rows=%u bytes=%llu hard=%llu)",
+			YAAP_ERROR("pg_yaap: partitioned segmented hash join directory exceeds query memory limit (partition=%u rows=%u bytes=%llu hard=%llu)",
 				partition_id, part.row_count, (unsigned long long) directory_bytes,
-				(unsigned long long) buffer_state->hard_limit)));
+				(unsigned long long) buffer_state->hard_limit);
 		/* Reserve atomically before allocating maps or arrays. Several
 		 * partition builders can reach this point concurrently. */
 		RuntimeAcquireExternalBytes(ctx, directory_bytes, "radix hash join partition directory");
@@ -2078,7 +2073,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 			}
 		}
 		if (offset != part.row_count)
-			elog(ERROR, "pg_yaap: radix hash join row mapping count mismatch");
+			YAAP_ERROR("pg_yaap: radix hash join row mapping count mismatch");
 		part.hash_table_dp = YaapDsaAllocate(ctx.dsa,
 			static_cast<size_t>(capacity) * sizeof(uint32_t));
 		part.hash_links_dp = YaapDsaAllocate(ctx.dsa,
@@ -2119,12 +2114,12 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 						const uint8_t *key_row = AcquireSegmentedHashJoinRowFromRefs(ctx,
 							payload, local_part.build_key_refs_dp, local_idx, &window, true, &key_store);
 						if (key_store == nullptr || key_row == nullptr || row_idx >= part.row_count)
-							elog(ERROR, "pg_yaap: partitioned segmented hash join key row unavailable");
+							YAAP_ERROR("pg_yaap: partitioned segmented hash join key row unavailable");
 						uint64_t hash = 0;
 						if (!TryHashSingleJoinKeyRow(global.build_key_layout, key_store, key_row, hash))
 							hash = HashGroupRow(global.build_key_layout, key_store, key_row);
 						if (HashJoinPartitionIndex(hash, payload) != partition_id)
-							elog(ERROR, "pg_yaap: build row assigned to the wrong radix partition");
+							YAAP_ERROR("pg_yaap: build row assigned to the wrong radix partition");
 						if (cache_keys)
 							std::memcpy(key_values + static_cast<size_t>(row_idx) * key_col_width,
 								key_row + key_col_offset, key_col_width);
@@ -2136,7 +2131,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 					}
 				}
 				if (row_idx != part.row_count)
-					elog(ERROR, "pg_yaap: hash join finalize row count mismatch");
+					YAAP_ERROR("pg_yaap: hash join finalize row count mismatch");
 			});
 		}
 		PG_END_ENSURE_ERROR_CLEANUP(ReleaseHashJoinReadWindow, PointerGetDatum(&window));
@@ -2167,7 +2162,7 @@ ExecHashJoin::FinalizePartition(ExecCtx &ctx,
 		for (uint32_t i = 0; i < payload->build_partition_count; ++i)
 			combined_total_rows += partitions[i].row_count;
 		if (combined_total_rows > UINT32_MAX)
-			elog(ERROR, "pg_yaap: partitioned segmented hash join row count overflow");
+			YAAP_ERROR("pg_yaap: partitioned segmented hash join row count overflow");
 		payload->segmented_row_count = static_cast<uint32_t>(combined_total_rows);
 		payload->combined = true;
 		payload->segmented_build = true;
@@ -2199,7 +2194,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				for (uint32_t part = 0; part < global.payload->build_partition_count; ++part)
 					rows += parts[part].row_count;
 			}
-			if (rows > UINT32_MAX) elog(ERROR, "pg_yaap: paired build row count overflow");
+			if (rows > UINT32_MAX) YAAP_ERROR("pg_yaap: paired build row count overflow");
 			global.payload->segmented_row_count = static_cast<uint32_t>(rows);
 			global.payload->segmented_build = true;
 			global.payload->combined = true;
@@ -2211,7 +2206,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		}
 		/* Partition directories were built by worker FINALIZE tasks. */
 		if (!global.payload->finalized)
-			elog(ERROR, "pg_yaap: partitioned segmented hash join finalized on the leader before its workers");
+			YAAP_ERROR("pg_yaap: partitioned segmented hash join finalized on the leader before its workers");
 		FinalizeAllHashJoinRuntimeFilters(global);
 		global.finalized = true;
 		return SinkFinalizeType::READY;
@@ -2220,13 +2215,13 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	{
 		auto *partitions = ResolveHashJoinPartitions(ctx.dsa, global.payload);
 		if (partitions == nullptr)
-			elog(ERROR, "pg_yaap: hash join partition state missing during finalize");
+			YAAP_ERROR("pg_yaap: hash join partition state missing during finalize");
 		for (uint32_t partition_id = 0; partition_id < global.payload->build_partition_count; ++partition_id)
 		{
 			HashJoinPartition &part = partitions[partition_id];
 			auto *keys = ResolveTdc(ctx.dsa, part.build_keys_dp);
 			if (keys == nullptr)
-				elog(ERROR, "pg_yaap: hash join partition keys missing during finalize");
+				YAAP_ERROR("pg_yaap: hash join partition keys missing during finalize");
 			const uint32_t row_count = pg_atomic_read_u32(&keys->row_count);
 			part.row_count = row_count;
 			if (row_count == 0)
@@ -2254,7 +2249,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				if (!TryHashSingleJoinKeyRow(global.build_key_layout, keys, row, hash))
 					hash = HashGroupRow(global.build_key_layout, keys, row);
 				if (HashJoinPartitionIndex(hash, global.payload) != partition_id)
-					elog(ERROR, "pg_yaap: hash join row placed in wrong partition");
+					YAAP_ERROR("pg_yaap: hash join row placed in wrong partition");
 				salts[row_idx] = HashJoinSalt(hash);
 				const uint32_t bucket = static_cast<uint32_t>(hash) & (capacity - 1u);
 				links[row_idx] = heads[bucket];
@@ -2279,7 +2274,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 	{
 		auto *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 		if (registry == nullptr)
-			elog(ERROR, "pg_yaap: direct segmented hash join registry missing during finalize");
+			YAAP_ERROR("pg_yaap: direct segmented hash join registry missing during finalize");
 		global.payload->segmented_row_count = 0;
 		for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
 		{
@@ -2305,13 +2300,13 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			{
 				const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, key_src, i);
 					if (ref == nullptr)
-						ereport(ERROR, (errmsg("pg_yaap: direct hash join key ref %u/%u missing from worker %u (capacity=%u)",
-							i, local_count, slot, key_src->capacity)));
+						YAAP_ERROR("pg_yaap: direct hash join key ref %u/%u missing from worker %u (capacity=%u)",
+							i, local_count, slot, key_src->capacity);
 					if (buffer::YaapSegmentRowRefAppend(ctx.dsa, key_dst, *ref) ==
 						buffer::YAAP_INVALID_SEGMENT_ROW_REF)
-						ereport(ERROR, (errmsg("pg_yaap: direct hash join key ref append rejected (row=%u segment=%u generation=%u dst_count=%u dst_capacity=%u)",
+						YAAP_ERROR("pg_yaap: direct hash join key ref append rejected (row=%u segment=%u generation=%u dst_count=%u dst_capacity=%u)",
 							ref->row_index, ref->segment.segment_id, ref->segment.generation,
-							pg_atomic_read_u32(&key_dst->count), key_dst->capacity)));
+							pg_atomic_read_u32(&key_dst->count), key_dst->capacity);
 			}
 			if (!global.payload->build_rows_use_keys)
 			{
@@ -2325,17 +2320,17 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				{
 					const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, row_src, i);
 						if (ref == nullptr)
-							ereport(ERROR, (errmsg("pg_yaap: direct hash join payload ref %u/%u missing from worker %u (capacity=%u)",
-								i, row_count, slot, row_src->capacity)));
+							YAAP_ERROR("pg_yaap: direct hash join payload ref %u/%u missing from worker %u (capacity=%u)",
+								i, row_count, slot, row_src->capacity);
 						if (buffer::YaapSegmentRowRefAppend(ctx.dsa, row_dst, *ref) ==
 							buffer::YAAP_INVALID_SEGMENT_ROW_REF)
-							ereport(ERROR, (errmsg("pg_yaap: direct hash join payload ref append rejected (row=%u segment=%u generation=%u dst_count=%u dst_capacity=%u)",
+							YAAP_ERROR("pg_yaap: direct hash join payload ref append rejected (row=%u segment=%u generation=%u dst_count=%u dst_capacity=%u)",
 								ref->row_index, ref->segment.segment_id, ref->segment.generation,
-								pg_atomic_read_u32(&row_dst->count), row_dst->capacity)));
+								pg_atomic_read_u32(&row_dst->count), row_dst->capacity);
 				}
 			}
 			if (local_count > UINT32_MAX - global.payload->segmented_row_count)
-				elog(ERROR, "pg_yaap: segmented hash join row count exceeds uint32 range");
+				YAAP_ERROR("pg_yaap: segmented hash join row count exceeds uint32 range");
 			global.payload->segmented_row_count += local_count;
 				/* Finalize has copied this producer's immutable row directory.
 				 * Retire the producer-side directory now; retaining both copies
@@ -2363,8 +2358,7 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 				static_cast<uint64_t>(row_count) * (sizeof(uint32_t) + sizeof(uint16_t));
 				auto *buffer_state = ResolveBufferState(ctx);
 				if (buffer_state == nullptr || directory_bytes > buffer_state->hard_limit)
-					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						errmsg("pg_yaap: hash join directory exceeds query memory limit")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: hash join directory exceeds query memory limit");
 				/* The build-row index is needed while its payload remains
 				 * spillable. Evict published build pages as needed before
 				 * reserving this non-spillable directory, then reload on probe. */
@@ -2393,12 +2387,12 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 					{
 						const auto *ref = buffer::YaapSegmentRowRefGet(ctx.dsa, refs, row_idx);
 						if (ref == nullptr)
-							elog(ERROR, "pg_yaap: direct segmented hash join key ref missing during finalize");
+							YAAP_ERROR("pg_yaap: direct segmented hash join key ref missing during finalize");
 						TupleDataCollection *tdc = nullptr;
 						const uint8_t *row = AcquireSegmentedHashJoinRow(ctx, global.payload, row_idx,
 							true, &window, &tdc);
 						if (tdc == nullptr || row == nullptr)
-							elog(ERROR, "pg_yaap: direct segmented hash join key row missing during finalize");
+							YAAP_ERROR("pg_yaap: direct segmented hash join key row missing during finalize");
 						uint64_t hash = 0;
 						if (!TryHashSingleJoinKeyRow(global.build_key_layout, tdc, row, hash))
 							hash = HashGroupRow(global.build_key_layout, tdc, row);
@@ -2426,11 +2420,11 @@ ExecHashJoin::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
 	}
 	if (global.build_keys == nullptr || global.build_rows == nullptr)
-		elog(ERROR, "pg_yaap: hash join finalize missing global build rows");
+		YAAP_ERROR("pg_yaap: hash join finalize missing global build rows");
 	const uint32_t row_count = pg_atomic_read_u32(&global.build_keys->row_count);
 	if (!global.payload->build_rows_use_keys &&
 		row_count != pg_atomic_read_u32(&global.build_rows->row_count))
-		elog(ERROR, "pg_yaap: hash join finalize key/payload row counts diverged");
+		YAAP_ERROR("pg_yaap: hash join finalize key/payload row counts diverged");
 	if (pg_yaap_trace_execution_path)
 		ereport(LOG,
 			(errmsg("pg_yaap hashjoin finalize build_rows=%u key_width=%u payload_width=%u hash_capacity_pre=%u",

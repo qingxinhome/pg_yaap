@@ -15,6 +15,7 @@ extern "C" {
 #include "postgres.h"
 #include "utils/elog.h"
 }
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -69,7 +70,7 @@ TupleDataLayoutColumnWidth(TdcColumnKind kind)
 		case TdcColumnKind::FLOAT64:    return 8;
 		case TdcColumnKind::STRING_REF: return sizeof(VecStringRef);
 	}
-	elog(ERROR, "pg_yaap: TupleDataLayoutColumnWidth: unknown TdcColumnKind %u",
+	YAAP_ERROR("pg_yaap: TupleDataLayoutColumnWidth: unknown TdcColumnKind %u",
 		 static_cast<unsigned>(kind));
 	return 0;
 }
@@ -100,7 +101,7 @@ TupleDataLayoutAggregateWidth(TdcAggKind kind)
 		case TdcAggKind::VAR_POP:                 return 24;
 		case TdcAggKind::LIST_AGG:                return sizeof(AggListState);
 	}
-	elog(ERROR, "pg_yaap: TupleDataLayoutAggregateWidth: unknown TdcAggKind %u",
+	YAAP_ERROR("pg_yaap: TupleDataLayoutAggregateWidth: unknown TdcAggKind %u",
 		 static_cast<unsigned>(kind));
 	return 0;
 }
@@ -127,7 +128,7 @@ TupleDataLayoutAppendColumn(TupleDataLayoutSpec *spec,
 {
 	Assert(spec != nullptr);
 	if (spec->columns.size() >= UINT16_MAX)
-		elog(ERROR, "pg_yaap: TupleDataLayout column count overflow");
+		YAAP_ERROR("pg_yaap: TupleDataLayout column count overflow");
 
 	const uint16_t idx = static_cast<uint16_t>(spec->columns.size());
 	const uint16_t width = TupleDataLayoutColumnWidth(kind);
@@ -160,14 +161,14 @@ TupleDataLayoutAppendAggregate(TupleDataLayoutSpec *spec,
 {
 	Assert(spec != nullptr);
 	if (spec->aggregates.size() >= UINT16_MAX)
-		elog(ERROR, "pg_yaap: TupleDataLayout aggregate count overflow");
+		YAAP_ERROR("pg_yaap: TupleDataLayout aggregate count overflow");
 
 	const uint16_t idx = static_cast<uint16_t>(spec->aggregates.size());
 	const uint16_t width = (kind == TdcAggKind::GENERIC_CALLBACK)
 		? custom_state_width
 		: TupleDataLayoutAggregateWidth(kind);
 	if (width == 0)
-		elog(ERROR, "pg_yaap: TupleDataLayoutAppendAggregate zero width for kind %u",
+		YAAP_ERROR("pg_yaap: TupleDataLayoutAppendAggregate zero width for kind %u",
 			 static_cast<unsigned>(kind));
 	const uint16_t align = std::max<uint16_t>(8u, custom_state_align);
 	if (align > 8u)

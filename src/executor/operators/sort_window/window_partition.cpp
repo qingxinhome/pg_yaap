@@ -8,6 +8,7 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline::window_detail {
 

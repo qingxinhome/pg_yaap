@@ -5,6 +5,7 @@
 
 #include "vector/pg_data_chunk.hpp"
 #include "common/pipeline_types.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -71,7 +72,7 @@ public:
 		if (lease->slot >= chunks_.size() || leased_[lease->slot] == 0 ||
 			generations_[lease->slot] != lease->generation ||
 			chunks_[lease->slot].get() != lease->chunk)
-			ereport(ERROR, (errmsg("pg_yaap: invalid local chunk lease")));
+			YAAP_ERROR("pg_yaap: invalid local chunk lease");
 		chunks_[lease->slot]->reset_pool_lease();
 		leased_[lease->slot] = 0;
 		++generations_[lease->slot];

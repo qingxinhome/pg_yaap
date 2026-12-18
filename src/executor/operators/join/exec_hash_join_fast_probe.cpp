@@ -10,6 +10,7 @@ extern "C" {
 #include "vector/pg_data_chunk.hpp"
 #include "runtime/cancel.hpp"
 #include "row_store/tuple_data_ops.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -393,14 +394,14 @@ CopyResolvedJoinRow(const PipelineChunk *left_chunk,
 					const char *ptr = TdcStringRefDataPtr(ref,
 						right_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(right_tdc)) : nullptr);
 					if (ptr == nullptr && ref.len != 0)
-						elog(ERROR, "pg_yaap: hash join output string missing backing storage");
+						YAAP_ERROR("pg_yaap: hash join output string missing backing storage");
 					out.string_col(desc.output_chunk_slot)[out_row_idx] =
 						out.store_column_string_bytes(desc.output_chunk_slot, ptr, ref.len);
 					out.set_valid(desc.output_chunk_slot, out_row_idx);
 				}
 				break;
 			default:
-				elog(ERROR, "pg_yaap: unsupported storage_phys=%u in CopyResolvedJoinRow",
+				YAAP_ERROR("pg_yaap: unsupported storage_phys=%u in CopyResolvedJoinRow",
 				     static_cast<unsigned>(desc.storage_phys));
 		}
 	}
@@ -496,7 +497,7 @@ InitializeHashJoinFastProbeState(HashJoinFastProbeState &state,
 			state.resolved_output_columns[i].right_col_idx = right_col_idx;
 			state.resolved_output_columns[i].right_layout = build_row_layout;
 			if (state.resolved_output_columns[i].right_col == nullptr)
-				elog(ERROR, "pg_yaap: hash join output column mapping missing right payload column");
+				YAAP_ERROR("pg_yaap: hash join output column mapping missing right payload column");
 		}
 	}
 
@@ -763,7 +764,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 									{
 										const char *ptr = ref.data();
 										if (ptr == nullptr)
-											elog(ERROR, "pg_yaap: hash join dict string missing backing storage");
+											YAAP_ERROR("pg_yaap: hash join dict string missing backing storage");
 										dst_vals[d] = out.store_column_string_bytes(out_slot, ptr, ref.len);
 									}
 								}
@@ -847,7 +848,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 									? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(rtdc))
 									: nullptr);
 							if (ptr == nullptr && ref.len != 0)
-								elog(ERROR, "pg_yaap: hash join output string missing backing storage");
+								YAAP_ERROR("pg_yaap: hash join output string missing backing storage");
 							dst[b] = out.store_column_string_bytes(out_slot, ptr, ref.len);
 							if (unlikely(dst_vm != nullptr))
 								dst_vm->set_valid(out_r);
@@ -857,7 +858,7 @@ CopyRowsByResolvedMappingBatchImpl(const PipelineChunk *left_chunk,
 				break;
 			}
 			default:
-				elog(ERROR, "pg_yaap: unsupported storage_phys=%u in CopyRowsByResolvedMappingBatch",
+				YAAP_ERROR("pg_yaap: unsupported storage_phys=%u in CopyRowsByResolvedMappingBatch",
 				     static_cast<unsigned>(desc.storage_phys));
 		}
 	}
@@ -1043,13 +1044,13 @@ ResolveBatchRowCached(TupleDataCollection *const *segment_tdcs,
                       TupleDataCollection **store)
 {
 	if (unlikely(row >= batch_row_count || refs[row].segment_index >= segment_count))
-		elog(ERROR, "pg_yaap: batch hash join row reference out of bounds");
+		YAAP_ERROR("pg_yaap: batch hash join row reference out of bounds");
 	const HashJoinBatchRowRef ref = refs[row];
 	TupleDataCollection *const tdc = segment_tdcs[ref.segment_index];
 	const uint32_t cap = segment_caps[ref.segment_index];
 	if (unlikely(tdc == nullptr || ref.row_offset < offsetof(TupleDataCollection, rows) ||
 	             ref.row_offset > cap || tdc->row_width > cap - ref.row_offset))
-		elog(ERROR, "pg_yaap: batch hash join row offset out of bounds");
+		YAAP_ERROR("pg_yaap: batch hash join row offset out of bounds");
 	*store = tdc;
 	return reinterpret_cast<const uint8_t *>(tdc) + ref.row_offset;
 }
@@ -1729,7 +1730,7 @@ TryFastBatchHashJoinProbe(ExecCtx &ctx,
 			}
 			const uint32_t part = static_cast<uint32_t>(hash >> build_partition_shift) & build_partition_mask;
 			if (unlikely(((partition_mask >> part) & 1u) == 0))
-				elog(ERROR, "pg_yaap: probe row belongs to a partition outside the resident hash batch");
+				YAAP_ERROR("pg_yaap: probe row belongs to a partition outside the resident hash batch");
 			const uint32_t bkt = bucket_offsets[part] + (static_cast<uint32_t>(hash) & bucket_masks[part]);
 			bucket_arr[i] = bkt;
 			salt_arr[i] = HashJoinSalt(hash);

@@ -16,6 +16,7 @@ extern "C" {
 
 #include <atomic>
 #include <unistd.h>
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace buffer {
@@ -34,7 +35,7 @@ void
 YaapSpillStore::AttachSharedFileSet(SharedFileSet *fileset, const char *file_prefix)
 {
 	if (HasOpenStorage())
-		ereport(ERROR, (errmsg("pg_yaap: cannot attach SharedFileSet after spill storage creation")));
+		YAAP_ERROR("pg_yaap: cannot attach SharedFileSet after spill storage creation");
 	shared_fileset_ = fileset;
 	/* Generate a process-unique spill filename lazily in EnsureSharedFile()
 	 * unless SetSharedFileName() explicitly overrides it.  Callers may pass
@@ -49,7 +50,7 @@ YaapSpillStore::SetSharedFileName(const char *file_name)
 	if (shared_fileset_ == nullptr)
 		return;
 	if (local_file_ != nullptr || file_name == nullptr || file_name[0] == '\0')
-		ereport(ERROR, (errmsg("pg_yaap: invalid shared spill file name update")));
+		YAAP_ERROR("pg_yaap: invalid shared spill file name update");
 	if (shared_file_ >= 0)
 	{
 		FileClose(shared_file_);
@@ -113,7 +114,7 @@ YaapSpillStore::EnsureSharedFile()
 	if (shared_file_ >= 0)
 		return;
 	if (shared_fileset_ == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: shared spill store missing SharedFileSet")));
+		YAAP_ERROR("pg_yaap: shared spill store missing SharedFileSet");
 	if (shared_file_name_[0] == '\0')
 	{
 		static std::atomic<uint64_t> s_spill_file_seq{0};
@@ -124,14 +125,14 @@ YaapSpillStore::EnsureSharedFile()
 	}
 	shared_file_ = FileSetCreate(&shared_fileset_->fs, shared_file_name_);
 	if (shared_file_ <= 0)
-		ereport(ERROR, (errmsg("pg_yaap: failed to create shared spill file")));
+		YAAP_ERROR("pg_yaap: failed to create shared spill file");
 }
 
 File
 YaapSpillStore::OpenSharedReadFile(const char *file_name)
 {
 	if (shared_fileset_ == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: shared spill read missing SharedFileSet")));
+		YAAP_ERROR("pg_yaap: shared spill read missing SharedFileSet");
 	for (auto &entry : read_file_cache_)
 	{
 		if (entry.file >= 0 && std::strncmp(entry.file_name, file_name,
@@ -160,7 +161,7 @@ YaapSpillStore::OpenSharedReadFile(const char *file_name)
 	}
 	File file = FileSetOpen(&shared_fileset_->fs, file_name, O_RDONLY | PG_BINARY);
 	if (file <= 0)
-		ereport(ERROR, (errmsg("pg_yaap: failed to open shared spill file")));
+		YAAP_ERROR("pg_yaap: failed to open shared spill file");
 	victim->file = file;
 	victim->last_used = ++read_cache_clock_;
 	std::snprintf(victim->file_name, sizeof(victim->file_name), "%s", file_name);
@@ -181,7 +182,7 @@ YaapSpillStore::WriteFileExact(File file, const void *data, size_t size, off_t o
 			write_offset,
 			WAIT_EVENT_BUFFILE_WRITE);
 		if (written <= 0)
-			ereport(ERROR, (errmsg("pg_yaap: failed to write shared spill file")));
+			YAAP_ERROR("pg_yaap: failed to write shared spill file");
 		cursor += written;
 		write_offset += written;
 		remaining -= static_cast<size_t>(written);
@@ -202,7 +203,7 @@ YaapSpillStore::ReadFileExact(File file, void *data, size_t size, off_t offset)
 			read_offset,
 			WAIT_EVENT_BUFFILE_READ);
 		if (read <= 0)
-			ereport(ERROR, (errmsg("pg_yaap: failed to read shared spill file")));
+			YAAP_ERROR("pg_yaap: failed to read shared spill file");
 		cursor += read;
 		read_offset += read;
 		remaining -= static_cast<size_t>(read);
@@ -217,7 +218,7 @@ YaapSpillStore::WriteBlock(const void *header,
                            YaapSpillExtent *extent)
 {
 	if (extent == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: spill write requires an output extent")));
+		YAAP_ERROR("pg_yaap: spill write requires an output extent");
 	pipeline::YaapTraceWaitScope wait_scope = pipeline::YaapTraceWaitBegin(
 		pipeline::YaapTraceCategory::IO,
 		pipeline::YaapTraceWaitKind::SPILL_WRITE,
@@ -289,7 +290,7 @@ YaapSpillStore::ReadBlock(const YaapSpillExtent &extent,
 	if (extent.file_name[0] != '\0')
 	{
 		if (shared_fileset_ == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: shared spill read missing SharedFileSet")));
+			YAAP_ERROR("pg_yaap: shared spill read missing SharedFileSet");
 		File file = -1;
 		if (shared_file_ >= 0 &&
 			std::strncmp(extent.file_name, shared_file_name_, sizeof(extent.file_name)) == 0)
@@ -307,9 +308,9 @@ YaapSpillStore::ReadBlock(const YaapSpillExtent &extent,
 	}
 
 	if (local_file_ == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: attempted to read local spill without an open file")));
+		YAAP_ERROR("pg_yaap: attempted to read local spill without an open file");
 	if (BufFileSeek(local_file_, extent.fileno, static_cast<off_t>(extent.offset), SEEK_SET) != 0)
-		ereport(ERROR, (errmsg("pg_yaap: failed to seek local spill file")));
+		YAAP_ERROR("pg_yaap: failed to seek local spill file");
 	BufFileReadExact(local_file_, header, header_size);
 	if (payload_size > 0)
 		BufFileReadExact(local_file_, payload, static_cast<size_t>(payload_size));

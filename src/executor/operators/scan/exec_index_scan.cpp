@@ -22,6 +22,7 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline {
 
@@ -258,10 +259,9 @@ ExecIndexScan::InitializeSharedSourceState(ExecCtx &ctx)
 	{
 		char *relname = pstrdup(RelationGetRelationName(heap_rel));
 		relation_close(heap_rel, AccessShareLock);
-		ereport(ERROR,
-		        (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-		         errmsg("materialized view \"%s\" has not been populated", relname),
-		         errhint("Use the REFRESH MATERIALIZED VIEW command.")));
+		YAAP_ERROR_CODE_HINT(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+		                     "Use the REFRESH MATERIALIZED VIEW command.",
+		                     "materialized view \"%s\" has not been populated", relname);
 	}
 	const BlockNumber total_blocks = RelationGetNumberOfBlocks(heap_rel);
 	Relation idx_rel = index_open(index_oid_, AccessShareLock);
@@ -320,7 +320,7 @@ ExecIndexScan::GetGlobalSourceState(ExecCtx &ctx)
 		: LoadSharedPayloadFromDescriptor(this);
 	state->shared = ResolveIndexScanPayload(ctx, state->shared_payload_dp);
 	if (state->shared == nullptr)
-		elog(ERROR, "pg_yaap: index scan shared payload not initialized");
+		YAAP_ERROR("pg_yaap: index scan shared payload not initialized");
 	state->max_threads = std::max<uint32>(1u, state->shared->max_workers);
 	return state;
 }
@@ -581,7 +581,7 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 							local.attno_map,
 							local.attno_map_len,
 							local.heap_residual_program))
-						ereport(ERROR, (errmsg("pg_yaap: failed to build IndexScan residual deformer")));
+						YAAP_ERROR("pg_yaap: failed to build IndexScan residual deformer");
 					local.heap_residual_deformer = std::make_unique<DataChunkDeformer>(
 						local.heap_tupdesc, &local.heap_residual_program);
 					scan_detail::TryAttachScanJitDeformer(
@@ -610,7 +610,7 @@ ExecIndexScan::GetDataHeapIndexScan(ExecCtx &ctx,
 							local.attno_map,
 							local.attno_map_len,
 							local.heap_recheck_program))
-						ereport(ERROR, (errmsg("pg_yaap: failed to build IndexScan recheck deformer")));
+						YAAP_ERROR("pg_yaap: failed to build IndexScan recheck deformer");
 					local.heap_recheck_deformer = std::make_unique<DataChunkDeformer>(
 						local.heap_tupdesc, &local.heap_recheck_program);
 				}
@@ -860,7 +860,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 			{
 				if (!scan_detail::BuildIndexOnlyProjDeformProgram(
 						out_schema, index_only_cols_, n_index_only_cols_, local.idx_proj_program))
-					ereport(ERROR, (errmsg("pg_yaap: failed to build IndexOnlyScan projection deformer")));
+					YAAP_ERROR("pg_yaap: failed to build IndexOnlyScan projection deformer");
 				local.proj_cols_data.assign(out_schema->n_columns, nullptr);
 				local.proj_cols_validity.assign(out_schema->n_columns, nullptr);
 				local.idx_proj_deformer = std::make_unique<DataChunkDeformer>(
@@ -888,7 +888,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 							index_only_cols_,
 							n_index_only_cols_,
 							local.idx_residual_program))
-						ereport(ERROR, (errmsg("pg_yaap: failed to build IndexOnlyScan residual deformer")));
+						YAAP_ERROR("pg_yaap: failed to build IndexOnlyScan residual deformer");
 					local.idx_residual_deformer = std::make_unique<DataChunkDeformer>(
 						local.index_tupdesc, &local.idx_residual_program);
 					if (ctx.control != nullptr)
@@ -1027,7 +1027,7 @@ ExecIndexScan::GetDataIndexOnlyScan(ExecCtx &ctx,
 
 			const IndexTupleData *itup = local.iscan->xs_itup;
 			if (itup == nullptr)
-				elog(ERROR, "pg_yaap: index-only scan returned null xs_itup");
+				YAAP_ERROR("pg_yaap: index-only scan returned null xs_itup");
 
 			if (!has_residual)
 			{
@@ -1093,7 +1093,7 @@ ExecIndexScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 
 	out.reset_lightweight();
 	if (output_schema_ == nullptr)
-		elog(ERROR, "pg_yaap: ExecIndexScan output_schema not bound");
+		YAAP_ERROR("pg_yaap: ExecIndexScan output_schema not bound");
 
 	if (is_index_only_)
 		return GetDataIndexOnlyScan(ctx, out, global, local);

@@ -15,7 +15,7 @@ ExecHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const
 {
 	dsa_pointer payload_dp = LoadSharedPayloadFromDescriptor(this);
 	if (!DsaPointerIsValid(payload_dp))
-		elog(ERROR, "pg_yaap: hash aggregate payload missing during COMBINE scheduling");
+		YAAP_ERROR("pg_yaap: hash aggregate payload missing during COMBINE scheduling");
 	auto *payload = static_cast<HashAggSharedPayload *>(dsa_get_address(ctx.dsa, payload_dp));
 	return {payload->partition_count, run_tasks, true};
 }
@@ -53,7 +53,7 @@ ExecHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 	const dsa_pointer layout_dp = layout_dp_;
 	const TupleDataLayout *layout = layout_;
 	if (layout == nullptr || !DsaPointerIsValid(layout_dp))
-		elog(ERROR, "pg_yaap: hash aggregate missing TupleDataLayout");
+		YAAP_ERROR("pg_yaap: hash aggregate missing TupleDataLayout");
 
 	dsa_pointer shared_payload_dp = ResolveSharedPayloadDp();
 	HashAggSharedPayload *payload = ResolvePayload(ctx.dsa, shared_payload_dp);
@@ -220,7 +220,7 @@ ExecHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 	state->partition_count = state->payload != nullptr ? state->payload->partition_count : 0;
 
 	if (state->layout == nullptr)
-		elog(ERROR, "pg_yaap: hash aggregate missing TupleDataLayout");
+		YAAP_ERROR("pg_yaap: hash aggregate missing TupleDataLayout");
 	if (state->payload != nullptr && state->payload->distinct_agg_count > 0)
 	{
 		const uint16_t dc = state->payload->distinct_agg_count;
@@ -256,7 +256,7 @@ ExecHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 	}
 
 	if (state->payload == nullptr || state->partitions == nullptr || state->partition_count == 0)
-		elog(ERROR, "pg_yaap: hash aggregate global payload not initialized");
+		YAAP_ERROR("pg_yaap: hash aggregate global payload not initialized");
 
 	return state;
 }
@@ -312,7 +312,7 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 	auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
 	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-		elog(ERROR, "pg_yaap: hash aggregate local registry missing");
+		YAAP_ERROR("pg_yaap: hash aggregate local registry missing");
 
 	if (DsaPointerIsValid(registry[slot]))
 	{
@@ -362,7 +362,7 @@ ExecHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstate)
 				: tail_seg;
 			auto *writer_tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tail_seg == nullptr || first_seg == nullptr || writer_tdc == nullptr)
-				elog(ERROR, "pg_yaap: hash aggregate local segmented partition missing on reattach");
+				YAAP_ERROR("pg_yaap: hash aggregate local segmented partition missing on reattach");
 			buffer::YaapSegmentedTdcInit(&state->segmented_writers[part_idx],
 				part.segment_arena_dp, global.layout_dp, slot,
 				writer_tdc->row_width, writer_tdc->row_capacity, writer_tdc->heap_capacity,
@@ -681,7 +681,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 		{
 			auto *state = ResolveBufferState(ctx);
 			if (state == nullptr)
-				elog(ERROR, "pg_yaap: local segmented hash aggregate buffer state missing");
+				YAAP_ERROR("pg_yaap: local segmented hash aggregate buffer state missing");
 			buffer::YaapSegmentedTdc &writer = local.segmented_writers[part_idx];
 			const bool decimal_special_input = DecimalAggInputMayHaveSpecial(local.layout, in);
 			for (uint16_t i = 0; i < probe_count; ++i)
@@ -691,7 +691,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				uint8_t *row = nullptr;
 				auto *aht = ResolveAht(ctx.dsa, part.aht_dp);
 				if (aht == nullptr)
-					elog(ERROR, "pg_yaap: segmented local aggregate AHT missing");
+					YAAP_ERROR("pg_yaap: segmented local aggregate AHT missing");
 				if (AggregateHashTableNeedsResizeForCount(
 					aht->capacity, static_cast<uint64_t>(part.segment_row_count) + 1u))
 				{
@@ -720,7 +720,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			auto *tail = buffer::YaapSharedSegmentResolve(ctx.dsa,
 				part.segment_arena_dp, writer.active);
 			if (tail == nullptr)
-				elog(ERROR, "pg_yaap: local segmented hash aggregate tail missing");
+				YAAP_ERROR("pg_yaap: local segmented hash aggregate tail missing");
 			part.segment_desc_dp = tail->self_dp;
 			part.segment_id = tail->segment_id;
 			part.segment_generation = tail->generation;
@@ -790,7 +790,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 			TupleDataCollection *tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			const AggregateHashTable *aht = ResolveAht(ctx.dsa, part.aht_dp);
 			if (tdc == nullptr || aht == nullptr)
-				elog(ERROR, "pg_yaap: frozen local hash aggregate partition TDC/AHT missing");
+				YAAP_ERROR("pg_yaap: frozen local hash aggregate partition TDC/AHT missing");
 			for (uint16_t i = 0; i < probe_count; ++i)
 			{
 				const uint16_t row_idx = part_rows[i];
@@ -929,7 +929,7 @@ ExecHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput 
 				&part.aht_dp);
 			tdc = ResolveTdc(ctx.dsa, part.tdc_dp);
 			if (tdc == nullptr)
-				elog(ERROR, "pg_yaap: local hash aggregate partition TDC missing");
+				YAAP_ERROR("pg_yaap: local hash aggregate partition TDC missing");
 		}
 
 		if (local.layout->aggregate_count > 0)
@@ -992,10 +992,10 @@ ExecHashAggregate::GetGlobalSourceState(ExecCtx &ctx)
 	state->partitions = ResolvePartitions(ctx.dsa, state->payload);
 	state->partition_count = state->payload != nullptr ? state->payload->partition_count : 0;
 	if (state->payload == nullptr || state->partitions == nullptr || state->partition_count == 0)
-		elog(ERROR, "pg_yaap: hash aggregate source payload not initialized");
+		YAAP_ERROR("pg_yaap: hash aggregate source payload not initialized");
 	state->layout = layout_;
 	if (state->layout == nullptr)
-		elog(ERROR, "pg_yaap: hash aggregate source layout missing");
+		YAAP_ERROR("pg_yaap: hash aggregate source layout missing");
 	state->finalized = state->payload->finalized;
 	return state;
 }
@@ -1045,7 +1045,7 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 				auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
 					dsa_get_address(ctx.dsa, local.source_segment_desc_dp));
 				if (segment == nullptr)
-					elog(ERROR, "pg_yaap: hash aggregate source segment missing");
+					YAAP_ERROR("pg_yaap: hash aggregate source segment missing");
 				EnsureHashAggGlobalSegmentResident(ctx, part.segment_arena_dp, segment,
 					global.partitions, global.partition_count, local.source_partition, nullptr);
 				auto *segment_tdc = static_cast<TupleDataCollection *>(
@@ -1056,12 +1056,11 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 					segment->segment_id, segment->generation};
 				if (!buffer::YaapSharedSegmentAcquireRead(ctx.dsa, part.segment_arena_dp,
 					handle, &lease))
-					ereport(ERROR, (errmsg("pg_yaap: hash aggregate source segment read lease failed")));
+					YAAP_ERROR("pg_yaap: hash aggregate source segment read lease failed");
 				/* A single lease covers the output window.  Gather copies string
 				 * bytes into the output chunk, so the consumed page can retire. */
-				PG_TRY();
-				{
-					yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				yaap::postgres::InvokePgTryWithCleanup(
+					[&]() {
 						if (CanBatchGatherDenseOutput(global.layout))
 						{
 							const uint32_t avail = segment_rows - local.source_cursor;
@@ -1084,14 +1083,11 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 						if (local.source_cursor >= segment_rows)
 							FreeAggListBlocksForTdc(ctx.dsa, global.layout, segment_tdc,
 								ResolveBufferState(ctx));
-					});
-				}
-				PG_CATCH();
-				{
+					
+									},
+					[&]() {
 					buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
-					PG_RE_THROW();
-				}
-				PG_END_TRY();
+									});
 				buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
 				if (local.source_cursor >= segment_rows)
 				{
@@ -1101,7 +1097,7 @@ ExecHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput
 						buffer::YaapBufferOverSoftLimit(buffer_state));
 					if (!buffer::YaapSharedSegmentRetire(ctx.dsa, buffer_state,
 						part.segment_arena_dp, handle, discard_resident))
-						ereport(ERROR, (errmsg("pg_yaap: hash aggregate source consumed segment retire failed")));
+						YAAP_ERROR("pg_yaap: hash aggregate source consumed segment retire failed");
 					part.segment_first_desc_dp = next;
 					local.source_segment_desc_dp = next;
 					local.source_cursor = 0;

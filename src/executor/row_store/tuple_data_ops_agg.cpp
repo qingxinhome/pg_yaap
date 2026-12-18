@@ -1,6 +1,7 @@
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
 #include "types/temporal_compare.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -137,7 +138,7 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
 			cur,
 			tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 		if (cur.len != 0 && cur_ptr == nullptr)
-			elog(ERROR, "pg_yaap: MIN/MAX STRING_REF update missing heap backing");
+			YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF update missing heap backing");
 		const int cmp = CompareStringAggBytes(
 			cand_ptr, cand_len, cur_ptr, cur.len, input_flags, collation_oid);
 		take = is_max ? (cmp > 0) : (cmp < 0);
@@ -156,7 +157,7 @@ UpdateStringMinMaxAgg(TupleDataCollection *tdc,
 	else
 	{
 		if (tdc == nullptr || !TupleDataCollectionStoreStringBytes(tdc, cand_ptr, cand_len, &stored))
-			elog(ERROR, "pg_yaap: MIN/MAX STRING_REF update ran out of TDC heap (len=%u)", cand_len);
+			YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF update ran out of TDC heap (len=%u)", cand_len);
 	}
 	std::memcpy(row_ptr + agg_offset, &stored, sizeof(stored));
 }
@@ -2198,7 +2199,7 @@ CombineAggregates(const TupleDataLayout *layout,
 					src_ref,
 					src_tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(src_tdc)) : nullptr);
 				if (src_ref.len != 0 && src_ptr == nullptr)
-					elog(ERROR, "pg_yaap: MIN/MAX STRING_REF combine missing source heap backing");
+					YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF combine missing source heap backing");
 				UpdateStringMinMaxAgg(dst_tdc, dst_row, agg.offset, src_ptr, src_ref.len,
 					agg.kind == TdcAggKind::MAX_STRING,
 					agg.input_flags,

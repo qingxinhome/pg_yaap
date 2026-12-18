@@ -3,6 +3,7 @@
 
 #include "row_store/tuple_data_ops.hpp"
 #include "vector/pg_data_chunk.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {

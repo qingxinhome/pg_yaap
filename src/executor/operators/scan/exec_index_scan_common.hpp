@@ -38,6 +38,7 @@ extern "C" {
 #include "vector/data_chunk_deform.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
 #include "vector/pg_data_chunk.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline::scan_detail {
 
@@ -132,11 +133,10 @@ TryAttachScanJitDeformer(const ExecCtx &ctx,
 			const char *detail = (reason != nullptr && reason[0] != '\0')
 				? reason
 				: "unknown reason";
-			ereport(ERROR,
-			        (errmsg("pg_yaap: pg_yaap.jit = 'required' failed for %s deformer (worker=%d): %s",
+			YAAP_ERROR("pg_yaap: pg_yaap.jit = 'required' failed for %s deformer (worker=%d): %s",
 			                op_label,
 			                ctx.worker_index,
-			                detail)));
+			                detail);
 		}
 	}
 }
@@ -238,7 +238,7 @@ ResolveChunkSlotDataHead(PipelineChunk &chunk,
 		case PhysicalType::FLOAT64: return static_cast<void *>(chunk.double_col(slot_idx));
 		case PhysicalType::STRING:  return static_cast<void *>(chunk.string_col(slot_idx));
 		default:
-			elog(ERROR, "pg_yaap: unsupported storage_phys=%u in scan deform binding",
+			YAAP_ERROR("pg_yaap: unsupported storage_phys=%u in scan deform binding",
 			     static_cast<unsigned>(phys));
 	}
 	return nullptr;
@@ -465,14 +465,14 @@ ResolveIndexKeyArgDatum(const IndexKeyArgSpec &as,
 		}
 		if (plan_image_base == nullptr || as.datum_bytes.empty() ||
 		    static_cast<uint64_t>(as.datum_bytes.byte_offset) + as.datum_len > plan_image_bytes)
-			elog(ERROR, "pg_yaap: out-of-bounds constant datum in IndexKeyArgSpec");
+			YAAP_ERROR("pg_yaap: out-of-bounds constant datum in IndexKeyArgSpec");
 		const void *ptr = static_cast<const uint8_t *>(plan_image_base) + as.datum_bytes.byte_offset;
 		out_datum = PointerGetDatum(ptr);
 		return;
 	}
 
 	if (as.param_slot >= ctx.runtime_params.count || ctx.runtime_params.entries == nullptr)
-		elog(ERROR, "pg_yaap: index scan runtime parameter slot %u out of range (%u)",
+		YAAP_ERROR("pg_yaap: index scan runtime parameter slot %u out of range (%u)",
 		     static_cast<unsigned>(as.param_slot),
 		     static_cast<unsigned>(ctx.runtime_params.count));
 
@@ -502,7 +502,7 @@ ResolveIndexKeyArgDatum(const IndexKeyArgSpec &as,
 				as.codec, ent.val.i128, as.decimal_scale);
 			return;
 		}
-		elog(ERROR, "pg_yaap: unexpected decimal runtime param bank %u",
+		YAAP_ERROR("pg_yaap: unexpected decimal runtime param bank %u",
 		     static_cast<unsigned>(ent.bank_type));
 	}
 
@@ -537,7 +537,7 @@ ResolveIndexKeyArgDatum(const IndexKeyArgSpec &as,
 			if (ent.str_len > 0 &&
 			    (ctx.runtime_params.str_blob == nullptr ||
 			     static_cast<uint64_t>(ent.str_offset) + ent.str_len > ctx.runtime_params.str_blob_len))
-				elog(ERROR, "pg_yaap: runtime string parameter offset out of bounds");
+				YAAP_ERROR("pg_yaap: runtime string parameter offset out of bounds");
 			const char *sptr = (ent.str_len > 0)
 				? (ctx.runtime_params.str_blob + ent.str_offset)
 				: "";
@@ -545,7 +545,7 @@ ResolveIndexKeyArgDatum(const IndexKeyArgSpec &as,
 			return;
 		}
 		default:
-			elog(ERROR, "pg_yaap: unsupported runtime parameter bank %u for index scan key",
+			YAAP_ERROR("pg_yaap: unsupported runtime parameter bank %u for index scan key",
 			     static_cast<unsigned>(ent.bank_type));
 	}
 }
@@ -608,7 +608,7 @@ MaterializeIndexScanKeys(const void *plan_image_base,
 			{
 				const IndexKeyArgSpec *args = ks.args.Resolve(plan_image_base, plan_image_bytes);
 				if (args == nullptr || ks.args.count != 1)
-					elog(ERROR, "pg_yaap: invalid SCALAR_CMP arg slice in IndexScanKeySpec");
+					YAAP_ERROR("pg_yaap: invalid SCALAR_CMP arg slice in IndexScanKeySpec");
 				Datum d = static_cast<Datum>(0);
 				bool isnull = false;
 				ResolveIndexKeyArgDatum(args[0], plan_image_base, plan_image_bytes, ctx, d, isnull);
@@ -631,7 +631,7 @@ MaterializeIndexScanKeys(const void *plan_image_base,
 				const IndexKeyArgSpec *args = ks.args.Resolve(plan_image_base, plan_image_bytes);
 				const uint32_t m = ks.args.count;
 				if (args == nullptr || m == 0)
-					elog(ERROR, "pg_yaap: invalid IN_LIST arg slice in IndexScanKeySpec");
+					YAAP_ERROR("pg_yaap: invalid IN_LIST arg slice in IndexScanKeySpec");
 
 				Datum *elems = static_cast<Datum *>(palloc(sizeof(Datum) * m));
 				bool *nulls = static_cast<bool *>(palloc(sizeof(bool) * m));

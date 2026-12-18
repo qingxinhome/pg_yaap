@@ -15,6 +15,7 @@ extern "C" {
 #include "row_store/tuple_data_ops.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -111,16 +112,16 @@ PrecomputeJoinHashes(const TupleDataLayout *layout,
 	if (layout == nullptr || src == nullptr || payload == nullptr || row_count == 0)
 		return;
 	if (!DsaPointerIsValid(payload->hash_buckets_dp) || !DsaPointerIsValid(payload->hash_salts_dp))
-		elog(ERROR, "pg_yaap: hash join precomputed hash arrays missing");
+		YAAP_ERROR("pg_yaap: hash join precomputed hash arrays missing");
 
 	auto *buckets = static_cast<uint32_t *>(dsa_get_address(dsa, payload->hash_buckets_dp));
 	auto *salts = static_cast<uint16_t *>(dsa_get_address(dsa, payload->hash_salts_dp));
 	if (buckets == nullptr || salts == nullptr)
-		elog(ERROR, "pg_yaap: hash join precomputed hash arrays unresolved");
+		YAAP_ERROR("pg_yaap: hash join precomputed hash arrays unresolved");
 
 	const uint32_t hash_capacity = payload->hash_table_capacity;
 	if (hash_capacity == 0 || (hash_capacity & (hash_capacity - 1u)) != 0)
-		elog(ERROR, "pg_yaap: invalid precomputed hash table capacity %u", hash_capacity);
+		YAAP_ERROR("pg_yaap: invalid precomputed hash table capacity %u", hash_capacity);
 
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
@@ -144,13 +145,13 @@ LinkPrecomputedJoinHashes(HashJoinSharedPayload *payload,
 	if (!DsaPointerIsValid(payload->hash_table_dp) ||
 		!DsaPointerIsValid(payload->hash_buckets_dp) ||
 		!DsaPointerIsValid(payload->hash_links_dp))
-		elog(ERROR, "pg_yaap: hash join prelinked arrays missing");
+		YAAP_ERROR("pg_yaap: hash join prelinked arrays missing");
 
 	auto *bucket_heads = static_cast<pg_atomic_uint32 *>(dsa_get_address(dsa, payload->hash_table_dp));
 	auto *buckets = static_cast<const uint32_t *>(dsa_get_address(dsa, payload->hash_buckets_dp));
 	auto *links = static_cast<uint32_t *>(dsa_get_address(dsa, payload->hash_links_dp));
 	if (bucket_heads == nullptr || buckets == nullptr || links == nullptr)
-		elog(ERROR, "pg_yaap: hash join prelinked arrays unresolved");
+		YAAP_ERROR("pg_yaap: hash join prelinked arrays unresolved");
 
 	for (uint32_t row_idx = 0; row_idx < row_count; ++row_idx)
 	{
@@ -170,11 +171,11 @@ EnsureEmptyJoinGlobalCapacity(ExecCtx &ctx,
 {
 	TupleDataCollection *tdc = ResolveTdc(ctx.dsa, *tdc_dp);
 	if (tdc == nullptr)
-		elog(ERROR, "pg_yaap: hash join global TDC missing during combine prepare");
+		YAAP_ERROR("pg_yaap: hash join global TDC missing during combine prepare");
 	if (tdc->row_capacity >= target_rows && tdc->heap_capacity >= target_heap_used)
 		return;
 	if (ReadTdcRowCount(tdc) != 0 || ReadTdcHeapUsed(tdc) != 0)
-		elog(ERROR, "pg_yaap: hash join combine prepare expected empty global TDC");
+		YAAP_ERROR("pg_yaap: hash join combine prepare expected empty global TDC");
 
 	uint32_t new_row_capacity = std::max(tdc->row_capacity, std::max(1u, target_rows));
 	new_row_capacity = TupleDataCollectionClampRowCapacity(new_row_capacity,
@@ -191,7 +192,7 @@ EnsureEmptyJoinGlobalCapacity(ExecCtx &ctx,
 			target_heap_used);
 	}
 	if (new_heap_capacity < target_heap_used)
-		elog(ERROR, "pg_yaap: hash join combine prepare failed to size string heap");
+		YAAP_ERROR("pg_yaap: hash join combine prepare failed to size string heap");
 
 	dsa_pointer new_tdc_dp = TupleDataCollectionAllocate(ctx.dsa,
 		new_row_capacity,
@@ -212,14 +213,14 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 {
 	HashJoinSharedPayload *payload = global.payload;
 	if (payload == nullptr)
-		elog(ERROR, "pg_yaap: hash join combine missing shared payload");
+		YAAP_ERROR("pg_yaap: hash join combine missing shared payload");
 
 	uint32 expected = 0;
 	if (pg_atomic_compare_exchange_u32(&payload->combine_prepare_state, &expected, 1))
 	{
 		HashJoinLocalBuildRegistryEntry *registry = ResolveLocalBuildRegistry(ctx.dsa, payload);
 		if (registry == nullptr)
-			elog(ERROR, "pg_yaap: hash join combine registry missing");
+			YAAP_ERROR("pg_yaap: hash join combine registry missing");
 
 		uint64_t total_rows = 0;
 		uint64_t total_key_heap = 0;
@@ -239,7 +240,7 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 			total_row_heap += registry[slot].row_heap_used;
 		}
 		if (total_rows > UINT32_MAX || total_key_heap > UINT32_MAX || total_row_heap > UINT32_MAX)
-			elog(ERROR, "pg_yaap: hash join combine totals exceed uint32 range");
+			YAAP_ERROR("pg_yaap: hash join combine totals exceed uint32 range");
 		payload->hash_table_capacity = static_cast<uint32_t>(total_rows) > 0
 			? ComputeHashTableCapacity(static_cast<uint32_t>(total_rows))
 			: 0u;
@@ -306,7 +307,7 @@ PrepareHashJoinCombine(ExecCtx &ctx, HashJoinGlobalSinkState &global)
 	global.build_keys = ResolveTdc(ctx.dsa, payload->build_keys_dp);
 	global.build_rows = ResolveTdc(ctx.dsa, payload->build_rows_dp);
 	if (global.build_keys == nullptr || global.build_rows == nullptr)
-		elog(ERROR, "pg_yaap: hash join combine global TDC missing after prepare");
+		YAAP_ERROR("pg_yaap: hash join combine global TDC missing after prepare");
 }
 
 static void
@@ -388,14 +389,14 @@ ExecuteHashJoinCombine(ExecCtx &ctx,
                        HashJoinLocalSinkState &local)
 {
 	if (local.build_keys == nullptr || local.build_rows == nullptr)
-		elog(ERROR, "pg_yaap: hash join combine local build rows missing");
+		YAAP_ERROR("pg_yaap: hash join combine local build rows missing");
 
 	PrepareHashJoinCombine(ctx, global);
 
 	HashJoinLocalBuildRegistryEntry *registry = ResolveLocalBuildRegistry(ctx.dsa, global.payload);
 	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-		elog(ERROR, "pg_yaap: hash join combine registry slot missing");
+		YAAP_ERROR("pg_yaap: hash join combine registry slot missing");
 	HashJoinLocalBuildRegistryEntry &entry = registry[slot];
 
 	CopyLocalTdcIntoGlobal(global.build_key_layout,
@@ -434,7 +435,7 @@ PublishHashJoinCombinedRows(HashJoinGlobalSinkState &global)
 		? global.build_keys
 		: ResolveTdc(global.dsa, global.payload->build_rows_dp);
 	if (global.build_keys == nullptr || global.build_rows == nullptr)
-		elog(ERROR, "pg_yaap: hash join finalize missing combined global TDC");
+		YAAP_ERROR("pg_yaap: hash join finalize missing combined global TDC");
 
 	pg_atomic_write_u32(&global.build_keys->row_count, global.payload->combined_row_count);
 	pg_atomic_write_u32(&global.build_keys->heap_used, global.payload->combined_key_heap_used);

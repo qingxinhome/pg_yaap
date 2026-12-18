@@ -16,6 +16,7 @@ extern "C" {
 #include "row_store/tuple_data_ops.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -84,7 +85,7 @@ ReloadPerfectHashSegment(ExecCtx &ctx, PerfectHashAggSharedPayload *payload)
 	auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa, payload->segment_arena_dp,
 		buffer::YaapSegmentHandle{1, payload->segment_id, payload->segment_generation});
 	if (segment == nullptr || ctx.control == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: perfect hash spilled segment missing")));
+		YAAP_ERROR("pg_yaap: perfect hash spilled segment missing");
 	buffer::YaapSpillStore spill(ctx.mcxt);
 	spill.AttachSharedFileSet(&ctx.control->spill_fileset, segment->spill_extent.file_name);
 	const buffer::YaapSegmentHandle handle{1, payload->segment_id, payload->segment_generation};
@@ -97,7 +98,7 @@ ReloadPerfectHashSegment(ExecCtx &ctx, PerfectHashAggSharedPayload *payload)
 			if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
 				break;
 			if (state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-				ereport(ERROR, (errmsg("pg_yaap: perfect hash segment reload entered invalid state")));
+				YAAP_ERROR("pg_yaap: perfect hash segment reload entered invalid state");
 			pg_usleep(100L);
 		}
 	}
@@ -155,7 +156,7 @@ GrowLocalTdc(ExecCtx &ctx, PerfectHashAggLocalSinkState &local)
 {
 	TupleDataCollection *old_tdc = ResolveTdc(ctx.dsa, local.local_tdc_dp);
 	if (old_tdc == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash local TDC missing");
+		YAAP_ERROR("pg_yaap: perfect hash local TDC missing");
 	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
 	const uint32_t new_capacity = Max(old_tdc->row_capacity * 2u, old_count + 1u);
 	const uint32_t heap_capacity = old_tdc->heap_capacity > 0 ? old_tdc->heap_capacity * 2u :
@@ -171,7 +172,7 @@ GrowLocalTdc(ExecCtx &ctx, PerfectHashAggLocalSinkState &local)
 		uint8_t *dst = nullptr;
 		const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
 		if (copied_idx == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: perfect hash local TDC grow overflow");
+			YAAP_ERROR("pg_yaap: perfect hash local TDC grow overflow");
 		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
 		CopyTdcRow(local.layout, old_tdc, src, new_tdc, dst);
 	}
@@ -184,11 +185,10 @@ static void
 GrowGlobalTdc(ExecCtx &ctx, PerfectHashAggGlobalSinkState &global)
 {
 	if (global.payload != nullptr && global.payload->segment_backed)
-		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_yaap: perfect hash segment capacity exceeded")));
+		YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash segment capacity exceeded");
 	TupleDataCollection *old_tdc = global.global_tdc;
 	if (old_tdc == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash global TDC missing");
+		YAAP_ERROR("pg_yaap: perfect hash global TDC missing");
 	const uint32_t old_count = pg_atomic_read_u32(&old_tdc->row_count);
 	const uint32_t new_capacity = Max(old_tdc->row_capacity * 2u, old_count + 1u);
 	const uint32_t heap_capacity = old_tdc->heap_capacity > 0 ? old_tdc->heap_capacity * 2u :
@@ -204,7 +204,7 @@ GrowGlobalTdc(ExecCtx &ctx, PerfectHashAggGlobalSinkState &global)
 		uint8_t *dst = nullptr;
 		const uint32_t copied_idx = TupleDataCollectionAppendRow(new_tdc, &dst);
 		if (copied_idx == TDC_INVALID_ROW_INDEX)
-			elog(ERROR, "pg_yaap: perfect hash global TDC grow overflow");
+			YAAP_ERROR("pg_yaap: perfect hash global TDC grow overflow");
 		const uint8_t *src = TupleDataCollectionGetRowConst(old_tdc, row_idx);
 		CopyTdcRow(global.layout, old_tdc, src, new_tdc, dst);
 	}
@@ -219,7 +219,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 {
 	TupleDataCollection *tdc = local.local_tdc;
 	if (tdc == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash local TDC missing");
+		YAAP_ERROR("pg_yaap: perfect hash local TDC missing");
 	const uint16_t logical_n = in.logical_count();
 	if (logical_n == 0)
 		return;
@@ -289,7 +289,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 			uint8_t *candidate_row = nullptr;
 			canonical_idx = TupleDataCollectionAppendRow(tdc, &candidate_row);
 			if (canonical_idx == TDC_INVALID_ROW_INDEX)
-				elog(ERROR, "pg_yaap: perfect hash local row capacity exceeded");
+				YAAP_ERROR("pg_yaap: perfect hash local row capacity exceeded");
 			ScatterGroupOnly(local.layout, tdc, candidate_row, in, row_idx);
 			local.perfect_row_indices[key] = canonical_idx;
 		}
@@ -315,7 +315,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 				const uint16_t row_idx = dense ? s : sel[s];
 				const uint32_t key = static_cast<uint32_t>(c0[row_idx]);
 				if (unlikely(key >= local.perfect_capacity))
-					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 				canonical_rows[s] = insert_or_lookup(row_idx, key);
 			}
 		}
@@ -328,7 +328,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 					? kPerfectHashNullCode
 					: static_cast<uint32_t>(c0[row_idx]);
 				if (unlikely(key >= local.perfect_capacity))
-					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 				canonical_rows[s] = insert_or_lookup(row_idx, key);
 			}
 		}
@@ -349,7 +349,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 				const uint32_t key = static_cast<uint32_t>(c0[row_idx]) * kPerfectHashRadix +
 					static_cast<uint32_t>(c1[row_idx]);
 				if (unlikely(key >= local.perfect_capacity))
-					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 				canonical_rows[s] = insert_or_lookup(row_idx, key);
 			}
 		}
@@ -366,7 +366,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 					: static_cast<uint32_t>(c1[row_idx]);
 				const uint32_t key = v0 * kPerfectHashRadix + v1;
 				if (unlikely(key >= local.perfect_capacity))
-					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 				canonical_rows[s] = insert_or_lookup(row_idx, key);
 			}
 		}
@@ -471,10 +471,10 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 				if (unlikely(canon == TDC_INVALID_ROW_INDEX))
 				{
 					if (unlikely(!d0_ok[k0] || !d1_ok[k1]))
-						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+						YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 					const uint32_t key = d0_scaled[k0] + d1_vals[k1];
 					if (unlikely(key >= local.perfect_capacity))
-						ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+						YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 					canon = insert_or_lookup(r, key);
 					pair_cache[static_cast<uint32_t>(k0) * stride + k1] = canon;
 				}
@@ -489,10 +489,10 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 				const uint16_t k1 = i1[r];
 				Assert(k0 < d0_size && k1 < d1_size);
 				if (unlikely(!d0_ok[k0] || !d1_ok[k1]))
-					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 				const uint32_t key = d0_scaled[k0] + d1_vals[k1];
 				if (unlikely(key >= local.perfect_capacity))
-					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 				canonical_rows[r] = insert_or_lookup(r, key);
 			}
 		}
@@ -541,7 +541,7 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 			if (unlikely(canon == TDC_INVALID_ROW_INDEX))
 			{
 				if (unlikely(!d0_ok[k0]))
-					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("pg_yaap: perfect hash key out of domain")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 				canon = insert_or_lookup(r, d0_keys[k0]);
 				single_cache[k0] = canon;
 			}
@@ -571,25 +571,19 @@ SinkChunkPerfectHash(ExecCtx &ctx,
 					const int32_t v = in.get_int32(col.src_col_idx, row_idx);
 					if (v < 0 || v > 255)
 					{
-						ereport(ERROR,
-						        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						         errmsg("pg_yaap: perfect hash key out of domain")));
+						YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 					}
 					code = static_cast<uint32_t>(v);
 				}
 				else
 				{
-					ereport(ERROR,
-					        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					         errmsg("pg_yaap: perfect hash key out of domain")));
+					YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 				}
 				key = key * kPerfectHashRadix + code;
 			}
 			if (key >= local.perfect_capacity)
 			{
-				ereport(ERROR,
-				        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				         errmsg("pg_yaap: perfect hash key out of domain")));
+				YAAP_ERROR_CODE(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "pg_yaap: perfect hash key out of domain");
 			}
 			canonical_rows[s] = insert_or_lookup(row_idx, key);
 		}
@@ -640,7 +634,7 @@ ExecPerfectHashAggregate::GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) c
 {
 	(void) ctx; (void) run_tasks;
 	if (!DsaPointerIsValid(LoadSharedPayloadFromDescriptor(this)))
-		elog(ERROR, "pg_yaap: perfect hash aggregate payload missing during COMBINE scheduling");
+		YAAP_ERROR("pg_yaap: perfect hash aggregate payload missing during COMBINE scheduling");
 	/* One owner merges every producer's shared perfect-hash partial. */
 	return {1, 1, false};
 }
@@ -651,7 +645,7 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 	const dsa_pointer layout_dp_val = layout_dp();
 	const TupleDataLayout *layout = this->layout();
 	if (layout == nullptr || !DsaPointerIsValid(layout_dp_val))
-		elog(ERROR, "pg_yaap: perfect hash aggregate missing TupleDataLayout");
+		YAAP_ERROR("pg_yaap: perfect hash aggregate missing TupleDataLayout");
 
 	dsa_pointer payload_dp = ResolveSharedPayloadDp();
 	if (DsaPointerIsValid(payload_dp))
@@ -661,7 +655,7 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 	const uint32_t local_state_slot_count = ExecutionWorkerCount(ctx);
 	const uint32_t perfect_capacity = perfect_hash_capacity();
 	if (perfect_capacity == 0)
-		elog(ERROR, "pg_yaap: perfect hash aggregate missing perfect capacity");
+		YAAP_ERROR("pg_yaap: perfect hash aggregate missing perfect capacity");
 
 	payload_dp = dsa_allocate0(ctx.dsa, sizeof(PerfectHashAggSharedPayload));
 	PerfectHashAggSharedPayload *payload = ResolvePayload(ctx.dsa, payload_dp);
@@ -690,7 +684,7 @@ ExecPerfectHashAggregate::InitializeSharedSinkState(ExecCtx &ctx)
 		auto *segment = buffer::YaapSharedSegmentResolve(ctx.dsa,
 			ctx.control->shared_segment_arena_root, handle);
 		if (segment == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: perfect hash segment allocation failed")));
+			YAAP_ERROR("pg_yaap: perfect hash segment allocation failed");
 		payload->global_tdc_dp = segment->payload_dp;
 		payload->segment_arena_dp = ctx.control->shared_segment_arena_root;
 		payload->segment_desc_dp = segment->self_dp;
@@ -732,16 +726,16 @@ ExecPerfectHashAggregate::GetGlobalSinkState(ExecCtx &ctx)
 	state->local_state_slot_count = ExecutionWorkerCount(ctx);
 
 	if (state->layout == nullptr || !DsaPointerIsValid(state->layout_dp))
-		elog(ERROR, "pg_yaap: perfect hash aggregate missing TupleDataLayout");
+		YAAP_ERROR("pg_yaap: perfect hash aggregate missing TupleDataLayout");
 
 	state->payload = ResolvePayload(ctx.dsa, state->shared_payload_dp);
 
 	if (state->payload == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash aggregate global payload not initialized");
+		YAAP_ERROR("pg_yaap: perfect hash aggregate global payload not initialized");
 	state->global_tdc = ResolveTdc(ctx.dsa, state->payload->global_tdc_dp);
 	state->global_index = ResolveGlobalIndex(ctx.dsa, state->payload);
 	if (state->global_tdc == nullptr || state->global_index == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash aggregate global state not initialized");
+		YAAP_ERROR("pg_yaap: perfect hash aggregate global state not initialized");
 
 	return state;
 }
@@ -759,14 +753,14 @@ ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstat
 	auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
 	const uint32_t slot = ExecutionPartialSlot(ctx);
 	if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-		elog(ERROR, "pg_yaap: perfect hash local registry missing");
+		YAAP_ERROR("pg_yaap: perfect hash local registry missing");
 
 	if (DsaPointerIsValid(registry[slot]))
 	{
 		state->local_tdc_dp = registry[slot];
 		state->local_tdc = ResolveTdc(ctx.dsa, state->local_tdc_dp);
 		if (state->local_tdc == nullptr)
-			elog(ERROR, "pg_yaap: perfect hash registered local TDC missing");
+			YAAP_ERROR("pg_yaap: perfect hash registered local TDC missing");
 		const uint32_t existing = pg_atomic_read_u32(&state->local_tdc->row_count);
 		for (uint32_t r = 0; r < existing; ++r)
 		{
@@ -774,7 +768,7 @@ ExecPerfectHashAggregate::GetLocalSinkState(ExecCtx &ctx, GlobalSinkState &gstat
 			const uint8_t *row = TupleDataCollectionGetRowConst(state->local_tdc, r);
 			if (!EncodePerfectHashRowKey(state->layout, row, &key) ||
 				key >= state->perfect_capacity)
-				elog(ERROR, "pg_yaap: perfect hash reattach row key out of domain");
+				YAAP_ERROR("pg_yaap: perfect hash reattach row key out of domain");
 			state->perfect_row_indices[key] = r;
 		}
 		return state;
@@ -809,7 +803,7 @@ ExecPerfectHashAggregate::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSin
 		auto *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
 		const uint32_t slot = ExecutionPartialSlot(ctx);
 		if (registry == nullptr || slot >= global.payload->local_state_slot_count)
-			elog(ERROR, "pg_yaap: perfect hash local registry missing after grow");
+			YAAP_ERROR("pg_yaap: perfect hash local registry missing after grow");
 		registry[slot] = local.local_tdc_dp;
 	}
 	return SinkResultType::NEED_MORE_INPUT;
@@ -829,7 +823,7 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 
 	dsa_pointer *registry = ResolveLocalRegistry(ctx.dsa, global.payload);
 	if (registry == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash local registry missing");
+		YAAP_ERROR("pg_yaap: perfect hash local registry missing");
 	for (uint32_t slot = 0; slot < global.payload->local_state_slot_count; ++slot)
 	{
 		if (!DsaPointerIsValid(registry[slot]))
@@ -837,7 +831,7 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		const dsa_pointer local_dp = registry[slot];
 		auto *local_tdc = ResolveTdc(ctx.dsa, local_dp);
 		if (local_tdc == nullptr)
-			elog(ERROR, "pg_yaap: perfect hash registered local TDC missing");
+			YAAP_ERROR("pg_yaap: perfect hash registered local TDC missing");
 		const uint32_t local_row_count = pg_atomic_read_u32(&local_tdc->row_count);
 		for (uint32_t row_idx = 0; row_idx < local_row_count; ++row_idx)
 		{
@@ -846,7 +840,7 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			if (!EncodePerfectHashRowKey(global.layout, src_row, &key) ||
 				key >= global.payload->perfect_hash_capacity)
 			{
-				elog(ERROR, "pg_yaap: perfect hash combine row key out of domain");
+				YAAP_ERROR("pg_yaap: perfect hash combine row key out of domain");
 			}
 
 			uint32_t canonical_idx = global.global_index[key];
@@ -857,7 +851,7 @@ ExecPerfectHashAggregate::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				uint8_t *dst_row = nullptr;
 				canonical_idx = TupleDataCollectionAppendRow(global.global_tdc, &dst_row);
 				if (canonical_idx == TDC_INVALID_ROW_INDEX)
-					elog(ERROR, "pg_yaap: perfect hash global row capacity exceeded");
+					YAAP_ERROR("pg_yaap: perfect hash global row capacity exceeded");
 				std::memcpy(dst_row, src_row, global.layout->row_width);
 				global.global_index[key] = canonical_idx;
 			}
@@ -895,7 +889,7 @@ ExecPerfectHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 			buffer::YaapSegmentHandle{1, global.payload->segment_id,
 				global.payload->segment_generation});
 		if (segment == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: perfect hash segment missing during finalize")));
+			YAAP_ERROR("pg_yaap: perfect hash segment missing during finalize");
 		const uint64_t used = offsetof(TupleDataCollection, rows) +
 			static_cast<uint64_t>(pg_atomic_read_u32(&global.global_tdc->row_count)) *
 			global.global_tdc->row_width + pg_atomic_read_u32(&global.global_tdc->heap_used);
@@ -906,14 +900,14 @@ ExecPerfectHashAggregate::Finalize(ExecCtx &ctx, GlobalSinkState &gstate)
 		if (buffer_state != nullptr && buffer::YaapBufferOverSoftLimit(buffer_state))
 		{
 			if (ctx.control == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: perfect hash spill control missing")));
+				YAAP_ERROR("pg_yaap: perfect hash spill control missing");
 			buffer::YaapSpillStore spill(ctx.mcxt);
 			spill.AttachSharedFileSet(&ctx.control->spill_fileset, "pg_yaap_perfect_hash");
 			if (!buffer::YaapSharedSegmentSpill(ctx.dsa, buffer_state,
 				buffer::YaapSegmentHandle{1, global.payload->segment_id,
 					global.payload->segment_generation}, global.payload->segment_arena_dp,
 				&spill, &segment->spill_extent))
-				ereport(ERROR, (errmsg("pg_yaap: perfect hash segment spill failed")));
+				YAAP_ERROR("pg_yaap: perfect hash segment spill failed");
 			global.payload->global_tdc_dp = InvalidDsaPointer;
 			global.global_tdc = nullptr;
 		}
@@ -931,14 +925,14 @@ ExecPerfectHashAggregate::GetGlobalSourceState(ExecCtx &ctx)
 		LoadSharedPayloadFromDescriptor(this);
 	state->payload = ResolvePayload(ctx.dsa, payload_dp);
 	if (state->payload == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash source payload not initialized");
+		YAAP_ERROR("pg_yaap: perfect hash source payload not initialized");
 	ReloadPerfectHashSegment(ctx, state->payload);
 	state->global_tdc = ResolveTdc(ctx.dsa, state->payload->global_tdc_dp);
 	if (state->global_tdc == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash source TDC missing");
+		YAAP_ERROR("pg_yaap: perfect hash source TDC missing");
 	state->layout = layout();
 	if (state->layout == nullptr)
-		elog(ERROR, "pg_yaap: perfect hash source layout missing");
+		YAAP_ERROR("pg_yaap: perfect hash source layout missing");
 	state->finalized = state->payload->finalized;
 	return state;
 }
@@ -980,7 +974,7 @@ ExecPerfectHashAggregate::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSour
 			global.payload->segment_generation};
 		if (state == nullptr || !buffer::YaapSharedSegmentRetire(ctx.dsa, state,
 			global.payload->segment_arena_dp, handle))
-			ereport(ERROR, (errmsg("pg_yaap: perfect hash segment retire failed")));
+			YAAP_ERROR("pg_yaap: perfect hash segment retire failed");
 		global.segment_retired = true;
 		global.payload->segment_retired = true;
 	}

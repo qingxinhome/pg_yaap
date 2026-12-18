@@ -1,5 +1,6 @@
 #include "operators/join/hash_join_batch_manager.hpp"
 #include "operators/join/hash_join_repartition.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline::hash_join_hybrid {
 

@@ -6,6 +6,7 @@ extern "C" {
 }
 
 #include "buffer_manager/yaap_buffer_shared.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace buffer {
@@ -167,7 +168,7 @@ YaapBufferSharedStateInit(YaapBufferSharedState *state,
                           uint64_t global_hard_limit)
 {
 	if (state == nullptr || hard_limit == 0 || soft_limit > hard_limit)
-		ereport(ERROR, (errmsg("pg_yaap: invalid shared buffer limits")));
+		YAAP_ERROR("pg_yaap: invalid shared buffer limits");
 	if (global_hard_limit > 0 && global_hard_limit < hard_limit)
 	{
 		hard_limit = global_hard_limit;
@@ -232,14 +233,19 @@ YaapBufferChargeExternalBytes(YaapBufferSharedState *state,
                               const char *what)
 {
 	if (!YaapBufferTryChargeExternalBytes(state, bytes))
-		ereport(ERROR,
-				(errcode(ERRCODE_OUT_OF_MEMORY),
-				 errmsg("pg_yaap: shared buffer limit exceeded while allocating %s",
-						 what != nullptr ? what : "storage"),
-				 errdetail("requested %llu bytes with %llu bytes resident and a %llu-byte limit",
-						   (unsigned long long) bytes,
-						   (unsigned long long) YaapBufferResidentBytes(state),
-						   (unsigned long long) (state != nullptr ? state->hard_limit : 0))));
+	{
+		char msg[512];
+		char detail[512];
+		std::snprintf(msg, sizeof(msg),
+					  "pg_yaap: shared buffer limit exceeded while allocating %s",
+					  what != nullptr ? what : "storage");
+		std::snprintf(detail, sizeof(detail),
+					  "requested %llu bytes with %llu bytes resident and a %llu-byte limit",
+					  (unsigned long long) bytes,
+					  (unsigned long long) YaapBufferResidentBytes(state),
+					  (unsigned long long) (state != nullptr ? state->hard_limit : 0));
+		yaap::postgres::YaapThrowPgErrorWithDetail(ERRCODE_OUT_OF_MEMORY, msg, detail);
+	}
 }
 
 void
@@ -251,7 +257,7 @@ YaapBufferReleaseExternalBytes(YaapBufferSharedState *state, uint64_t bytes)
 	for (;;)
 	{
 		if (resident < bytes)
-			ereport(ERROR, (errmsg("pg_yaap: shared buffer accounting underflow")));
+			YAAP_ERROR("pg_yaap: shared buffer accounting underflow");
 		uint64_t expected = resident;
 		if (pg_atomic_compare_exchange_u64(&state->resident_bytes,
 											   &expected,

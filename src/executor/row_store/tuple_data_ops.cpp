@@ -9,6 +9,7 @@
 
 #include "functions/kernels/agg_state_kernels.hpp"
 #include "row_store/tuple_data_ops_internal.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -105,7 +106,7 @@ GatherGenericCallbackAgg(const TdcAggregateDesc &agg,
 			std::memcpy(&chunk.double_col(out_col)[row_idx], out_buf, sizeof(double));
 			break;
 		default:
-			elog(ERROR, "pg_yaap: unsupported generic aggregate output bank %u",
+			YAAP_ERROR("pg_yaap: unsupported generic aggregate output bank %u",
 				 static_cast<unsigned>(bank));
 	}
 }
@@ -184,8 +185,7 @@ ScatterGroupColumns(const TupleDataLayout *layout,
 				TdcStringRef dst{};
 				if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
 					!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
-					elog(ERROR,
-						"pg_yaap: STRING_REF row-store scatter failed (slot=%u row=%u len=%u inline=%d heap_used=%u heap_capacity=%u)",
+					YAAP_ERROR("pg_yaap: STRING_REF row-store scatter failed (slot=%u row=%u len=%u inline=%d heap_used=%u heap_capacity=%u)",
 						static_cast<unsigned>(col.src_col_idx),
 						static_cast<unsigned>(row_idx),
 						src.len,
@@ -292,7 +292,7 @@ Scatter(const TupleDataLayout *layout,
 			TdcStringRef dst{};
 			if ((ptr == nullptr && src.len != 0) || tdc == nullptr ||
 				!TupleDataCollectionStoreStringBytes(tdc, ptr, src.len, &dst))
-				elog(ERROR, "pg_yaap: MIN/MAX STRING_REF scatter failed");
+				YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF scatter failed");
 			std::memcpy(row_ptr + agg.offset, &dst, sizeof(dst));
 		}
 		else if (agg.kind == TdcAggKind::GENERIC_CALLBACK)
@@ -423,7 +423,7 @@ GatherImpl(const TupleDataLayout *layout,
 				const char *ptr = TdcStringRefDataPtr(v,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				if (ptr == nullptr && v.len != 0)
-					elog(ERROR, "pg_yaap: STRING_REF gather missing backing storage");
+					YAAP_ERROR("pg_yaap: STRING_REF gather missing backing storage");
 				chunk.string_col(dst_col)[row_idx] =
 					chunk.store_column_string_bytes(dst_col, ptr, v.len);
 				break;
@@ -460,9 +460,7 @@ GatherImpl(const TupleDataLayout *layout,
 			NumericWideInt sum = WideIntFromInt64(0);
 			if (!yaap::core::agg_kernels::DecimalSumStateOps::TryFinalizeSum(
 					row_ptr + agg.offset, has_val, is_special, sum))
-				ereport(ERROR,
-						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						 errmsg("numeric value out of range for 128-bit decimal")));
+				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
 			if (has_val)
 			{
 				if (is_special)
@@ -489,9 +487,7 @@ GatherImpl(const TupleDataLayout *layout,
 				scale_factor *= 10;
 			if (!yaap::core::agg_kernels::DecimalSumStateOps::TryFinalizeAvg(
 					row_ptr + agg.offset, scale_factor, has_val, is_special, widened))
-				ereport(ERROR,
-						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						 errmsg("numeric value out of range for 128-bit decimal")));
+				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
 			if (has_val)
 			{
 				if (is_special)
@@ -527,9 +523,7 @@ GatherImpl(const TupleDataLayout *layout,
 					has_val,
 					is_special,
 					widened))
-				ereport(ERROR,
-						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-						 errmsg("numeric value out of range for 128-bit decimal")));
+				YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
 			if (has_val)
 			{
 				if (is_special)
@@ -608,7 +602,7 @@ GatherImpl(const TupleDataLayout *layout,
 				const char *ptr = TdcStringRefDataPtr(ref,
 					tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 				if (ptr == nullptr && ref.len != 0)
-					elog(ERROR, "pg_yaap: MIN/MAX STRING_REF gather missing backing storage");
+					YAAP_ERROR("pg_yaap: MIN/MAX STRING_REF gather missing backing storage");
 				chunk.string_col(out_col)[row_idx] =
 					chunk.store_column_string_bytes(out_col, ptr, ref.len);
 				chunk.set_valid(out_col, row_idx);

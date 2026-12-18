@@ -53,7 +53,7 @@ ResolveFetchSlotDataHead(PipelineChunk &chunk,
 		case PhysicalType::FLOAT64: return static_cast<void *>(chunk.double_col(slot_idx));
 		case PhysicalType::STRING:  return static_cast<void *>(chunk.string_col(slot_idx));
 		default:
-			elog(ERROR, "pg_yaap: unsupported storage_phys=%u in ExecHeapFetch deform binding",
+			YAAP_ERROR("pg_yaap: unsupported storage_phys=%u in ExecHeapFetch deform binding",
 			     static_cast<unsigned>(phys));
 	}
 }
@@ -162,7 +162,7 @@ ExecHeapFetch::GetOrOpenPartitionCache(HeapFetchOperatorState &op_state,
 			pc.rel = relation_open(relid_, AccessShareLock);
 			pc.tupdesc = RelationGetDescr(pc.rel);
 			if (!BuildFetchDeformProgram(fetch_schema_, nullptr, 0, pc.deform_program))
-				elog(ERROR, "pg_yaap: ExecHeapFetch failed to build projection deform program");
+				YAAP_ERROR("pg_yaap: ExecHeapFetch failed to build projection deform program");
 			pc.deformer = std::make_unique<DataChunkDeformer>(pc.tupdesc, &pc.deform_program);
 			pc.initialized = true;
 		}
@@ -170,7 +170,7 @@ ExecHeapFetch::GetOrOpenPartitionCache(HeapFetchOperatorState &op_state,
 	}
 
 	if (partitions_ == nullptr || part_idx >= n_partitions_ || part_idx >= op_state.part_caches.size())
-		elog(ERROR, "pg_yaap: ExecHeapFetch partition index %u out of range (%u)",
+		YAAP_ERROR("pg_yaap: ExecHeapFetch partition index %u out of range (%u)",
 		     static_cast<unsigned>(part_idx), static_cast<unsigned>(n_partitions_));
 
 	auto &pc = op_state.part_caches[part_idx];
@@ -184,7 +184,7 @@ ExecHeapFetch::GetOrOpenPartitionCache(HeapFetchOperatorState &op_state,
 		pc.rel = relation_open(pdesc.relid, AccessShareLock);
 		pc.tupdesc = RelationGetDescr(pc.rel);
 		if (!BuildFetchDeformProgram(fetch_schema_, attno_map, pdesc.n_attno_map, pc.deform_program))
-			elog(ERROR, "pg_yaap: ExecHeapFetch failed to build partition projection deform program");
+			YAAP_ERROR("pg_yaap: ExecHeapFetch failed to build partition projection deform program");
 		pc.deformer = std::make_unique<DataChunkDeformer>(pc.tupdesc, &pc.deform_program);
 		pc.initialized = true;
 	}
@@ -207,14 +207,14 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 	if (fetch_schema_ == nullptr || fetch_schema_->n_columns == 0)
 		return OperatorResultType::HAVE_MORE_OUTPUT;
 	if (rowref_chunk_slot_ >= kDataChunkMaxSlots)
-		elog(ERROR, "pg_yaap: ExecHeapFetch invalid rowref_chunk_slot=%u",
+		YAAP_ERROR("pg_yaap: ExecHeapFetch invalid rowref_chunk_slot=%u",
 		     static_cast<unsigned>(rowref_chunk_slot_));
 
 	/* Snapshot all 64-bit HeapRowRefs before resetting deferred output slots
 	 * (in case rowref_chunk_slot_ was recycled into fetch_schema_[0]). */
 	const int64_t *raw_refs = chunk.try_int64_col(rowref_chunk_slot_);
 	if (raw_refs == nullptr)
-		elog(ERROR, "pg_yaap: ExecHeapFetch missing INT64 rowref column at slot %u",
+		YAAP_ERROR("pg_yaap: ExecHeapFetch missing INT64 rowref column at slot %u",
 		     static_cast<unsigned>(rowref_chunk_slot_));
 
 	FetchReq reqs[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -237,7 +237,7 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 	{
 		const ColumnSchema &col = fetch_schema_->columns[s];
 		if (col.chunk_slot >= kDataChunkMaxSlots)
-			elog(ERROR, "pg_yaap: ExecHeapFetch column %u has invalid chunk_slot %u",
+			YAAP_ERROR("pg_yaap: ExecHeapFetch column %u has invalid chunk_slot %u",
 			     static_cast<unsigned>(s), static_cast<unsigned>(col.chunk_slot));
 		chunk.col(col.chunk_slot).InitializeFlat(
 			yaap::core::CanonicalBankType(col.storage_phys), false);
@@ -292,64 +292,63 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 
 		volatile Buffer buf = InvalidBuffer;
 		volatile bool content_locked = false;
-		PG_TRY();
-		{
-			buf = ReadBuffer(pc.rel, blkno);
-			LockBuffer(buf, BUFFER_LOCK_SHARE);
-			content_locked = true;
+		yaap::postgres::InvokePgTryWithCleanup(
+			[&]() {
+				buf = ReadBuffer(pc.rel, blkno);
+				LockBuffer(buf, BUFFER_LOCK_SHARE);
+				content_locked = true;
 
-			Page page = BufferGetPage(buf);
-			const OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
-			const bool all_visible = PageIsAllVisible(page) &&
-				(snapshot == nullptr || !snapshot->takenDuringRecovery);
+				Page page = BufferGetPage(buf);
+				const OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+				const bool all_visible = PageIsAllVisible(page) &&
+					(snapshot == nullptr || !snapshot->takenDuringRecovery);
 
-			uint16_t page_n = 0;
-			for (uint16_t k = idx; k < run_end; ++k)
-			{
-				uint16_t cur_part = 0;
-				BlockNumber cur_blk = InvalidBlockNumber;
-				OffsetNumber offnum = InvalidOffsetNumber;
-				UnpackHeapRowRef(static_cast<int64_t>(reqs[k].raw_u64), cur_part, cur_blk, offnum);
-				if (unlikely(offnum < FirstOffsetNumber || offnum > maxoff))
-					elog(ERROR, "pg_yaap: ExecHeapFetch invalid offnum=%u on block %u (max=%u)",
-					     static_cast<unsigned>(offnum),
-					     static_cast<unsigned>(blkno),
-					     static_cast<unsigned>(maxoff));
-
-				ItemId lpp = PageGetItemId(page, offnum);
-				if (unlikely(!ItemIdIsNormal(lpp)))
-					elog(ERROR, "pg_yaap: ExecHeapFetch non-normal ItemId at block=%u offnum=%u",
-					     static_cast<unsigned>(blkno),
-					     static_cast<unsigned>(offnum));
-
-				HeapTupleData tup{};
-				tup.t_data = reinterpret_cast<HeapTupleHeader>(PageGetItem(page, lpp));
-				tup.t_len = ItemIdGetLength(lpp);
-				tup.t_tableOid = rel_oid;
-				ItemPointerSet(&tup.t_self, blkno, offnum);
-
-				if (!all_visible && snapshot != nullptr &&
-				    unlikely(!HeapTupleSatisfiesVisibility(&tup, snapshot, buf)))
+				uint16_t page_n = 0;
+				for (uint16_t k = idx; k < run_end; ++k)
 				{
-					elog(ERROR, "pg_yaap: ExecHeapFetch tuple (%u,%u) no longer visible under active snapshot",
-					     static_cast<unsigned>(blkno),
-					     static_cast<unsigned>(offnum));
+					uint16_t cur_part = 0;
+					BlockNumber cur_blk = InvalidBlockNumber;
+					OffsetNumber offnum = InvalidOffsetNumber;
+					UnpackHeapRowRef(static_cast<int64_t>(reqs[k].raw_u64), cur_part, cur_blk, offnum);
+					if (unlikely(offnum < FirstOffsetNumber || offnum > maxoff))
+						YAAP_ERROR("pg_yaap: ExecHeapFetch invalid offnum=%u on block %u (max=%u)",
+						           static_cast<unsigned>(offnum),
+						           static_cast<unsigned>(blkno),
+						           static_cast<unsigned>(maxoff));
+
+					ItemId lpp = PageGetItemId(page, offnum);
+					if (unlikely(!ItemIdIsNormal(lpp)))
+						YAAP_ERROR("pg_yaap: ExecHeapFetch non-normal ItemId at block=%u offnum=%u",
+						           static_cast<unsigned>(blkno),
+						           static_cast<unsigned>(offnum));
+
+					HeapTupleData tup{};
+					tup.t_data = reinterpret_cast<HeapTupleHeader>(PageGetItem(page, lpp));
+					tup.t_len = ItemIdGetLength(lpp);
+					tup.t_tableOid = rel_oid;
+					ItemPointerSet(&tup.t_self, blkno, offnum);
+
+					if (!all_visible && snapshot != nullptr &&
+					    unlikely(!HeapTupleSatisfiesVisibility(&tup, snapshot, buf)))
+					{
+						YAAP_ERROR("pg_yaap: ExecHeapFetch tuple (%u,%u) no longer visible under active snapshot",
+						           static_cast<unsigned>(blkno),
+						           static_cast<unsigned>(offnum));
+					}
+					if (unlikely(check_serializable))
+						HeapCheckForSerializableConflictOut(true, pc.rel, &tup, buf, snapshot);
+
+					page_hdrs[page_n] = tup.t_data;
+					page_rows[page_n] = reqs[k].out_row;
+					++page_n;
 				}
-				if (unlikely(check_serializable))
-					HeapCheckForSerializableConflictOut(true, pc.rel, &tup, buf, snapshot);
 
-				page_hdrs[page_n] = tup.t_data;
-				page_rows[page_n] = reqs[k].out_row;
-				++page_n;
-			}
+				/* Release BUFFER_LOCK_SHARE while retaining the buffer pin so external
+				 * TOAST fetches (`pg_detoast_datum_packed`) never perform I/O under a
+				 * buffer content lock, while the pin prevents page compaction/cleanup. */
+				LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+				content_locked = false;
 
-			/* Release BUFFER_LOCK_SHARE while retaining the buffer pin so external
-			 * TOAST fetches (`pg_detoast_datum_packed`) never perform I/O under a
-			 * buffer content lock, while the pin prevents page compaction/cleanup. */
-			LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-			content_locked = false;
-
-			yaap::postgres::InvokeWithCppToPgBridge([&]() {
 				pc.fetched_rows += page_n;
 				if (!pc.jit_checked && pc.fetched_rows >= 64u && pc.deformer != nullptr)
 				{
@@ -390,22 +389,19 @@ ExecHeapFetch::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState 
 				for (uint16_t m = 0; m < page_n; ++m)
 					pc.deformer->deform_tuple_header(page_hdrs[m], page_rows[m], bindings);
 				NoteDeformDecimalSpecial(chunk, pc.deform_program);
-			});
+			
 
 			ReleaseBuffer(buf);
 			buf = InvalidBuffer;
-		}
-		PG_CATCH();
-		{
+					},
+			[&]() {
 			if (BufferIsValid(buf))
 			{
 				if (content_locked)
 					LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 				ReleaseBuffer(buf);
 			}
-			PG_RE_THROW();
-		}
-		PG_END_TRY();
+					});
 
 		idx = run_end;
 	}

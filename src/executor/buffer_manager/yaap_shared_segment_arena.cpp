@@ -8,6 +8,7 @@ extern "C" {
 
 #include <cstdio>
 #include <cstring>
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace buffer {
@@ -72,15 +73,15 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 	}
 	volatile dsa_pointer desc_dp = InvalidDsaPointer;
 	volatile dsa_pointer payload_dp = InvalidDsaPointer;
-	PG_TRY();
-	{
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
 		desc_dp = dsa_allocate0(dsa, sizeof(YaapSharedSegmentDesc));
 		payload_dp = zero_payload
 			? dsa_allocate0(dsa, payload_capacity)
 			: dsa_allocate(dsa, payload_capacity);
 		auto *segment = ResolveDesc(dsa, desc_dp);
 		if (segment == nullptr || !DsaPointerIsValid(payload_dp))
-			ereport(ERROR, (errmsg("pg_yaap: shared segment allocation failed")));
+			YAAP_ERROR("pg_yaap: shared segment allocation failed");
 		segment->arena_id = arena->arena_id;
 		/* Publish the fully allocated descriptor under the arena lock below. */
 		segment->generation = 1;
@@ -107,7 +108,7 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 				if (root_slot >= kSegmentIndexRootEntries)
 				{
 					SpinLockRelease(&arena->mutex);
-					ereport(ERROR, (errmsg("pg_yaap: shared segment index id space exhausted")));
+					YAAP_ERROR("pg_yaap: shared segment index id space exhausted");
 				}
 				auto *root = static_cast<dsa_pointer *>(
 					dsa_get_address(dsa, arena->segment_index_root_dp));
@@ -118,7 +119,7 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 					if (leaf == nullptr)
 					{
 						SpinLockRelease(&arena->mutex);
-						ereport(ERROR, (errmsg("pg_yaap: shared segment index page is unavailable")));
+						YAAP_ERROR("pg_yaap: shared segment index page is unavailable");
 					}
 					segment->segment_id = id;
 					++arena->next_segment_id;
@@ -141,16 +142,13 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 					static_cast<size_t>(kSegmentIndexLeafEntries) * sizeof(dsa_pointer);
 				YaapBufferChargeExternalBytes(state, leaf_bytes, "shared-segment-index-page");
 				volatile dsa_pointer candidate_dp = InvalidDsaPointer;
-				PG_TRY();
-				{
+				yaap::postgres::InvokePgTryWithCleanup(
+					[&]() {
 					candidate_dp = dsa_allocate0(dsa, leaf_bytes);
-				}
-				PG_CATCH();
-				{
+									},
+					[&]() {
 					YaapBufferReleaseExternalBytes(state, leaf_bytes);
-					PG_RE_THROW();
-				}
-				PG_END_TRY();
+									});
 
 				SpinLockAcquire(&arena->mutex);
 				root = static_cast<dsa_pointer *>(
@@ -168,18 +166,16 @@ AllocateNew(dsa_area *dsa, YaapBufferSharedState *state,
 					YaapBufferReleaseExternalBytes(state, leaf_bytes);
 				}
 			}
-	}
-	PG_CATCH();
-	{
+		
+			},
+		[&]() {
 		if (DsaPointerIsValid(payload_dp))
 			dsa_free(dsa, payload_dp);
 		if (DsaPointerIsValid(desc_dp))
 			dsa_free(dsa, desc_dp);
 		if (!already_charged)
 			YaapBufferReleaseExternalBytes(state, bytes);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+			});
 	return ResolveDesc(dsa, desc_dp);
 }
 
@@ -232,31 +228,29 @@ YaapSharedSegmentSpill(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 			spill_sequence = ++segment->spill_sequence;
 		(void) spill_sequence;
 	}
-	PG_TRY();
-	{
-		if (!has_shared_backing)
-		{
-			store->WriteBlock(&header, sizeof(header), payload, segment->used, extent);
-			segment->spill_extent = *extent;
-			if (previous_extent.file_name[0] != '\0' &&
-				std::strcmp(previous_extent.file_name, extent->file_name) != 0)
-				store->DeleteSharedFile(previous_extent.file_name);
-		}
-		dsa_free(dsa, segment->payload_dp);
-		segment->payload_dp = InvalidDsaPointer;
-		YaapBufferReleaseExternalBytes(buffer_state, segment->capacity);
-		if (!has_shared_backing)
-			YaapBufferRecordSpillBytes(buffer_state, extent->bytes);
-		pg_atomic_write_u32(&segment->state,
-						static_cast<uint32_t>(YaapSharedSegmentState::SPILLED));
-	}
-	PG_CATCH();
-	{
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
+			if (!has_shared_backing)
+			{
+				store->WriteBlock(&header, sizeof(header), payload, segment->used, extent);
+				segment->spill_extent = *extent;
+				if (previous_extent.file_name[0] != '\0' &&
+					std::strcmp(previous_extent.file_name, extent->file_name) != 0)
+					store->DeleteSharedFile(previous_extent.file_name);
+			}
+			dsa_free(dsa, segment->payload_dp);
+			segment->payload_dp = InvalidDsaPointer;
+			YaapBufferReleaseExternalBytes(buffer_state, segment->capacity);
+			if (!has_shared_backing)
+				YaapBufferRecordSpillBytes(buffer_state, extent->bytes);
+			pg_atomic_write_u32(&segment->state,
+							static_cast<uint32_t>(YaapSharedSegmentState::SPILLED));
+		
+			},
+		[&]() {
 		pg_atomic_write_u32(&segment->state,
 						static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+			});
 	return true;
 }
 
@@ -299,8 +293,8 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 		pipeline::YaapTraceWaitKind::SEGMENT_RELOAD,
 		extent.bytes);
 	bool reload_ok = true;
-	PG_TRY();
-	{
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
 		if (allocated)
 		{
 			/* Reload is an expected pressure point.  Do not throw from here:
@@ -331,10 +325,10 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 		{
 			void *payload = dsa_get_address(dsa, segment->payload_dp);
 			if (payload == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: shared segment reload payload is missing")));
+				YAAP_ERROR("pg_yaap: shared segment reload payload is missing");
 			YaapSegmentSpillImageHeader header{};
 			if (extent.bytes < sizeof(header) || extent.bytes - sizeof(header) > segment->capacity)
-				ereport(ERROR, (errmsg("pg_yaap: shared segment spill extent is oversized")));
+				YAAP_ERROR("pg_yaap: shared segment spill extent is oversized");
 			store->ReadBlock(extent, &header, sizeof(header), payload,
 				static_cast<uint32_t>(extent.bytes - sizeof(header)));
 			const uint64_t actual_checksum = header.payload_bytes <= segment->capacity
@@ -344,8 +338,7 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 				header.generation != handle.generation || header.payload_bytes > segment->capacity ||
 				header.payload_bytes != extent.bytes - sizeof(header) ||
 				header.checksum != actual_checksum)
-				ereport(ERROR,
-					(errmsg("pg_yaap: invalid shared segment spill image handle=(%u,%u,%u) header=(magic=%u version=%u arena=%u segment=%u generation=%u payload=%u checksum=%llu actual_checksum=%llu) extent=(file=%s offset=%llu bytes=%llu) segment_capacity=%u",
+				YAAP_ERROR("pg_yaap: invalid shared segment spill image handle=(%u,%u,%u) header=(magic=%u version=%u arena=%u segment=%u generation=%u payload=%u checksum=%llu actual_checksum=%llu) extent=(file=%s offset=%llu bytes=%llu) segment_capacity=%u",
 						handle.arena_id, handle.segment_id, handle.generation,
 						header.magic, header.version, header.arena_id,
 						header.segment_id, header.generation,
@@ -355,12 +348,12 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 						extent.file_name,
 						(unsigned long long) extent.offset,
 						(unsigned long long) extent.bytes,
-						segment->capacity)));
+						segment->capacity);
 			segment->used = header.payload_bytes;
 			if (lease != nullptr)
 			{
 				if (pg_atomic_read_u32(&segment->readers) != 0)
-					elog(ERROR, "pg_yaap: spilled segment reload found existing readers");
+					YAAP_ERROR("pg_yaap: spilled segment reload found existing readers");
 				pg_atomic_write_u32(&segment->readers, 1);
 				lease->handle = handle;
 				lease->data = payload;
@@ -372,9 +365,9 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 			pg_atomic_write_u32(&segment->state,
 				static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
 		}
-	}
-	PG_CATCH();
-	{
+		
+			},
+		[&]() {
 		if (allocated && DsaPointerIsValid(segment->payload_dp))
 		{
 			dsa_free(dsa, segment->payload_dp);
@@ -384,9 +377,7 @@ YaapSharedSegmentReload(dsa_area *dsa, YaapBufferSharedState *buffer_state,
 			YaapBufferReleaseExternalBytes(buffer_state, segment->capacity);
 		pg_atomic_write_u32(&segment->state,
 			static_cast<uint32_t>(YaapSharedSegmentState::SPILLED));
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+			});
 	pipeline::YaapTraceWaitEnd(&reload_wait);
 	return reload_ok;
 }
@@ -410,7 +401,7 @@ YaapSharedSegmentChainInit(YaapSharedSegmentChain *chain,
 							dsa_pointer arena_dp, uint32_t owner_worker)
 {
 	if (chain == nullptr || !DsaPointerIsValid(arena_dp))
-		ereport(ERROR, (errmsg("pg_yaap: invalid shared segment chain")));
+		YAAP_ERROR("pg_yaap: invalid shared segment chain");
 	*chain = YaapSharedSegmentChain{};
 	chain->arena_dp = arena_dp;
 	chain->owner_worker = owner_worker;
@@ -422,10 +413,10 @@ YaapSharedSegmentChainAcquire(YaapSharedSegmentChain *chain, dsa_area *dsa,
 							  uint32_t *available_bytes)
 {
 	if (chain == nullptr || dsa == nullptr || state == nullptr || required_bytes == 0)
-		ereport(ERROR, (errmsg("pg_yaap: invalid shared segment chain acquire")));
+		YAAP_ERROR("pg_yaap: invalid shared segment chain acquire");
 	auto *arena = YaapSharedSegmentArenaResolve(dsa, chain->arena_dp);
 	if (arena == nullptr || required_bytes > arena->segment_size)
-		ereport(ERROR, (errmsg("pg_yaap: shared segment chain request is too large")));
+		YAAP_ERROR("pg_yaap: shared segment chain request is too large");
 	YaapSharedSegmentDesc *segment = YaapSharedSegmentResolve(dsa, chain->arena_dp,
 													 chain->active);
 	if (segment == nullptr ||
@@ -447,12 +438,12 @@ YaapSharedSegmentChainAcquire(YaapSharedSegmentChain *chain, dsa_area *dsa,
 																 chain->owner_worker);
 			segment = YaapSharedSegmentResolve(dsa, chain->arena_dp, chain->active);
 			if (segment == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: shared segment successor missing")));
+				YAAP_ERROR("pg_yaap: shared segment successor missing");
 			if (previous.IsValid())
 			{
 				auto *previous_segment = YaapSharedSegmentResolve(dsa, chain->arena_dp, previous);
 				if (previous_segment == nullptr)
-					ereport(ERROR, (errmsg("pg_yaap: shared segment predecessor missing")));
+					YAAP_ERROR("pg_yaap: shared segment predecessor missing");
 				previous_segment->chain_next_dp = segment->self_dp;
 			}
 			else
@@ -469,10 +460,10 @@ YaapSharedSegmentChainCommit(YaapSharedSegmentChain *chain, dsa_area *dsa,
 							 uint32_t used_bytes)
 {
 	if (chain == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: null shared segment chain")));
+		YAAP_ERROR("pg_yaap: null shared segment chain");
 	auto *segment = YaapSharedSegmentResolve(dsa, chain->arena_dp, chain->active);
 	if (segment == nullptr || used_bytes > segment->capacity - segment->used)
-		ereport(ERROR, (errmsg("pg_yaap: shared segment chain commit exceeds window")));
+		YAAP_ERROR("pg_yaap: shared segment chain commit exceeds window");
 	YaapSharedSegmentSetUsed(segment, segment->used + used_bytes);
 }
 
@@ -483,7 +474,7 @@ YaapSharedSegmentChainSealPublish(YaapSharedSegmentChain *chain, dsa_area *dsa)
 		return;
 	auto *segment = YaapSharedSegmentResolve(dsa, chain->arena_dp, chain->active);
 	if (segment == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: shared segment chain active segment missing")));
+		YAAP_ERROR("pg_yaap: shared segment chain active segment missing");
 	if (pg_atomic_read_u32(&segment->state) ==
 		static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
 	{
@@ -506,23 +497,23 @@ YaapSegmentPublicationDirectoryCreate(dsa_area *dsa, YaapBufferSharedState *stat
 {
 	if (dsa == nullptr || state == nullptr || operator_id == 0 ||
 		partition_count == 0 || producer_count == 0)
-		ereport(ERROR, (errmsg("pg_yaap: invalid segment publication directory parameters")));
+		YAAP_ERROR("pg_yaap: invalid segment publication directory parameters");
 	const uint64_t slot_count = static_cast<uint64_t>(producer_count) * partition_count;
 	if (slot_count > SIZE_MAX / sizeof(YaapSegmentPublicationSlot))
-		ereport(ERROR, (errmsg("pg_yaap: segment publication directory is too large")));
+		YAAP_ERROR("pg_yaap: segment publication directory is too large");
 	const uint64_t metadata_bytes = sizeof(YaapSegmentPublicationDirectory) +
 		slot_count * sizeof(YaapSegmentPublicationSlot);
 	YaapBufferChargeExternalBytes(state, metadata_bytes, "segment-publication-metadata");
 	volatile dsa_pointer directory_dp = InvalidDsaPointer;
 	volatile dsa_pointer slots_dp = InvalidDsaPointer;
-	PG_TRY();
-	{
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
 		directory_dp = dsa_allocate0(dsa, sizeof(YaapSegmentPublicationDirectory));
 		slots_dp = dsa_allocate0(dsa, slot_count * sizeof(YaapSegmentPublicationSlot));
 		auto *directory = static_cast<YaapSegmentPublicationDirectory *>(
 			dsa_get_address(dsa, directory_dp));
 		if (directory == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: segment publication directory allocation failed")));
+			YAAP_ERROR("pg_yaap: segment publication directory allocation failed");
 		directory->operator_id = operator_id;
 		directory->partition_count = partition_count;
 		directory->producer_count = producer_count;
@@ -538,17 +529,15 @@ YaapSegmentPublicationDirectoryCreate(dsa_area *dsa, YaapBufferSharedState *stat
 			slots[i].row_count = 0;
 			slots[i].handle = YaapSegmentHandle{};
 		}
-	}
-	PG_CATCH();
-	{
+		
+			},
+		[&]() {
 		if (DsaPointerIsValid(slots_dp))
 			dsa_free(dsa, slots_dp);
 		if (DsaPointerIsValid(directory_dp))
 			dsa_free(dsa, directory_dp);
 		YaapBufferReleaseExternalBytes(state, metadata_bytes);
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+			});
 	return directory_dp;
 }
 
@@ -656,24 +645,21 @@ YaapSharedSegmentArenaCreate(dsa_area *dsa, YaapBufferSharedState *state,
 							 uint32_t arena_id, uint32_t segment_size)
 {
 	if (dsa == nullptr || state == nullptr || arena_id == 0 || segment_size == 0)
-		ereport(ERROR, (errmsg("pg_yaap: invalid shared segment arena parameters")));
+		YAAP_ERROR("pg_yaap: invalid shared segment arena parameters");
 	YaapBufferChargeExternalBytes(state, sizeof(YaapSharedSegmentArena), "segment-arena-metadata");
 	dsa_pointer arena_dp = InvalidDsaPointer;
-	PG_TRY();
-	{
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
 		arena_dp = dsa_allocate0(dsa, sizeof(YaapSharedSegmentArena));
-	}
-	PG_CATCH();
-	{
+			},
+		[&]() {
 		YaapBufferReleaseExternalBytes(state, sizeof(YaapSharedSegmentArena));
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+			});
 	auto *arena = static_cast<YaapSharedSegmentArena *>(dsa_get_address(dsa, arena_dp));
 	if (arena == nullptr)
 	{
 		YaapBufferReleaseExternalBytes(state, sizeof(YaapSharedSegmentArena));
-		ereport(ERROR, (errmsg("pg_yaap: shared segment arena metadata allocation failed")));
+		YAAP_ERROR("pg_yaap: shared segment arena metadata allocation failed");
 	}
 	arena->arena_id = arena_id;
 	SpinLockInit(&arena->mutex);
@@ -682,18 +668,15 @@ YaapSharedSegmentArenaCreate(dsa_area *dsa, YaapBufferSharedState *state,
 		static_cast<size_t>(kSegmentIndexRootEntries) * sizeof(dsa_pointer);
 	YaapBufferChargeExternalBytes(state, index_bytes, "shared-segment-index-root");
 	volatile dsa_pointer index_dp = InvalidDsaPointer;
-	PG_TRY();
-	{
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
 		index_dp = dsa_allocate0(dsa, index_bytes);
-	}
-	PG_CATCH();
-	{
+			},
+		[&]() {
 		YaapBufferReleaseExternalBytes(state, index_bytes);
 		dsa_free(dsa, arena_dp);
 		YaapBufferReleaseExternalBytes(state, sizeof(YaapSharedSegmentArena));
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+			});
 	arena->segment_index_root_dp = index_dp;
 	arena->segment_index_bytes = 0;
 	arena->segment_count = 0;
@@ -747,7 +730,7 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 {
 	auto *arena = YaapSharedSegmentArenaResolve(dsa, arena_dp);
 	if (arena == nullptr || state == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: invalid shared segment allocation state")));
+		YAAP_ERROR("pg_yaap: invalid shared segment allocation state");
 	const uint32_t target_capacity =
 		(min_capacity > arena->segment_size) ? min_capacity : arena->segment_size;
 	YaapSharedSegmentDesc *segment = nullptr;
@@ -758,7 +741,7 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 		if (segment == nullptr || arena->free_segment_count == 0)
 		{
 			SpinLockRelease(&arena->mutex);
-			ereport(ERROR, (errmsg("pg_yaap: shared segment free-list is corrupt")));
+			YAAP_ERROR("pg_yaap: shared segment free-list is corrupt");
 		}
 		arena->free_segment_dp = segment->free_next_dp;
 		--arena->free_segment_count;
@@ -778,24 +761,24 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 		{
 			const uint64_t bytes = segment->capacity;
 			volatile bool charged = false;
-			PG_TRY();
-			{
-				if (!YaapBufferTryChargeExternalBytes(state, bytes))
-				{
-					(void) YaapSharedSegmentArenaEvictPublished(dsa, state, arena_dp,
-						nullptr, nullptr, bytes);
-					char purpose[64];
-					std::snprintf(purpose, sizeof(purpose),
-						"shared-segment-reuse arena=%u", arena->arena_id);
-					YaapBufferChargeExternalBytes(state, bytes, purpose);
-				}
-				charged = true;
-				segment->payload_dp = zero_payload
-					? dsa_allocate0(dsa, segment->capacity)
-					: dsa_allocate(dsa, segment->capacity);
-			}
-			PG_CATCH();
-			{
+			yaap::postgres::InvokePgTryWithCleanup(
+				[&]() {
+					if (!YaapBufferTryChargeExternalBytes(state, bytes))
+					{
+						(void) YaapSharedSegmentArenaEvictPublished(dsa, state, arena_dp,
+							nullptr, nullptr, bytes);
+						char purpose[64];
+						std::snprintf(purpose, sizeof(purpose),
+							"shared-segment-reuse arena=%u", arena->arena_id);
+						YaapBufferChargeExternalBytes(state, bytes, purpose);
+					}
+					charged = true;
+					segment->payload_dp = zero_payload
+						? dsa_allocate0(dsa, segment->capacity)
+						: dsa_allocate(dsa, segment->capacity);
+				
+							},
+				[&]() {
 				if (charged)
 					YaapBufferReleaseExternalBytes(state, bytes);
 				SpinLockAcquire(&arena->mutex);
@@ -805,9 +788,7 @@ YaapSharedSegmentArenaAllocate(dsa_area *dsa, YaapBufferSharedState *state,
 				pg_atomic_write_u32(&segment->state,
 					static_cast<uint32_t>(YaapSharedSegmentState::FREE));
 				SpinLockRelease(&arena->mutex);
-				PG_RE_THROW();
-			}
-			PG_END_TRY();
+							});
 		}
 		return HandleFor(segment);
 	}
@@ -832,7 +813,7 @@ void
 YaapSharedSegmentSetUsed(YaapSharedSegmentDesc *segment, uint32_t used)
 {
 	if (segment == nullptr || used > segment->capacity)
-		ereport(ERROR, (errmsg("pg_yaap: shared segment used bytes exceed capacity")));
+		YAAP_ERROR("pg_yaap: shared segment used bytes exceed capacity");
 	segment->used = used;
 }
 
@@ -841,7 +822,7 @@ YaapSharedSegmentSeal(YaapSharedSegmentDesc *segment)
 {
 	if (segment == nullptr || pg_atomic_read_u32(&segment->state) !=
 		static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
-		ereport(ERROR, (errmsg("pg_yaap: shared segment seal requires writable state")));
+		YAAP_ERROR("pg_yaap: shared segment seal requires writable state");
 	pg_atomic_write_u32(&segment->state,
 						static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL));
 }
@@ -851,7 +832,7 @@ YaapSharedSegmentPublish(YaapSharedSegmentDesc *segment)
 {
 	if (segment == nullptr || pg_atomic_read_u32(&segment->state) !=
 		static_cast<uint32_t>(YaapSharedSegmentState::SEALED_LOCAL))
-		ereport(ERROR, (errmsg("pg_yaap: shared segment publish requires sealed state")));
+		YAAP_ERROR("pg_yaap: shared segment publish requires sealed state");
 	pg_atomic_write_u32(&segment->state,
 						static_cast<uint32_t>(YaapSharedSegmentState::PUBLISHED));
 }
@@ -1067,8 +1048,8 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 	YaapSpillStore spill_storage(mcxt != nullptr ? mcxt : CurrentMemoryContext);
 	bool spill_attached = false;
 
-	PG_TRY();
-	{
+	yaap::postgres::InvokePgTryWithCleanup(
+		[&]() {
 		dsa_pointer dp = start;
 		do
 		{
@@ -1119,14 +1100,12 @@ YaapSharedSegmentArenaEvictPublished(dsa_area *dsa,
 			dp = DsaPointerIsValid(next) ? next : first;
 		}
 		while (dp != start);
-	}
-	PG_CATCH();
-	{
+		
+			},
+		[&]() {
 		if (spill_attached)
 			spill_storage.Close();
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+			});
 
 	if (spill_attached)
 		spill_storage.Close();
