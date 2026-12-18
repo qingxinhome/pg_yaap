@@ -1468,7 +1468,7 @@ QueryBinder::BindHaving(::Query *pg_query, std::unique_ptr<yaap::LogicalOperator
 	if (pg_query->havingQual == nullptr)
 		return input;
 
-	auto having_expr = BindExpression(pg_query->havingQual);
+	auto having_expr = BindFilterExpression(pg_query->havingQual);
 	if (!having_expr)
 		throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
 	having_expr = RewriteToProducedBinding(input.get(), std::move(having_expr));

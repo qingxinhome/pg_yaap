@@ -1566,6 +1566,12 @@ PgEdgeCodec::EncodeStringSlotDatum(const PgColumnCodecSpec &spec,
 			});
 		case PgCodecKind::kBpchar:
 			return InvokePgKernelCall([&]() {
+				if (spec.pg_typmod < VARHDRSZ)
+				{
+					BpChar *bp = reinterpret_cast<BpChar *>(
+						cstring_to_text_with_len(safe_ptr, static_cast<int>(len)));
+					return PointerGetDatum(bp);
+				}
 				char *cstr = pnstrdup(safe_ptr, len);
 				Datum res = DirectFunctionCall3(bpcharin,
 												CStringGetDatum(cstr),

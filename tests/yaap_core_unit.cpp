@@ -5984,6 +5984,276 @@ TestReviewFixesPass0FusionAndNonThrowing()
 	}
 }
 
+void
+TestSlicedPerRowScratchReuseAndSelect()
+{
+	const FunctionRegistry &freg = FunctionRegistry::Instance();
+	auto make_col = [](size_t tbl, size_t col, LogicalType lt) {
+		return std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{tbl}, yaap::ProjectionIndex{col}},
+			"t",
+			"c",
+			lt);
+	};
+
+	std::vector<ExprInputColumn> inputs;
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+		true, true, 0, PhysicalType::INT32, LogicalType::Integer()});
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{1}},
+		true, true, 1, PhysicalType::INT32, LogicalType::Integer()});
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{2}},
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{2}},
+		true, true, 2, PhysicalType::INT32, LogicalType::Integer()});
+	inputs.push_back(ExprInputColumn{
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{3}},
+		yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{3}},
+		true, true, 3, PhysicalType::STRING, LogicalType::Varchar()});
+
+	/* 1. Compiled CASE under per-row slicing (2 throwing divisions):
+	 *    - Row 0 produces NULL (sets acc_has_null = true)
+	 *    - Rows 1..3 produce >12B heap strings allocated into scratch slots via kStrConcat,
+	 *      verifying cross-row scratch type reuse (INT32 <-> STRING), acc_col.SetValid(r),
+	 *      and deep heap string survival after scratch PrepareForReuse(). */
+	{
+		auto case_expr = std::make_unique<yaap::BoundCaseExpression>(LogicalType::Varchar());
+		auto div1 = yaap::MakeBoundBinaryArith(
+			"/", make_col(1, 0, LogicalType::Integer()), make_col(1, 1, LogicalType::Integer()));
+		auto when1 = yaap::MakeBoundComparison(
+			"=", std::move(div1),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
+		case_expr->case_checks.push_back(yaap::CaseCheck{
+			std::move(when1),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Null(LogicalType::Varchar()))});
+
+		auto div2 = yaap::MakeBoundBinaryArith(
+			"/", make_col(1, 0, LogicalType::Integer()), make_col(1, 2, LogicalType::Integer()));
+		auto when2 = yaap::MakeBoundComparison(
+			">=", std::move(div2),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(5, "5")));
+		auto concat_then = std::make_unique<yaap::BoundFunctionExpression>(
+			"concat",
+			freg.MakeNativeBoundFunction(
+				NativeKernelId::kStrConcat, "concat",
+				{LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Varchar()),
+			LogicalType::Varchar());
+		concat_then->children.push_back(make_col(1, 3, LogicalType::Varchar()));
+		concat_then->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Varchar("_then_branch_long_suffix")));
+		case_expr->case_checks.push_back(yaap::CaseCheck{std::move(when2), std::move(concat_then)});
+
+		auto concat_else = std::make_unique<yaap::BoundFunctionExpression>(
+			"concat",
+			freg.MakeNativeBoundFunction(
+				NativeKernelId::kStrConcat, "concat",
+				{LogicalType::Varchar(), LogicalType::Varchar()}, LogicalType::Varchar()),
+			LogicalType::Varchar());
+		concat_else->children.push_back(make_col(1, 3, LogicalType::Varchar()));
+		concat_else->children.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Varchar("_else_branch_long_suffix")));
+		case_expr->else_expr = std::move(concat_else);
+
+		ExprProgram prog;
+		uint16_t next_out = 4;
+		ExprCompileResult res{};
+		assert(CompileExpr(case_expr.get(), prog, next_out, inputs, nullptr, res));
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 4;
+		EvalBatch batch{4, false, nullptr, 0, &arena};
+		MaskFramePool mask_pool;
+		EvalCtx ctx{};
+		ctx.mask_frame_pool = &mask_pool;
+
+		int32_t *c0 = arena.EnsureInt32Slot(0);
+		int32_t *c1 = arena.EnsureInt32Slot(1);
+		int32_t *c2 = arena.EnsureInt32Slot(2);
+		EvalStringRef *c3 = arena.EnsureStringSlot(3);
+		arena.EnsureValiditySlot(0)->set_all_valid();
+		arena.EnsureValiditySlot(1)->set_all_valid();
+		arena.EnsureValiditySlot(2)->set_all_valid();
+		arena.EnsureValiditySlot(3)->set_all_valid();
+
+		/* Row 0: 1 / 2 == 0 -> NULL (div2 denominator c2[0]=0 is short-circuited!) */
+		c0[0] = 1;  c1[0] = 2; c2[0] = 0; c3[0] = arena.StoreStringBytes("row0_prefix", 11);
+		/* Row 1: 10 / 2 == 5 (!=0), 10 / 2 == 5 (>=5) -> THEN heap string (>12B) */
+		c0[1] = 10; c1[1] = 2; c2[1] = 2; c3[1] = arena.StoreStringBytes("row1_prefix", 11);
+		/* Row 2: 6 / 2 == 3 (!=0), 6 / 2 == 3 (<5) -> ELSE heap string (>12B) */
+		c0[2] = 6;  c1[2] = 2; c2[2] = 2; c3[2] = arena.StoreStringBytes("row2_prefix", 11);
+		/* Row 3: 12 / 2 == 6 (!=0), 12 / 2 == 6 (>=5) -> THEN heap string (>12B) */
+		c0[3] = 12; c1[3] = 2; c2[3] = 2; c3[3] = arena.StoreStringBytes("row3_prefix", 11);
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		assert(SlotIsNull(arena, static_cast<uint8_t>(res.slot), 0));
+		assert(!SlotIsNull(arena, static_cast<uint8_t>(res.slot), 1));
+		assert(ReadStr(arena, batch, static_cast<uint8_t>(res.slot), 1) ==
+			   "row1_prefix_then_branch_long_suffix");
+		assert(!SlotIsNull(arena, static_cast<uint8_t>(res.slot), 2));
+		assert(ReadStr(arena, batch, static_cast<uint8_t>(res.slot), 2) ==
+			   "row2_prefix_else_branch_long_suffix");
+		assert(!SlotIsNull(arena, static_cast<uint8_t>(res.slot), 3));
+		assert(ReadStr(arena, batch, static_cast<uint8_t>(res.slot), 3) ==
+			   "row3_prefix_then_branch_long_suffix");
+	}
+
+	/* 2. External input-slot clobber protection + shared scratch type switch (INT32 -> STRING) */
+	{
+		ExprProgram prog;
+		const uint16_t fid_div = prog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kDivI32Checked, "div",
+			{LogicalType::Integer(), LogicalType::Integer()}, LogicalType::Integer()));
+		const uint16_t s_scratch = MakeExprScratchSlot(0);
+
+		/* Step 0: scratch0 (INT32) = slot0 / slot1 */
+		SerializedExprStep st0{};
+		st0.kind = StepKind::CALL_SCALAR;
+		st0.func_binding_idx = fid_div;
+		st0.out = MakeStepOperand(s_scratch, LogicalType::Integer());
+		std::vector<StepOperand> a0{
+			MakeStepOperand(0, LogicalType::Integer()),
+			MakeStepOperand(1, LogicalType::Integer())};
+		prog.AppendStep(st0, &a0);
+
+		/* Step 1: slot0 (clobbers external input slot 0!) = scratch0 / slot1 */
+		SerializedExprStep st1{};
+		st1.kind = StepKind::CALL_SCALAR;
+		st1.func_binding_idx = fid_div;
+		st1.out = MakeStepOperand(0, LogicalType::Integer());
+		std::vector<StepOperand> a1{
+			MakeStepOperand(s_scratch, LogicalType::Integer()),
+			MakeStepOperand(1, LogicalType::Integer())};
+		prog.AppendStep(st1, &a1);
+
+		prog.exprs.push_back(BoundExprDesc{0, 2, 0, 0, 0});
+		prog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 3;
+		EvalBatch batch{3, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		int32_t *s0 = arena.EnsureInt32Slot(0);
+		int32_t *s1 = arena.EnsureInt32Slot(1);
+		arena.EnsureValiditySlot(0)->set_all_valid();
+		arena.EnsureValiditySlot(1)->set_all_valid();
+		s0[0] = 40; s1[0] = 2; /* 40 / 2 / 2 = 10 */
+		s0[1] = 90; s1[1] = 3; /* 90 / 3 / 3 = 10 */
+		s0[2] = 64; s1[2] = 4; /* 64 / 4 / 4 = 4 */
+
+		ExprExecutor::Execute(ctx, batch, prog);
+		const int32_t *out0 = arena.TryInt32Slot(0);
+		assert(out0[0] == 10 && out0[1] == 10 && out0[2] == 4);
+	}
+
+	/* 3. ExprExecutor::Select with RangeMayNeedPerRowSlicing:
+	 *    Filter `(c0 / c2) / c1 > 3` has select_fn != nullptr on `>` and 2 throwing divisions. */
+	{
+		auto div_inner = yaap::MakeBoundBinaryArith(
+			"/", make_col(1, 0, LogicalType::Integer()), make_col(1, 2, LogicalType::Integer()));
+		auto div_outer = yaap::MakeBoundBinaryArith(
+			"/", std::move(div_inner), make_col(1, 1, LogicalType::Integer()));
+		auto cmp_gt = yaap::MakeBoundComparison(
+			">", std::move(div_outer),
+			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(3, "3")));
+
+		std::vector<yaap::Expression *> filters{cmp_gt.get()};
+		ExprProgram fprog;
+		assert(CompileFilterProgram(filters, inputs, fprog));
+		fprog.ResolveBindings();
+
+		/* 3a. Row 0 throws DIVISION_BY_ZERO on outer div while Row 1 would throw NUMERIC_OUT_OF_RANGE
+		 *     on inner div (INT32_MIN / -1). Per-row slicing must raise Row 0's DIVISION_BY_ZERO! */
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 2;
+			EvalBatch batch{2, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			int32_t *c0 = arena.EnsureInt32Slot(0);
+			int32_t *c1 = arena.EnsureInt32Slot(1);
+			int32_t *c2 = arena.EnsureInt32Slot(2);
+			arena.EnsureValiditySlot(0)->set_all_valid();
+			arena.EnsureValiditySlot(1)->set_all_valid();
+			arena.EnsureValiditySlot(2)->set_all_valid();
+
+			c0[0] = 10; c2[0] = 2;  c1[0] = 0; /* inner=5, outer=5/0 -> DIVISION_BY_ZERO */
+			c0[1] = std::numeric_limits<int32_t>::min();
+			c2[1] = -1; c1[1] = 1; /* inner=INT32_MIN/-1 -> NUMERIC_OUT_OF_RANGE */
+
+			uint16_t sel[4]{};
+			bool caught_div_zero = false;
+			try
+			{
+				(void) ExprExecutor::Select(ctx, batch, fprog, sel);
+			}
+			catch (const CoreEvalError &e)
+			{
+				caught_div_zero = (e.code() == CoreErrorCode::DIVISION_BY_ZERO);
+			}
+			assert(caught_div_zero);
+		}
+
+		/* 3b. Non-throwing rows + NULL row select accurately */
+		{
+			TestEvalBatchArena arena;
+			arena.phys_count = 4;
+			EvalBatch batch{4, false, nullptr, 0, &arena};
+			EvalCtx ctx{};
+			int32_t *c0 = arena.EnsureInt32Slot(0);
+			int32_t *c1 = arena.EnsureInt32Slot(1);
+			int32_t *c2 = arena.EnsureInt32Slot(2);
+			auto *v0 = arena.EnsureValiditySlot(0);
+			v0->set_all_valid();
+			arena.EnsureValiditySlot(1)->set_all_valid();
+			arena.EnsureValiditySlot(2)->set_all_valid();
+
+			c0[0] = 10; c2[0] = 2; c1[0] = 1; /* 5 > 3 -> match */
+			c0[1] = 4;  c2[1] = 2; c1[1] = 1; /* 2 > 3 -> false */
+			c0[2] = 99; c2[2] = 1; c1[2] = 1; v0->set_null(2); /* NULL -> false */
+			c0[3] = 20; c2[3] = 2; c1[3] = 2; /* 5 > 3 -> match */
+
+			uint16_t sel[4]{};
+			const uint16_t got = ExprExecutor::Select(ctx, batch, fprog, sel);
+			assert(got == 2 && sel[0] == 0 && sel[1] == 3);
+		}
+	}
+
+	/* 4. Embedded NUL parity in ILIKE / lower / upper (matching PG str_tolower/asc_tolower) */
+	{
+		assert(!kernels::MatchSqlLikePattern("\0", 1, "", 0, /*case_insensitive=*/false));
+		assert(kernels::MatchSqlLikePattern("\0", 1, "", 0, /*case_insensitive=*/true));
+		assert(kernels::MatchSqlLikePattern("A\0B", 3, "a", 1, /*case_insensitive=*/true));
+		assert(kernels::MatchSqlLikePattern("a", 1, "A\0B", 3, /*case_insensitive=*/true));
+
+		ExprProgram lprog;
+		const uint16_t fl = lprog.AddFuncBinding(freg.MakeNativeBoundFunction(
+			NativeKernelId::kStrLower, "lower", {LogicalType::Varchar()}, LogicalType::Varchar()));
+		SerializedExprStep sl{};
+		sl.kind = StepKind::CALL_SCALAR;
+		sl.func_binding_idx = fl;
+		sl.out = MakeStepOperand(1, LogicalType::Varchar());
+		std::vector<StepOperand> al{MakeStepOperand(0, LogicalType::Varchar())};
+		lprog.AppendStep(sl, &al);
+		lprog.exprs.push_back(BoundExprDesc{0, 1, 1, 0, 0});
+		lprog.ResolveBindings();
+
+		TestEvalBatchArena arena;
+		arena.phys_count = 2;
+		EvalBatch batch{2, false, nullptr, 0, &arena};
+		EvalCtx ctx{};
+		EvalStringRef *s0 = arena.EnsureStringSlot(0);
+		arena.EnsureValiditySlot(0)->set_all_valid();
+		s0[0] = arena.StoreStringBytes("\0", 1);
+		s0[1] = arena.StoreStringBytes("Ab\0Cd", 5);
+		ExprExecutor::Execute(ctx, batch, lprog);
+		assert(ReadStr(arena, batch, 1, 0).empty());
+		assert(ReadStr(arena, batch, 1, 1) == "ab");
+	}
+}
+
 }  // namespace
 
 int
@@ -6019,6 +6289,7 @@ main()
 	TestReviewFindingsCoreKernels();
 	TestCrossTableOrEnvelopeAndUniqueKeyJoinStats();
 	TestReviewFixesPass0FusionAndNonThrowing();
+	TestSlicedPerRowScratchReuseAndSelect();
 	std::printf("yaap_core_unit: ALL TESTS PASSED\n");
 	return 0;
 }

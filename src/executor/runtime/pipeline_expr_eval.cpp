@@ -11,6 +11,7 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
 namespace pg_yaap {
@@ -228,7 +229,14 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 	}
 	if (!ok)
 	{
-		YAAP_ERROR_CODE(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code), "%s", err_buf);
+		const int final_sqlstate =
+			host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code);
+		if (host_sqlstate == 0 && err_code == CoreErrorCode::INTERNAL &&
+			std::strncmp(err_buf, "pg_yaap:", 8) != 0)
+		{
+			YAAP_ERROR_CODE(final_sqlstate, "pg_yaap: %s", err_buf);
+		}
+		YAAP_ERROR_CODE(final_sqlstate, "%s", err_buf);
 	}
 }
 
@@ -292,7 +300,14 @@ EvalExprProgramSelect(ExecCtx &ctx,
 	}
 	if (!ok)
 	{
-		YAAP_ERROR_CODE(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code), "%s", err_buf);
+		const int final_sqlstate =
+			host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code);
+		if (host_sqlstate == 0 && err_code == CoreErrorCode::INTERNAL &&
+			std::strncmp(err_buf, "pg_yaap:", 8) != 0)
+		{
+			YAAP_ERROR_CODE(final_sqlstate, "pg_yaap: %s", err_buf);
+		}
+		YAAP_ERROR_CODE(final_sqlstate, "%s", err_buf);
 	}
 	return out_count;
 }

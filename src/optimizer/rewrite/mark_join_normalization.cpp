@@ -2,6 +2,7 @@
 
 #include "optimizer/analysis/binding_analysis.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
 #include "optimizer/rewrite/expression_rewriter.hpp"
@@ -257,6 +258,34 @@ PushExistsStyleMarkFilterIntoProjection(
 		return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));
 	}
 
+	auto is_uncorr_single_link = [](const LogicalOperator *op) -> bool {
+		if (!op || op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			op->children.size() != 2 || !op->children[0] || !op->children[1])
+		{
+			return false;
+		}
+		const auto *sj = static_cast<const LogicalComparisonJoin *>(op);
+		return sj->join_type == JOIN_SINGLE &&
+			   !sj->dependent &&
+			   !sj->has_mark_index &&
+			   sj->conditions.empty() &&
+			   !SubtreeContainsDelimGet(sj->children[1].get());
+	};
+	const LogicalOperator *cursor = projection->children[0].get();
+	bool has_single_chain = false;
+	while (is_uncorr_single_link(cursor))
+	{
+		has_single_chain = true;
+		cursor = cursor->children[0].get();
+	}
+	const LogicalWindow *guarded_window = nullptr;
+	if (cursor != nullptr &&
+		cursor->type == LogicalOperatorType::LOGICAL_WINDOW &&
+		LogicalWindowTargetlistMayThrow(*projection, static_cast<const LogicalWindow &>(*cursor)))
+	{
+		guarded_window = static_cast<const LogicalWindow *>(cursor);
+	}
+
 	std::map<BindingKey, Expression *> replacements;
 	for (size_t i = 0; i < projection->expressions.size(); ++i)
 		replacements.emplace(BindingKey{projection->table_index.index, i}, projection->expressions[i].get());
@@ -266,9 +295,21 @@ PushExistsStyleMarkFilterIntoProjection(
 	for (auto &expression : filter->expressions)
 	{
 		if (CanRewriteProjectionFilter(expression.get(), replacements))
-			push_filters.push_back(CloneExpressionWithExpressionReplacements(expression.get(), replacements));
+		{
+			auto rewritten =
+				CloneExpressionWithExpressionReplacements(expression.get(), replacements);
+			if (guarded_window != nullptr &&
+				(has_single_chain || !CanPushFilterThroughWindow(rewritten.get(), *guarded_window)))
+			{
+				keep_filters.push_back(std::move(expression));
+				continue;
+			}
+			push_filters.push_back(std::move(rewritten));
+		}
 		else
+		{
 			keep_filters.push_back(std::move(expression));
+		}
 	}
 
 	if (!push_filters.empty())
@@ -448,20 +489,35 @@ NormalizeExistsStyleMarkFilters(std::unique_ptr<LogicalOperator> plan, bool *cha
 				else
 					remaining_filters.push_back(std::move(expression));
 			}
-			if (join->join_type == JOIN_SINGLE &&
-				!remaining_filters.empty() &&
-				!push_left_filters.empty())
+			if (!push_left_filters.empty())
 			{
-				std::vector<std::unique_ptr<Expression>> safe_left;
-				safe_left.reserve(push_left_filters.size());
-				for (auto &lf : push_left_filters)
+				const bool hold_throwing_for_single =
+					(join->join_type == JOIN_SINGLE && !remaining_filters.empty());
+				const bool hold_runtime_folded_throwing =
+					(join->join_type == JOIN_INNER ||
+					 join->join_type == JOIN_SEMI ||
+					 join->join_type == JOIN_ANTI);
+				if (hold_throwing_for_single || hold_runtime_folded_throwing)
 				{
-					if (!IsGuaranteedNonThrowingOptimizerExpr(lf.get()))
-						remaining_filters.push_back(std::move(lf));
-					else
-						safe_left.push_back(std::move(lf));
+					std::vector<std::unique_ptr<Expression>> safe_left;
+					safe_left.reserve(push_left_filters.size());
+					for (auto &lf : push_left_filters)
+					{
+						const bool may_throw = !IsGuaranteedNonThrowingOptimizerExpr(lf.get());
+						if (may_throw &&
+							(hold_throwing_for_single ||
+							 (hold_runtime_folded_throwing &&
+							  ExprHasNonNotNullRuntimeDerivedConst(lf.get()))))
+						{
+							remaining_filters.push_back(std::move(lf));
+						}
+						else
+						{
+							safe_left.push_back(std::move(lf));
+						}
+					}
+					push_left_filters = std::move(safe_left);
 				}
-				push_left_filters = std::move(safe_left);
 			}
 			if (!push_left_filters.empty())
 			{

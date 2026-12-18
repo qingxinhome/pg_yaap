@@ -119,6 +119,16 @@ MatchSqlLikePattern(const char *str,
 {
 	if (str == nullptr) str = "";
 	if (pat == nullptr) pat = "";
+	if (case_insensitive)
+	{
+		/* PostgreSQL's Generic_Text_IC_like lowercases both operands through
+		 * str_tolower() -> asc_tolower() -> cstring_to_text(), which stops at
+		 * the first embedded NUL byte (e.g. char_bpchar('\0'::"char")). */
+		if (const void *nul = std::memchr(str, '\0', str_len))
+			str_len = static_cast<uint32_t>(static_cast<const char *>(nul) - str);
+		if (const void *nul = std::memchr(pat, '\0', pat_len))
+			pat_len = static_cast<uint32_t>(static_cast<const char *>(nul) - pat);
+	}
 	uint32_t si = 0;
 	uint32_t pi = 0;
 	uint32_t star_pi = UINT32_MAX;

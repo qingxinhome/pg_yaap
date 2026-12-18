@@ -745,7 +745,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			join_op->children.push_back(std::move(right_child));
 			if (jexpr->quals != nullptr)
 			{
-				auto join_cond = BindExpression(jexpr->quals);
+				auto join_cond = BindFilterExpression(jexpr->quals);
 				if (!join_cond)
 					throw yaap::UnsupportedQueryException("Failed to bind LATERAL JoinExpr quals");
 				if (ExpressionContainsSubquery(join_cond.get()))
@@ -773,7 +773,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 
 		if (jexpr->quals != nullptr)
 		{
-			auto join_cond = BindExpression(jexpr->quals);
+			auto join_cond = BindFilterExpression(jexpr->quals);
 			if (!join_cond)
 				throw yaap::UnsupportedQueryException("Failed to bind JoinExpr quals");
 			join_op->conditions.push_back(std::move(join_cond));

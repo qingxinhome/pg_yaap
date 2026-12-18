@@ -66,6 +66,59 @@ MayTriggerProsupportOnConstArg(const BoundFunctionExpression *fn)
 }
 
 bool
+IsPlanShortCircuitDiscardableExpr(const Expression *expr)
+{
+	if (!expr)
+		return true;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_CONSTANT:
+		case ExpressionType::BOUND_COLUMN_REF:
+		case ExpressionType::BOUND_PARAM:
+		case ExpressionType::BOUND_SQL_VALUE:
+			return true;
+		case ExpressionType::BOUND_CAST:
+			return IsPlanShortCircuitDiscardableExpr(
+				static_cast<const BoundCastExpression *>(expr)->child.get());
+		case ExpressionType::BOUND_CONJUNCTION: {
+			for (const auto &ch : static_cast<const BoundConjunctionExpression *>(expr)->children)
+			{
+				if (!IsPlanShortCircuitDiscardableExpr(ch.get()))
+					return false;
+			}
+			return true;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : c->case_checks)
+			{
+				if (!IsPlanShortCircuitDiscardableExpr(chk.when_expr.get()) ||
+					!IsPlanShortCircuitDiscardableExpr(chk.then_expr.get()))
+				{
+					return false;
+				}
+			}
+			return IsPlanShortCircuitDiscardableExpr(c->else_expr.get());
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			if (MayTriggerProsupportOnConstArg(fn) || !IsNonVolatileFunction(fn))
+				return false;
+			if (!IsPlanShortCircuitDiscardableExpr(fn->filter_expr.get()))
+				return false;
+			for (const auto &ch : fn->children)
+			{
+				if (!IsPlanShortCircuitDiscardableExpr(ch.get()))
+					return false;
+			}
+			return true;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
 IsPlanTimeDiscardableExpr(const Expression *expr)
 {
 	if (!expr)
@@ -471,26 +524,57 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			auto *c = static_cast<BoundCaseExpression *>(expr.get());
 			for (auto &chk : c->case_checks)
 			{
-				FoldConstantNullExprImpl(chk.when_expr, /*in_filter_truth_context=*/true, unsafe_single_tables);
+				FoldConstantNullExprImpl(chk.when_expr, /*in_filter_truth_context=*/false, unsafe_single_tables);
 				FoldConstantNullExprImpl(chk.then_expr, /*in_filter_truth_context=*/false, unsafe_single_tables);
 			}
 			FoldConstantNullExprImpl(c->else_expr, /*in_filter_truth_context=*/false, unsafe_single_tables);
 			std::vector<CaseCheck> kept_checks;
 			kept_checks.reserve(c->case_checks.size());
 			bool saw_runtime_when = false;
-			for (auto &chk : c->case_checks)
+			for (size_t ci = 0; ci < c->case_checks.size(); ++ci)
 			{
+				auto &chk = c->case_checks[ci];
 				if (IsNullConstantExpr(chk.when_expr.get()))
 				{
-					saw_runtime_when = saw_runtime_when || IsRuntimeDerivedConst(chk.when_expr.get());
+					const bool rd = IsRuntimeDerivedConst(chk.when_expr.get());
+					if (rd && ExprContainsNoExecAcl(chk.then_expr.get()))
+					{
+						kept_checks.push_back(std::move(chk));
+						continue;
+					}
+					saw_runtime_when = saw_runtime_when || rd;
 					continue;
 				}
 				bool bval = false;
 				if (TryGetBoolConstantValue(chk.when_expr.get(), bval))
 				{
-					saw_runtime_when = saw_runtime_when || IsRuntimeDerivedConst(chk.when_expr.get());
+					const bool rd = IsRuntimeDerivedConst(chk.when_expr.get());
 					if (!bval)
+					{
+						if (rd && ExprContainsNoExecAcl(chk.then_expr.get()))
+						{
+							kept_checks.push_back(std::move(chk));
+							continue;
+						}
+						saw_runtime_when = saw_runtime_when || rd;
 						continue;
+					}
+					if (rd)
+					{
+						bool trailing_no_acl = ExprContainsNoExecAcl(c->else_expr.get());
+						for (size_t tj = ci + 1; !trailing_no_acl && tj < c->case_checks.size(); ++tj)
+						{
+							trailing_no_acl =
+								ExprContainsNoExecAcl(c->case_checks[tj].when_expr.get()) ||
+								ExprContainsNoExecAcl(c->case_checks[tj].then_expr.get());
+						}
+						if (trailing_no_acl)
+						{
+							kept_checks.push_back(std::move(chk));
+							continue;
+						}
+					}
+					saw_runtime_when = saw_runtime_when || rd;
 					MarkConstRuntimeDerived(chk.then_expr.get(), saw_runtime_when);
 					c->else_expr = std::move(chk.then_expr);
 					break;
@@ -500,10 +584,11 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 			if (!kept_checks.empty() && c->return_type.IsValid() &&
 				(c->else_expr == nullptr || IsNullConstantExpr(c->else_expr.get())))
 			{
-				bool all_null_non_throwing = true;
+				bool all_null_non_throwing = !ExprContainsNoExecAcl(c->else_expr.get());
 				for (const auto &chk : kept_checks)
 				{
-					if (!IsNullConstantExpr(chk.then_expr.get()) ||
+					if (!all_null_non_throwing ||
+						!IsNullConstantExpr(chk.then_expr.get()) ||
 						!IsPureFoldableExpr(chk.when_expr.get()) ||
 						!IsGuaranteedNonThrowingOptimizerExpr(chk.when_expr.get()) ||
 						ExpressionReferencesAnyAllowedTable(chk.when_expr.get(), unsafe_single_tables))
@@ -798,7 +883,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				return;
 			}
 			for (auto &ch : conj->children)
-				FoldConstantNullExprImpl(ch, /*in_filter_truth_context=*/false, unsafe_single_tables);
+				FoldConstantNullExprImpl(ch, in_filter_truth_context, unsafe_single_tables);
 			const bool is_and = (conj->conjunction_kind == ConjunctionKind::AND);
 			const bool short_circuit_val = !is_and;
 			const bool identity_val = is_and;
@@ -820,7 +905,11 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				}
 			}
 			bool saw_plan_short_circuit = false;
+			bool saw_pure_literal_plan_short_circuit = false;
+			bool saw_not_null_plan_short_circuit = false;
 			bool saw_runtime_short_circuit = false;
+			bool all_plan_short_circuit_ok = true;
+			bool any_no_exec_acl = false;
 			bool all_pure = true;
 			bool all_non_throwing = true;
 			for (const auto &ch : flattened)
@@ -828,11 +917,25 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				bool bval = false;
 				if (TryGetBoolConstantValue(ch.get(), bval) && bval == short_circuit_val)
 				{
-					if (IsRuntimeDerivedConst(ch.get()))
-						saw_runtime_short_circuit = true;
-					else
+					if (!IsRuntimeDerivedConst(ch.get()))
+					{
 						saw_plan_short_circuit = true;
+						saw_pure_literal_plan_short_circuit = true;
+					}
+					else if (IsFromNotNullTestConst(ch.get()))
+					{
+						saw_plan_short_circuit = true;
+						saw_not_null_plan_short_circuit = true;
+					}
+					else
+					{
+						saw_runtime_short_circuit = true;
+					}
 				}
+				if (!IsPlanShortCircuitDiscardableExpr(ch.get()))
+					all_plan_short_circuit_ok = false;
+				if (ExprContainsNoExecAcl(ch.get()))
+					any_no_exec_acl = true;
 				if (!IsPureFoldableExpr(ch.get()))
 					all_pure = false;
 				if (!IsGuaranteedNonThrowingOptimizerExpr(ch.get()) && !IsNullConstantExpr(ch.get()))
@@ -840,9 +943,13 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				if (ExpressionReferencesAnyAllowedTable(ch.get(), unsafe_single_tables))
 					all_non_throwing = false;
 			}
-			if (saw_plan_short_circuit && all_pure)
+			const bool can_discard_no_acl =
+				!any_no_exec_acl || (in_filter_truth_context && saw_not_null_plan_short_circuit);
+			if (saw_plan_short_circuit && all_plan_short_circuit_ok && can_discard_no_acl)
 			{
-				expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val), false);
+				const bool only_not_null = !saw_pure_literal_plan_short_circuit;
+				expr = MakeFoldedConst(
+					core::Value::Boolean(short_circuit_val), only_not_null, only_not_null);
 				return;
 			}
 			if (saw_runtime_short_circuit && all_pure && all_non_throwing)
@@ -850,29 +957,41 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val), true);
 				return;
 			}
-			/* Standard SQL AND evaluation does not short-circuit on NULL: a leading
-			 * NULL conjunct still evaluates sibling conjuncts and raises any runtime
-			 * data error or scalar-subquery cardinality error. */
-			if (in_filter_truth_context && (!is_and || (all_pure && all_non_throwing)))
+			/* In top-level filter truth context, PostgreSQL canonicalize_qual(is_check=false)
+			 * turns plan-time NULL into plan-time FALSE unconditionally (short-circuiting AND),
+			 * whereas runtime-derived NULL (EEOP_BOOL_AND_STEP) still evaluates siblings. */
+			if (in_filter_truth_context)
 			{
 				for (auto &ch : flattened)
 				{
 					if (IsNullConstantExpr(ch.get()))
 					{
 						const bool rd = IsRuntimeDerivedConst(ch.get());
-						ch = MakeFoldedConst(core::Value::Boolean(false), rd);
-						if (is_and)
+						if (!rd)
 						{
-							if (rd)
-								saw_runtime_short_circuit = true;
-							else
+							ch = MakeFoldedConst(core::Value::Boolean(false), false);
+							if (is_and)
+							{
 								saw_plan_short_circuit = true;
+								saw_pure_literal_plan_short_circuit = true;
+							}
+						}
+						else if (!is_and || (all_pure && all_non_throwing))
+						{
+							ch = MakeFoldedConst(core::Value::Boolean(false), true);
+							if (is_and)
+								saw_runtime_short_circuit = true;
 						}
 					}
 				}
-				if (saw_plan_short_circuit && all_pure)
+				const bool can_discard_no_acl_after_null =
+					!any_no_exec_acl || saw_not_null_plan_short_circuit;
+				if (saw_plan_short_circuit && all_plan_short_circuit_ok &&
+					can_discard_no_acl_after_null)
 				{
-					expr = MakeFoldedConst(core::Value::Boolean(short_circuit_val), false);
+					const bool only_not_null = !saw_pure_literal_plan_short_circuit;
+					expr = MakeFoldedConst(
+						core::Value::Boolean(short_circuit_val), only_not_null, only_not_null);
 					return;
 				}
 				if (saw_runtime_short_circuit && all_pure && all_non_throwing)

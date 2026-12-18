@@ -708,9 +708,12 @@ PgScalarArrayOpFunction::PgScalarArrayOpFunction(PgScalarArrayOpPayload payload,
 	MemoryContext volatile old_mcxt = CurrentMemoryContext;
 	PG_TRY();
 	{
-		AclResult aclresult = object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE);
-		if (aclresult != ACLCHECK_OK)
-			aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
+		if (payload_.skip_acl_check == 0)
+		{
+			AclResult aclresult = object_aclcheck(ProcedureRelationId, fn_oid, GetUserId(), ACL_EXECUTE);
+			if (aclresult != ACLCHECK_OK)
+				aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(fn_oid));
+		}
 		fmgr_info_cxt(fn_oid, flinfo_ptr, target_mcxt);
 		get_typlenbyvalalign(
 			static_cast<Oid>(payload_.elem_type_oid),

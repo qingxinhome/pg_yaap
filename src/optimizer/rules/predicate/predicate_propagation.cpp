@@ -669,9 +669,21 @@ PredicatePropagation::BuildDisjunctiveConstantFilters(LogicalOperator *op) const
 			std::vector<Expression *> conjuncts;
 			CollectConjuncts(branch, conjuncts);
 
-			BranchSummary summary;
-			for (Expression *conjunct : conjuncts)
+			size_t first_throwing_idx = conjuncts.size();
+			for (size_t ci = 0; ci < conjuncts.size(); ++ci)
 			{
+				if (!IsGuaranteedNonThrowingOptimizerExpr(conjuncts[ci]) &&
+					!IsExceptionFreeEnvelopeExpr(conjuncts[ci]))
+				{
+					first_throwing_idx = ci;
+					break;
+				}
+			}
+
+			BranchSummary summary;
+			for (size_t ci = 0; ci < first_throwing_idx; ++ci)
+			{
+				Expression *conjunct = conjuncts[ci];
 				std::set<size_t> tables;
 				CollectReferencedTables(conjunct, tables);
 				if (tables.size() != 1)

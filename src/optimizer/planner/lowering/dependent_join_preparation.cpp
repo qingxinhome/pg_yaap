@@ -60,6 +60,24 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 			auto &exprs = static_cast<LogicalFilter *>(op)->expressions;
 			std::vector<std::unique_ptr<Expression>> local_hoisted;
 			SplitConjunctionList(exprs);
+			if (allow_top_throwing && op->children.size() == 1 && op->children[0] &&
+				(op->children[0]->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+				 op->children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+				 op->children[0]->type == LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+				const auto *mj = static_cast<const LogicalComparisonJoin *>(op->children[0].get());
+				if (mj->join_type == JOIN_MARK && mj->has_mark_index && !mj->invert_result &&
+					mj->children.size() == 2 &&
+					IsSubtreeStaticallyEmpty(mj->children[1].get(), false)) {
+					for (const auto &e : exprs) {
+						if (e && e->type == ExpressionType::BOUND_COLUMN_REF &&
+							static_cast<const BoundColumnRefExpression *>(e.get())
+									->binding.table_index.index == mj->mark_index.index) {
+							allow_top_throwing = false;
+							break;
+						}
+					}
+				}
+			}
 			std::vector<std::unique_ptr<Expression>> kept;
 			kept.reserve(exprs.size());
 			for (auto &e : exprs) {
@@ -556,12 +574,58 @@ HoistUncorrelatedSingleJoinsFromSpine(std::unique_ptr<LogicalOperator> &node,
 }
 
 void
+CollectThrowingPredicateBindings(const LogicalOperator *op, std::set<BindingKey> &out)
+{
+	if (!op)
+		return;
+	auto scan_pred = [&](auto &&self, const Expression *e) -> void {
+		if (!e)
+			return;
+		if (e->type == ExpressionType::BOUND_CONJUNCTION &&
+			static_cast<const BoundConjunctionExpression *>(e)->conjunction_kind ==
+				ConjunctionKind::AND) {
+			for (const auto &ch :
+				 static_cast<const BoundConjunctionExpression *>(e)->children) {
+				self(self, ch.get());
+			}
+			return;
+		}
+		if (!IsGuaranteedNonThrowingOptimizerExpr(e)) {
+			CollectExpressionBindings(e, out);
+		}
+	};
+	switch (op->type) {
+		case LogicalOperatorType::LOGICAL_GET:
+			for (const auto &e : static_cast<const LogicalGet *>(op)->filters)
+				scan_pred(scan_pred, e.get());
+			break;
+		case LogicalOperatorType::LOGICAL_FILTER:
+			for (const auto &e : static_cast<const LogicalFilter *>(op)->expressions)
+				scan_pred(scan_pred, e.get());
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+			for (const auto &e : static_cast<const LogicalComparisonJoin *>(op)->conditions)
+				scan_pred(scan_pred, e.get());
+			break;
+		default:
+			break;
+	}
+	for (const auto &ch : op->children) {
+		CollectThrowingPredicateBindings(ch.get(), out);
+	}
+}
+
+void
 LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 										 const std::set<size_t> &exposed_left_tables,
 										 const std::set<BindingKey> &pinned_above,
+										 const std::set<BindingKey> &throwing_pred_bindings,
 										 std::map<BindingKey, ColumnBinding> &global_replacements,
 										 std::map<BindingKey, ColumnBinding> &local_replacements,
-										 bool &changed)
+										 bool &changed,
+										 bool crossed_pullup_barrier = false)
 {
 	if (!op || exposed_left_tables.empty()) return;
 	switch (op->type) {
@@ -571,6 +635,9 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 				const BindingKey pkey{proj->table_index.index, p};
 				if (pinned_above.count(pkey) > 0 || !proj->expressions[p] ||
 					proj->expressions[p]->type != ExpressionType::BOUND_COLUMN_REF) {
+					continue;
+				}
+				if (crossed_pullup_barrier && throwing_pred_bindings.count(pkey) > 0) {
 					continue;
 				}
 				const auto *cr = static_cast<const BoundColumnRefExpression *>(proj->expressions[p].get());
@@ -595,7 +662,8 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 			if (op->children.size() == 1) {
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, pinned_above,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, crossed_pullup_barrier);
 			}
 			return;
 		}
@@ -603,7 +671,8 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 			if (op->children.size() == 1) {
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, pinned_above,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, crossed_pullup_barrier);
 			}
 			return;
 		case LogicalOperatorType::LOGICAL_ORDER:
@@ -614,7 +683,8 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 				}
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, child_pinned,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, crossed_pullup_barrier);
 			}
 			return;
 		case LogicalOperatorType::LOGICAL_LIMIT: {
@@ -625,7 +695,8 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 				CollectExpressionBindings(lim->limit_offset.get(), child_pinned);
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, child_pinned,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, /*crossed_pullup_barrier=*/true);
 			}
 			return;
 		}
@@ -633,10 +704,12 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 			if (op->children.size() == 2) {
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, pinned_above,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, crossed_pullup_barrier);
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[1].get(), exposed_left_tables, pinned_above,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, crossed_pullup_barrier);
 			}
 			return;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
@@ -645,10 +718,12 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 			if (j->join_type == JOIN_INNER && !j->null_aware_mark) {
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, pinned_above,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, crossed_pullup_barrier);
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[1].get(), exposed_left_tables, pinned_above,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, crossed_pullup_barrier);
 			} else if (j->join_type == JOIN_LEFT || j->join_type == JOIN_SEMI ||
 					   j->join_type == JOIN_ANTI || j->join_type == JOIN_SINGLE ||
 					   j->join_type == JOIN_MARK) {
@@ -659,7 +734,8 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 				CollectSubtreeBindings(op->children[1].get(), child_pinned);
 				LiftOuterPassThroughProjectionsFromSpine(
 					op->children[0].get(), exposed_left_tables, child_pinned,
-					global_replacements, local_replacements, changed);
+					throwing_pred_bindings, global_replacements, local_replacements,
+					changed, crossed_pullup_barrier);
 			}
 			return;
 		}
@@ -668,13 +744,12 @@ LiftOuterPassThroughProjectionsFromSpine(LogicalOperator *op,
 	}
 }
 
-}  // namespace
-
 void
-PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator> &plan,
-									  const std::set<size_t> &ancestor_outer_tables,
-									  std::map<BindingKey, ColumnBinding> &replacements,
-									  bool &changed)
+PrepareDependentJoinsForDecorrelationImpl(std::unique_ptr<LogicalOperator> &plan,
+										  const std::set<size_t> &ancestor_outer_tables,
+										  const std::set<BindingKey> &throwing_pred_bindings,
+										  std::map<BindingKey, ColumnBinding> &replacements,
+										  bool &changed)
 {
 	if (!plan) {
 		return;
@@ -683,19 +758,20 @@ PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator> &plan,
 		 plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
 		 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
 		plan->children.size() == 2 && plan->children[0] && plan->children[1]) {
-		PrepareDependentJoinsForDecorrelation(
-			plan->children[0], ancestor_outer_tables, replacements, changed);
+		PrepareDependentJoinsForDecorrelationImpl(
+			plan->children[0], ancestor_outer_tables, throwing_pred_bindings, replacements, changed);
 		std::set<size_t> child_outer_tables = ancestor_outer_tables;
 		if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 			plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||
 			static_cast<const LogicalComparisonJoin *>(plan.get())->dependent) {
 			CollectExposedOutputTables(plan->children[0].get(), child_outer_tables);
 		}
-		PrepareDependentJoinsForDecorrelation(
-			plan->children[1], child_outer_tables, replacements, changed);
+		PrepareDependentJoinsForDecorrelationImpl(
+			plan->children[1], child_outer_tables, throwing_pred_bindings, replacements, changed);
 	} else {
 		for (auto &ch : plan->children) {
-			PrepareDependentJoinsForDecorrelation(ch, ancestor_outer_tables, replacements, changed);
+			PrepareDependentJoinsForDecorrelationImpl(
+				ch, ancestor_outer_tables, throwing_pred_bindings, replacements, changed);
 		}
 	}
 
@@ -814,7 +890,7 @@ PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator> &plan,
 			(join->join_type == JOIN_INNER) ? exposed_left_tables : hoistable_outer_tables;
 		LiftOuterPassThroughProjectionsFromSpine(
 			plan->children[1].get(), lift_tables, pinned_above,
-			replacements, local_replacements, changed);
+			throwing_pred_bindings, replacements, local_replacements, changed);
 		if (!local_replacements.empty()) {
 			RemapPlanColumnBindings(plan->children[1].get(), local_replacements);
 		}
@@ -847,6 +923,23 @@ PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator> &plan,
 		}
 		changed = true;
 	}
+}
+
+}  // namespace
+
+void
+PrepareDependentJoinsForDecorrelation(std::unique_ptr<LogicalOperator> &plan,
+									  const std::set<size_t> &ancestor_outer_tables,
+									  std::map<BindingKey, ColumnBinding> &replacements,
+									  bool &changed)
+{
+	if (!plan) {
+		return;
+	}
+	std::set<BindingKey> throwing_pred_bindings;
+	CollectThrowingPredicateBindings(plan.get(), throwing_pred_bindings);
+	PrepareDependentJoinsForDecorrelationImpl(
+		plan, ancestor_outer_tables, throwing_pred_bindings, replacements, changed);
 }
 
 }  // namespace yaap

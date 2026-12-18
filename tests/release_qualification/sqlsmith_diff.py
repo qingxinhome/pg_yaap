@@ -217,9 +217,43 @@ VOLATILE_IDENTIFIERS = {
     "pg_stat_user_tables",
     "pg_stat_all_tables",
     "current_query",
+    # PostgreSQL B-tree / GIN index comparison support functions return raw libc
+    # memcmp()/varstr_cmp() int32 magnitudes whose sign is deterministic (<0/0/>0)
+    # but whose exact magnitude (-1 vs byte-diff b1-b2) depends on 4 KiB page-offset
+    # alignment of palloc buffers on glibc AVX2/EVEX.
+    "gin_compare_jsonb",
+    "gin_cmp_tslexeme",
+    "gin_cmp_prefix",
+    "bttextcmp",
+    "btnamecmp",
+    "bttextnamecmp",
+    "btnametextcmp",
+    "bpcharcmp",
+    "byteacmp",
+    "btarraycmp",
+    "btrecordcmp",
+    "btrecordimagecmp",
+    "jsonb_cmp",
 }
 
 VOLATILE_PREFIXES = ("pg_stat_", "pg_wal_", "pg_get_shmem", "pg_advisory_", "pg_try_advisory_")
+
+_KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS = (
+    # PostgreSQL C built-ins (acl.c acldefault/convert_priv_string, timestamp.c
+    # interval_scale, mcxt.c MemoryContextAlloc) that validate arbitrary SQL
+    # data inputs via bare elog(ERROR, ...) (defaulting to SQLSTATE XX000).
+    "unrecognized object type abbreviation:",
+    "unrecognized interval typmod:",
+    "unrecognized privilege type:",
+    "invalid memory alloc request size",
+)
+
+
+def _is_known_pg_data_dependent_xx000(error_msg: str) -> bool:
+    low = error_msg.lower()
+    if "yaap" in low:
+        return False
+    return any(sub in low for sub in _KNOWN_PG_DATA_DEPENDENT_XX000_SUBSTRINGS)
 
 GUC_INTROSPECTION_IDENTIFIERS = {
     "pg_settings",
@@ -1995,8 +2029,11 @@ class SqlsmithHarness:
                 # On pg_fallback (vanilla PG plan, YAAP did not execute the query),
                 # non-deterministic TABLESAMPLE/volatility/unordered LIMIT can cause
                 # PG's own internal functions (e.g. acldefault() -> elog(ERROR) XX000)
-                # to run on one execution and not the other.
-                if (
+                # to run on one execution and not the other.  On native YAAP plans,
+                # only explicitly recognized PostgreSQL C built-in user-input elog(ERROR)
+                # strings qualify under non-repeatable TABLESAMPLE / volatility; all
+                # other XX000 messages on YAAP remain BUG_INTERNAL_ERROR.
+                is_pg_fallback_nd_xx000 = (
                     actual_path == "pg_fallback"
                     and "yaap" not in yaap_res.error_msg.lower()
                     and (
@@ -2004,7 +2041,13 @@ class SqlsmithHarness:
                         or props.has_volatile_hint
                         or has_unordered_limit
                     )
-                ):
+                )
+                is_yaap_host_pg_builtin_nd_xx000 = (
+                    actual_path == "yaap"
+                    and _is_known_pg_data_dependent_xx000(yaap_res.error_msg)
+                    and (props.has_non_repeatable_tablesample or props.has_volatile_hint)
+                )
+                if is_pg_fallback_nd_xx000 or is_yaap_host_pg_builtin_nd_xx000:
                     return EvalOutcome(
                         category=(
                             STATUS_SKIP_UNORDERED_LIMIT

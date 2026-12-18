@@ -60,7 +60,7 @@ struct PgScalarArrayOpPayload {
 	uint8_t use_or = 1;
 	uint8_t fn_strict = 1;
 	uint8_t provolatile = 0;
-	uint8_t _pad = 0;
+	uint8_t skip_acl_check = 0;
 	PgColumnCodecSpec lhs_codec{};
 	PgColumnCodecSpec arr_codec{};
 };

@@ -2303,14 +2303,118 @@ QueryBinder::VerifyImmutableConstNumericFits128Bit(::Node *pg_expr,
 }
 
 
+static thread_local int tls_prosupport_simplify_depth = 0;
+
+struct ProsupportSimplifyDepthGuard {
+	ProsupportSimplifyDepthGuard() noexcept { ++tls_prosupport_simplify_depth; }
+	~ProsupportSimplifyDepthGuard() noexcept { --tls_prosupport_simplify_depth; }
+};
+
 static bool
-VerifyPgFuncExprProsupportAtBind(const ::FuncExpr *func,
-								 ::List *effective_args,
-								 ErrorData **out_rethrow_edata) noexcept
+VerifyPgOuterConstEvalAtBind(const ::Node *raw_expr,
+							 ErrorData **out_rethrow_edata) noexcept
 {
 	if (out_rethrow_edata != nullptr)
 		*out_rethrow_edata = nullptr;
-	if (func == nullptr || effective_args == NIL)
+	if (raw_expr == nullptr || IsA(raw_expr, Const) || IsA(raw_expr, Var) || IsA(raw_expr, Param))
+		return true;
+
+	volatile bool ok = true;
+	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
+	MemoryContext volatile tmp_mcxt = nullptr;
+	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
+	ResourceOwner volatile tmp_resowner = nullptr;
+	ErrorData *volatile rethrow_edata = nullptr;
+
+	PG_TRY();
+	{
+		tmp_mcxt = AllocSetContextCreate(
+			saved_mcxt, "yaap_outer_const_eval", ALLOCSET_SMALL_SIZES);
+		tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_outer_const_eval");
+		CurrentResourceOwner = tmp_resowner;
+		MemoryContextSwitchTo(tmp_mcxt);
+
+		::Node *copied = static_cast<::Node *>(copyObjectImpl(raw_expr));
+		(void) eval_const_expressions(nullptr, copied);
+
+		MemoryContextSwitchTo(saved_mcxt);
+		CurrentResourceOwner = saved_resowner;
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+		ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+		ResourceOwnerDelete(tmp_resowner);
+		tmp_resowner = nullptr;
+		MemoryContextDelete(tmp_mcxt);
+		tmp_mcxt = nullptr;
+	}
+	PG_CATCH();
+	{
+		const int errcode_val = geterrcode();
+		if (errcode_val == ERRCODE_QUERY_CANCELED ||
+			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
+			errcode_val == ERRCODE_OUT_OF_MEMORY)
+		{
+			MemoryContextSwitchTo(TopMemoryContext);
+			rethrow_edata = CopyErrorData();
+		}
+		CurrentResourceOwner = saved_resowner;
+		MemoryContextSwitchTo(saved_mcxt);
+		FlushErrorState();
+		if (tmp_resowner != nullptr)
+		{
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
+			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
+			ResourceOwnerDelete(tmp_resowner);
+			tmp_resowner = nullptr;
+		}
+		if (tmp_mcxt != nullptr)
+		{
+			MemoryContextDelete(tmp_mcxt);
+			tmp_mcxt = nullptr;
+		}
+		ok = false;
+	}
+	PG_END_TRY();
+
+	if (rethrow_edata != nullptr)
+	{
+		if (out_rethrow_edata != nullptr)
+			*out_rethrow_edata = rethrow_edata;
+		else
+			FreeErrorData(rethrow_edata);
+	}
+	return ok;
+}
+
+static void
+EnsurePgOuterConstEvalValid(const ::Node *raw_expr)
+{
+	ErrorData *rethrow_edata = nullptr;
+	const bool ok = VerifyPgOuterConstEvalAtBind(raw_expr, &rethrow_edata);
+	if (rethrow_edata != nullptr)
+		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
+	if (!ok)
+		throw yaap::UnsupportedQueryException(
+			"Immutable constant expression raised plan-time evaluation error; delegating to PostgreSQL");
+}
+
+static bool
+TrySimplifyOrVerifyPgProsupportAtBind(Oid funcid,
+									  Oid result_type,
+									  Oid result_collid,
+									  Oid input_collid,
+									  bool funcvariadic,
+									  ::List *effective_args,
+									  bool allow_rewrite,
+									  ::Node **out_simplified,
+									  ErrorData **out_rethrow_edata)
+{
+	if (out_simplified != nullptr)
+		*out_simplified = nullptr;
+	if (out_rethrow_edata != nullptr)
+		*out_rethrow_edata = nullptr;
+	if (!OidIsValid(funcid) || effective_args == NIL)
 		return true;
 
 	bool has_foldable_const_arg = false;
@@ -2328,8 +2432,22 @@ VerifyPgFuncExprProsupportAtBind(const ::FuncExpr *func,
 	if (!has_foldable_const_arg)
 		return true;
 
-	return RunPgProsupportSimplifyInSandbox(
-		static_cast<uint32_t>(func->funcid),
+	auto make_call_copy = [&](::List *arg_list) -> ::FuncExpr * {
+		FuncExpr *call_copy = makeNode(FuncExpr);
+		call_copy->funcid = funcid;
+		call_copy->funcresulttype = result_type;
+		call_copy->funcretset = false;
+		call_copy->funcvariadic = funcvariadic;
+		call_copy->funcformat = COERCE_EXPLICIT_CALL;
+		call_copy->funccollid = result_collid;
+		call_copy->inputcollid = input_collid;
+		call_copy->args = arg_list;
+		call_copy->location = -1;
+		return call_copy;
+	};
+
+	const bool ok = RunPgProsupportSimplifyInSandbox(
+		static_cast<uint32_t>(funcid),
 		[&]() -> ::FuncExpr * {
 			::List *arg_list = NIL;
 			int param_idx = 1;
@@ -2367,12 +2485,49 @@ VerifyPgFuncExprProsupportAtBind(const ::FuncExpr *func,
 				}
 				arg_list = lappend(arg_list, arg_node);
 			}
-			FuncExpr *call_copy = makeNode(FuncExpr);
-			*call_copy = *func;
-			call_copy->args = arg_list;
-			return call_copy;
+			return make_call_copy(arg_list);
 		},
 		out_rethrow_edata);
+	if (!ok || (out_rethrow_edata != nullptr && *out_rethrow_edata != nullptr))
+		return ok;
+
+	if (allow_rewrite && out_simplified != nullptr)
+	{
+		TryRunPgProsupportRewriteInSandbox(
+			static_cast<uint32_t>(funcid),
+			[&]() -> ::FuncExpr * {
+				::List *rw_args = NIL;
+				const ListCell *alc = nullptr;
+				foreach(alc, effective_args)
+				{
+					::Node *raw_arg = static_cast<::Node *>(lfirst(alc));
+					::Node *arg_node = nullptr;
+					if (raw_arg != nullptr && IsA(raw_arg, Const))
+					{
+						arg_node = static_cast<::Node *>(copyObjectImpl(raw_arg));
+					}
+					else if (raw_arg != nullptr &&
+							 PgNodeIsImmutableConstTree(raw_arg, /*allow_builtin_stable=*/false))
+					{
+						bool dummy_fits = true;
+						::Node *folded = FoldAndVerifyConstNodeBottomUp(
+							raw_arg,
+							/*allow_scale_round=*/true,
+							/*allow_builtin_stable=*/false,
+							dummy_fits);
+						if (folded != nullptr && IsA(folded, Const))
+							arg_node = folded;
+					}
+					if (arg_node == nullptr && raw_arg != nullptr)
+						arg_node = static_cast<::Node *>(copyObjectImpl(raw_arg));
+					rw_args = lappend(rw_args, arg_node);
+				}
+				return make_call_copy(rw_args);
+			},
+			out_simplified,
+			out_rethrow_edata);
+	}
+	return ok;
 }
 
 std::unique_ptr<yaap::BoundConstantExpression>
@@ -2387,10 +2542,30 @@ QueryBinder::BindConstNode(const ::Const *con)
 }
 
 std::unique_ptr<yaap::Expression>
+QueryBinder::BindFilterExpression(::Node *pg_expr)
+{
+	struct FilterRootGuard {
+		bool &flag;
+		bool prev;
+		explicit FilterRootGuard(bool &f) : flag(f), prev(f) { f = true; }
+		~FilterRootGuard() { flag = prev; }
+	} root_guard(in_filter_truth_context_);
+	return BindExpression(pg_expr);
+}
+
+std::unique_ptr<yaap::Expression>
 QueryBinder::BindExpression(::Node *pg_expr)
 {
 	if (!pg_expr)
 		return nullptr;
+
+	const bool in_filter_truth_ctx = in_filter_truth_context_;
+	struct FilterTruthResetGuard {
+		bool &flag;
+		bool prev;
+		explicit FilterTruthResetGuard(bool &f) : flag(f), prev(f) { f = false; }
+		~FilterTruthResetGuard() { flag = prev; }
+	} filter_truth_guard(in_filter_truth_context_);
 
 	struct PulledUpConstSubstGuard {
 		bool &flag;
@@ -2532,14 +2707,39 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 
 		{
+			const bool can_rw_prosupport =
+				tls_prosupport_simplify_depth < 8 &&
+				!InvokePgKernelCall([effective_args]() {
+					return ContainsPgSubLinkOnlyWalker(reinterpret_cast<::Node *>(effective_args), nullptr);
+				});
+			::Node *simplified_node = nullptr;
 			ErrorData *prosupport_rethrow = nullptr;
-			const bool prosupport_ok =
-				VerifyPgFuncExprProsupportAtBind(func, effective_args, &prosupport_rethrow);
+			const bool prosupport_ok = TrySimplifyOrVerifyPgProsupportAtBind(
+				func->funcid,
+				func->funcresulttype,
+				func->funccollid,
+				func->inputcollid,
+				static_cast<bool>(func->funcvariadic),
+				effective_args,
+				can_rw_prosupport,
+				&simplified_node,
+				&prosupport_rethrow);
 			if (prosupport_rethrow != nullptr)
 				throw yaap::postgres::PgKernelErrorException(prosupport_rethrow);
 			if (!prosupport_ok)
 				throw yaap::UnsupportedQueryException(
 					"PostgreSQL prosupport rejected constant arguments at bind time; delegating to PostgreSQL");
+			if (simplified_node != nullptr)
+			{
+				if (IsA(simplified_node, Const))
+				{
+					ListCell *vlc = nullptr;
+					foreach(vlc, effective_args)
+						EnsurePgOuterConstEvalValid(static_cast<::Node *>(lfirst(vlc)));
+				}
+				ProsupportSimplifyDepthGuard depth_guard;
+				return BindExpression(simplified_node);
+			}
 		}
 
 		if (GetDatabaseEncoding() == PG_UTF8 && IsPrefixSliceFunc(func->funcid, effective_args))
@@ -2640,6 +2840,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
 		{
+			for (::Node *an : raw_fn_args)
+				EnsurePgOuterConstEvalValid(an);
 			NoteHostAdapterBound();
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(func->funcresulttype),
@@ -2661,6 +2863,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
 		{
+			for (size_t i = 0; i < raw_fn_args.size(); ++i)
+			{
+				if (!arg_slots[i])
+					EnsurePgOuterConstEvalValid(raw_fn_args[i]);
+			}
 			NoteHostAdapterBound();
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(func->funcresulttype),
@@ -2678,8 +2885,20 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				arg_slots[i] = BindExpression(raw_fn_args[i]);
 				if (!arg_slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind FuncExpr argument");
+				if (IsPlanTimeNullBoundExpr(arg_slots[i].get()))
+					saw_plan_null_arg = true;
 			}
 			translated_args.push_back(std::move(arg_slots[i]));
+		}
+		if (fn_strict_nonvol && saw_plan_null_arg && !PgArgListHasVolatile(effective_args))
+		{
+			NoteHostAdapterBound();
+			const LogicalType ret_lt = TypeBinder::BindType(
+				static_cast<uint32_t>(func->funcresulttype),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(func->funccollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
 		auto bound_func_expr = FunctionBinder::BindFuncExpr(
@@ -2727,6 +2946,42 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			throw yaap::UnsupportedQueryException("Unsupported query shape: set-returning operator");
 		InvokePgKernelCall([&]() { set_opfuncid(op); });
 
+		{
+			const bool can_rw_prosupport =
+				tls_prosupport_simplify_depth < 8 &&
+				!InvokePgKernelCall([op_args = op->args]() {
+					return ContainsPgSubLinkOnlyWalker(reinterpret_cast<::Node *>(op_args), nullptr);
+				});
+			::Node *simplified_node = nullptr;
+			ErrorData *prosupport_rethrow = nullptr;
+			const bool prosupport_ok = TrySimplifyOrVerifyPgProsupportAtBind(
+				op->opfuncid,
+				op->opresulttype,
+				op->opcollid,
+				op->inputcollid,
+				false,
+				op->args,
+				can_rw_prosupport,
+				&simplified_node,
+				&prosupport_rethrow);
+			if (prosupport_rethrow != nullptr)
+				throw yaap::postgres::PgKernelErrorException(prosupport_rethrow);
+			if (!prosupport_ok)
+				throw yaap::UnsupportedQueryException(
+					"PostgreSQL prosupport rejected constant arguments at bind time; delegating to PostgreSQL");
+			if (simplified_node != nullptr)
+			{
+				if (IsA(simplified_node, Const))
+				{
+					ListCell *vlc = nullptr;
+					foreach(vlc, op->args)
+						EnsurePgOuterConstEvalValid(static_cast<::Node *>(lfirst(vlc)));
+				}
+				ProsupportSimplifyDepthGuard depth_guard;
+				return BindExpression(simplified_node);
+			}
+		}
+
 		const std::string op_name = LookupOpNameStr(op->opno);
 		const bool op_strict_nonvol = InvokePgKernelCall([fid = op->opfuncid]() {
 			return OidIsValid(fid) && func_strict(fid) && func_volatile(fid) != PROVOLATILE_VOLATILE;
@@ -2753,6 +3008,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
 		{
+			for (::Node *an : raw_op_args)
+				EnsurePgOuterConstEvalValid(an);
 			NoteHostAdapterBound();
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(op->opresulttype),
@@ -2774,6 +3031,11 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		}
 		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
 		{
+			for (size_t i = 0; i < raw_op_args.size(); ++i)
+			{
+				if (!op_slots[i])
+					EnsurePgOuterConstEvalValid(raw_op_args[i]);
+			}
 			NoteHostAdapterBound();
 			const LogicalType ret_lt = TypeBinder::BindType(
 				static_cast<uint32_t>(op->opresulttype),
@@ -2791,8 +3053,20 @@ QueryBinder::BindExpression(::Node *pg_expr)
 				op_slots[i] = BindExpression(raw_op_args[i]);
 				if (!op_slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind OpExpr argument");
+				if (IsPlanTimeNullBoundExpr(op_slots[i].get()))
+					saw_op_plan_null = true;
 			}
 			args.push_back(std::move(op_slots[i]));
+		}
+		if (op_strict_nonvol && saw_op_plan_null && !PgArgListHasVolatile(op->args))
+		{
+			NoteHostAdapterBound();
+			const LogicalType ret_lt = TypeBinder::BindType(
+				static_cast<uint32_t>(op->opresulttype),
+				SafeExprTypmod(pg_expr),
+				static_cast<uint32_t>(op->opcollid),
+				type_registry_).logical_type;
+			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
 
 		/* Fold constant date +/- interval and date +/- int expressions cleanly at bind time */
@@ -3056,6 +3330,7 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		if (op_nonvol && IsPlanTimeNullBoundExpr(a.get()) &&
 			!InvokePgKernelCall([raw_b]() { return raw_b != nullptr && contain_volatile_functions(raw_b); }))
 		{
+			EnsurePgOuterConstEvalValid(raw_b);
 			NoteHostAdapterBound();
 			return std::make_unique<yaap::BoundConstantExpression>(yaap::core::Value::Null(ret_lt));
 		}
@@ -3134,27 +3409,48 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				if (arg_has_sublink[i])
 					continue;
+				in_filter_truth_context_ = in_filter_truth_ctx;
 				slots[i] = BindExpression(raw_args[i]);
+				in_filter_truth_context_ = false;
 				if (!slots[i])
 					throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
 				bool cn = false, cv = false;
-				if (TryEvalStaticBool3Val(slots[i].get(), cn, cv) && !cn && cv == is_or)
+				if (TryEvalStaticBool3Val(slots[i].get(), cn, cv))
 				{
-					bool other_volatile = false;
-					for (size_t j = 0; j < raw_args.size(); ++j)
+					const bool short_circuited_from_filter_null = (in_filter_truth_ctx && cn);
+					if (short_circuited_from_filter_null)
 					{
-						if (j == i)
-							continue;
-						if (InvokePgKernelCall([n = raw_args[j]]() {
-								return contain_volatile_functions(n);
-							}))
+						cn = false;
+						cv = false;
+						slots[i] = MakeTypedBoolConst(false);
+					}
+					if (!cn && cv == is_or)
+					{
+						bool other_volatile = false;
+						for (size_t j = 0; j < raw_args.size(); ++j)
 						{
-							other_volatile = true;
-							break;
+							if (j == i)
+								continue;
+							if (InvokePgKernelCall([n = raw_args[j]]() {
+									return contain_volatile_functions(n);
+								}))
+							{
+								other_volatile = true;
+								break;
+							}
+						}
+						if (!other_volatile)
+						{
+							const size_t check_limit =
+								short_circuited_from_filter_null ? raw_args.size() : i;
+							for (size_t j = 0; j < check_limit; ++j)
+							{
+								if (j != i && !slots[j])
+									EnsurePgOuterConstEvalValid(raw_args[j]);
+							}
+							return MakeTypedBoolConst(is_or);
 						}
 					}
-					if (!other_volatile)
-						return MakeTypedBoolConst(is_or);
 				}
 			}
 			bool_expr->children.reserve(raw_args.size());
@@ -3162,7 +3458,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			{
 				if (!slots[i])
 				{
+					in_filter_truth_context_ = in_filter_truth_ctx;
 					slots[i] = BindExpression(raw_args[i]);
+					in_filter_truth_context_ = false;
 					if (!slots[i])
 						throw yaap::UnsupportedQueryException("Failed to bind BoolExpr argument");
 				}
@@ -3183,6 +3481,8 @@ QueryBinder::BindExpression(::Node *pg_expr)
 		bool cn = false, cv = false;
 		if (TryEvalStaticBool3Val(bool_expr.get(), cn, cv))
 		{
+			if (in_filter_truth_ctx && cn)
+				return MakeTypedBoolConst(false);
 			return cn
 				? std::make_unique<yaap::BoundConstantExpression>(
 					  yaap::core::Value::Null(LogicalType::Boolean()))
@@ -3806,7 +4106,9 @@ QueryBinder::BindExpression(::Node *pg_expr)
 	if (IsA(pg_expr, RelabelType))
 	{
 		RelabelType *relabel = reinterpret_cast<RelabelType *>(pg_expr);
+		in_filter_truth_context_ = in_filter_truth_ctx;
 		auto inner = BindExpression(reinterpret_cast<::Node *>(relabel->arg));
+		in_filter_truth_context_ = false;
 		if (!inner)
 			return nullptr;
 		const LogicalType dst = TypeBinder::BindType(
