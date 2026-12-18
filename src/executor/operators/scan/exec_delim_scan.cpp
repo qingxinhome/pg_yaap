@@ -141,7 +141,7 @@ RetireDelimSegmentChain(ExecCtx &ctx, HashAggPartition &part)
 	auto *state = ResolveBufferState(ctx);
 	if (state == nullptr)
 		YAAP_ERROR("pg_yaap: delim segment retire state missing");
-	buffer::YaapSegmentRetireChain(
+	const uint32_t unretired = buffer::YaapSegmentRetireChain(
 		ctx.dsa,
 		state,
 		part.segment_arena_dp,
@@ -150,6 +150,8 @@ RetireDelimSegmentChain(ExecCtx &ctx, HashAggPartition &part)
 		[]() { YAAP_ERROR("pg_yaap: delim segment retire failed"); },
 		/*max_attempts_per_segment=*/2,
 		"delim segment chain");
+	Assert(unretired == 0);
+	(void) unretired;
 	part.segment_backed = false;
 }
 

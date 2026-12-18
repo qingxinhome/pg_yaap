@@ -224,8 +224,8 @@ VerifyExpressionBindings(const Expression *expr,
 	CollectExpressionBindings(expr, refs);
 	for (const auto &key : refs) {
 		if (avail.count(key) == 0) {
-			throw UnsupportedQueryException(
-				std::string("Invalid physical plan: unresolved column binding (table=") +
+			throw InternalPlanInvariantException(
+				std::string("unresolved column binding (table=") +
 				std::to_string(key.first) + ", col=" + std::to_string(key.second) +
 				") in " + context);
 		}

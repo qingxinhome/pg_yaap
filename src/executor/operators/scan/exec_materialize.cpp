@@ -212,8 +212,16 @@ RetireMaterializeShared(ExecCtx &ctx, dsa_pointer payload_dp)
 			const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
 			if (desc != nullptr && DsaPointerIsValid(desc->arena_dp))
 			{
-				buffer::YaapSegmentRetireChain(
-					ctx.dsa, budget, desc->arena_dp, desc->first_desc_dp);
+				const uint32_t unretired = buffer::YaapSegmentRetireChain(
+					ctx.dsa, budget, desc->arena_dp, desc->first_desc_dp,
+					/*discard_payload=*/false,
+					/*on_retry_poll=*/{},
+					/*max_attempts_per_segment=*/50000,
+					"materialize scan chain");
+				if (unretired > 0)
+					elog(WARNING,
+					     "pg_yaap: materialize scan cleanup left %u pinned segment(s) unretired",
+					     unretired);
 			}
 			yaap::postgres::InvokePgKernelCall([&]() {
 				dsa_free(ctx.dsa, node->data_desc);

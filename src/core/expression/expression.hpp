@@ -27,6 +27,17 @@ public:
 	using std::runtime_error::runtime_error;
 };
 
+/*
+ * Thrown when an internal planner or physical-plan invariant is violated
+ * (e.g., an unresolved ColumnBinding after normalization). Unlike
+ * UnsupportedQueryException, this indicates an internal planner bug rather
+ * than an unsupported query shape and must not silently fall back.
+ */
+class InternalPlanInvariantException : public std::logic_error {
+public:
+	using std::logic_error::logic_error;
+};
+
 enum class ExpressionType {
 	BOUND_COLUMN_REF,
 	BOUND_CONSTANT,

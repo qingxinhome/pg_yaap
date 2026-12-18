@@ -736,11 +736,19 @@ ExecCrossProduct::ReleaseBuildPayloadImpl(ExecCtx &ctx, bool force_at_query_end)
 	FreeDsaPointerIfValid(ctx.dsa, &payload->local_build_registry_dp);
 	if (payload->segment_backed)
 	{
-		buffer::YaapSegmentRetireChain(
+		const uint32_t unretired = buffer::YaapSegmentRetireChain(
 			ctx.dsa,
 			ResolveBufferState(ctx),
 			payload->segment_arena_dp,
-			payload->segment_first_desc_dp);
+			payload->segment_first_desc_dp,
+			/*discard_payload=*/false,
+			/*on_retry_poll=*/{},
+			/*max_attempts_per_segment=*/50000,
+			"cross product build chain");
+		if (unretired > 0)
+			elog(WARNING,
+			     "pg_yaap: cross product build cleanup left %u pinned segment(s) unretired",
+			     unretired);
 	}
 	else
 		FreeDsaPointerIfValid(ctx.dsa, &payload->build_rows_dp);
