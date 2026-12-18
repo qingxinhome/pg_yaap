@@ -18,6 +18,7 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
 #include "runtime/execution_trace.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline {
 
@@ -71,7 +72,7 @@ InitializeOutputRingLocked(ExecCtx &ctx,
 		const dsa_pointer tdc_dp = TupleDataCollectionAllocate(
 			ctx.dsa, kOutputRingSlotRowCapacity, layout->row_width, default_heap);
 		if (!DsaPointerIsValid(tdc_dp))
-			elog(ERROR, "pg_yaap: failed to allocate output ring slot %u", i);
+			YAAP_ERROR("pg_yaap: failed to allocate output ring slot %u", i);
 		auto *tdc = ResolveOutputRingTdc(ctx.dsa, tdc_dp);
 		TupleDataCollectionInit(tdc, kOutputRingSlotRowCapacity,
 			layout->row_width, layout_dp, default_heap);

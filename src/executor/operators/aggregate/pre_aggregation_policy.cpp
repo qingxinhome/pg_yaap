@@ -1,3 +1,4 @@
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "operators/aggregate/pre_aggregation_policy.hpp"
 
 #include "row_store/prefix_sort.hpp"
@@ -163,17 +164,14 @@ AcquireBypassBlockForAppend(ExecCtx &ctx,
 		}
 
 		volatile dsa_pointer new_slab_dp = InvalidDsaPointer;
-		PG_TRY();
-		{
+		yaap::postgres::InvokePgTryWithCleanup(
+			[&]() {
 			new_slab_dp = YaapDsaAllocate(ctx.dsa, kHashAggBypassSlabBytes, 0);
-		}
-		PG_CATCH();
-		{
+					},
+			[&]() {
 			if (budget != nullptr)
 				buffer::YaapBufferReleaseExternalBytes(budget, kHashAggBypassSlabBytes);
-			PG_RE_THROW();
-		}
-		PG_END_TRY();
+					});
 		auto *new_slab_base = static_cast<uint8_t *>(dsa_get_address(ctx.dsa, new_slab_dp));
 		auto *hdr = reinterpret_cast<HashAggBypassSlabHeader *>(new_slab_base);
 		auto *slabs = ResolveLocalBypassSlabs(ctx.dsa, global.payload);

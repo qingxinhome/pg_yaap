@@ -70,7 +70,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 							   buffer::YaapSharedSegmentDesc *segment)
 {
 	if (segment == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: delim segment descriptor missing")));
+		YAAP_ERROR("pg_yaap: delim segment descriptor missing");
 	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id,
 		segment->generation};
 	auto *buffer_state = ResolveBufferState(ctx);
@@ -83,7 +83,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 		if (cur_state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
 		{
 			if (ctx.control == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: delim spill control missing")));
+				YAAP_ERROR("pg_yaap: delim spill control missing");
 			buffer::YaapSpillStore spill(ctx.mcxt);
 			spill.AttachSharedFileSet(&ctx.control->spill_fileset,
 				segment->spill_extent.file_name);
@@ -119,7 +119,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 			pg_usleep(100L);
 			continue;
 		}
-		ereport(ERROR, (errmsg("pg_yaap: delim segment reload entered invalid state")));
+		YAAP_ERROR("pg_yaap: delim segment reload entered invalid state");
 	}
 	if (pg_atomic_read_u32(&segment->state) ==
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -130,7 +130,7 @@ EnsureDelimSegmentResident(ExecCtx &ctx, dsa_pointer arena_dp,
 	if (pg_atomic_read_u32(&segment->state) !=
 		static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) ||
 		!DsaPointerIsValid(segment->payload_dp))
-		ereport(ERROR, (errmsg("pg_yaap: delim segment is not readable")));
+		YAAP_ERROR("pg_yaap: delim segment is not readable");
 }
 
 static void
@@ -140,14 +140,14 @@ RetireDelimSegmentChain(ExecCtx &ctx, HashAggPartition &part)
 		return;
 	auto *state = ResolveBufferState(ctx);
 	if (state == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: delim segment retire state missing")));
+		YAAP_ERROR("pg_yaap: delim segment retire state missing");
 	buffer::YaapSegmentRetireChain(
 		ctx.dsa,
 		state,
 		part.segment_arena_dp,
 		part.segment_first_desc_dp,
 		/*discard_payload=*/false,
-		[]() { ereport(ERROR, (errmsg("pg_yaap: delim segment retire failed"))); },
+		[]() { YAAP_ERROR("pg_yaap: delim segment retire failed"); },
 		/*max_attempts_per_segment=*/2,
 		"delim segment chain");
 	part.segment_backed = false;
@@ -180,7 +180,7 @@ ExecDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 	state->partitions = ResolvePartitions(ctx.dsa, state->payload);
 	state->partition_count = state->payload != nullptr ? state->payload->partition_count : 0;
 	if (state->payload == nullptr || state->partitions == nullptr || state->partition_count == 0)
-		elog(ERROR, "pg_yaap: delim scan source payload not initialized");
+		YAAP_ERROR("pg_yaap: delim scan source payload not initialized");
 
 	state->layout_dp = state->payload->layout_dp;
 	state->layout = ResolveLayout(ctx.dsa, state->layout_dp);
@@ -212,7 +212,7 @@ ExecDelimScan::GetGlobalSourceState(ExecCtx &ctx)
 		}
 	}
 	if (state->layout == nullptr)
-		elog(ERROR, "pg_yaap: delim scan source layout missing");
+		YAAP_ERROR("pg_yaap: delim scan source layout missing");
 	return state;
 }
 
@@ -294,9 +294,9 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 					part.flat_spill_extent_dp = InvalidDsaPointer;
 				}
 				if (local.tdc == nullptr)
-					elog(ERROR, "pg_yaap: delim scan partition payload missing");
+					YAAP_ERROR("pg_yaap: delim scan partition payload missing");
 				if (!local.tdc->finalized)
-					elog(ERROR, "pg_yaap: delim scan partition not finalized before scan");
+					YAAP_ERROR("pg_yaap: delim scan partition not finalized before scan");
 				local.row_count = pg_atomic_read_u32(&local.tdc->row_count);
 			}
 		}
@@ -315,10 +315,9 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 				segment->segment_id, segment->generation};
 			if (!buffer::YaapSharedSegmentAcquireRead(ctx.dsa, part.segment_arena_dp,
 				handle, &lease))
-				ereport(ERROR, (errmsg("pg_yaap: delim segment read lease failed")));
-			PG_TRY();
-			{
-				yaap::postgres::InvokeWithCppToPgBridge([&]() {
+				YAAP_ERROR("pg_yaap: delim segment read lease failed");
+			yaap::postgres::InvokePgTryWithCleanup(
+				[&]() {
 					while (local.segment_row_cursor < segment_rows &&
 						   out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 					{
@@ -326,14 +325,11 @@ ExecDelimScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 							local.segment_row_cursor++);
 						Gather(global.layout, segment_tdc, row, out, out.count++);
 					}
-				});
-			}
-			PG_CATCH();
-			{
+				
+							},
+				[&]() {
 				buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
-				PG_RE_THROW();
-			}
-			PG_END_TRY();
+							});
 			buffer::YaapSharedSegmentReleaseRead(ctx.dsa, part.segment_arena_dp, &lease);
 			if (local.segment_row_cursor >= segment_rows)
 			{

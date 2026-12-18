@@ -462,4 +462,46 @@ check_zero_matches \
   --glob '*.{h,hpp,c,cpp}' \
   src/ tests/
 
+check_no_raw_executor_ereport() {
+  python3 - <<'PYEOF'
+import os, re, sys
+
+pat = re.compile(r'\b(ereport|elog)\s*\(\s*ERROR\b')
+violations = []
+for dp, dirnames, fns in os.walk("src/executor"):
+    dirnames.sort()
+    for fn in sorted(fns):
+        if not fn.endswith((".h", ".hpp", ".cpp")):
+            continue
+        rel = os.path.normpath(os.path.join(dp, fn)).replace(os.sep, "/")
+        if rel == "src/executor/runtime/pipeline_worker_main.cpp":
+            continue
+        src = open(rel, "r", encoding="utf-8", errors="replace").read()
+        def blank_comment(m):
+            return re.sub(r'[^\n]', ' ', m.group(0))
+        cleaned = re.sub(r'//[^\n]*|/\*.*?\*/', blank_comment, src, flags=re.S)
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if pat.search(line):
+                violations.append(f"{rel}:{lineno}:{src.splitlines()[lineno - 1]}")
+
+if violations:
+    sys.stderr.write("FAIL: Raw ereport(ERROR)/elog(ERROR) across C++ frames is forbidden in src/executor/ (use YAAP_ERROR / YAAP_ERROR_CODE; only C-entry checks in pipeline_worker_main.cpp are exempt)\n")
+    for v in violations:
+        sys.stderr.write(v + "\n")
+    sys.exit(1)
+PYEOF
+}
+
+check_no_raw_executor_ereport
+
+check_zero_matches \
+  "PG_RE_THROW() in src/executor/ is restricted to top-level runtime boundaries (use InvokePgTryWithCleanup / InvokePgKernelCall in operators and lower modules)" \
+  '\bPG_RE_THROW\s*\(' \
+  --glob '*.{h,hpp,cpp}' \
+  --glob '!src/executor/runtime/epoch_task_loop.hpp' \
+  --glob '!src/executor/runtime/pipeline_worker_main.cpp' \
+  --glob '!src/executor/runtime/runtime_dsm.cpp' \
+  --glob '!src/executor/runtime/task_scheduler.cpp' \
+  src/executor/
+
 echo "OK: Core, Optimizer internal unidirectional DAG, Executor, and Postgres host layer boundaries are clean."

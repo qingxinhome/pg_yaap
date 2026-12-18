@@ -105,7 +105,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 		? ctl->leader_proc
 		: BackendPidGetProc(ctl->leader_pid);
 	if (leader_proc == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap worker could not find leader process")));
+		YAAP_ERROR("pg_yaap worker could not find leader process");
 
 	DsmTaskQueue *queue = DsmTaskQueue::AttachInPlace(queue_buf);
 	SharedFileSetAttach(&ctl->spill_fileset, seg);

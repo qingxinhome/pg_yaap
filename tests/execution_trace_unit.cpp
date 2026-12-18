@@ -194,6 +194,8 @@ bool errstart(int, const char *) { return false; }
 bool errstart_cold(int, const char *) { return false; }
 int errmsg_internal(const char *, ...) { return 0; }
 int errmsg(const char *, ...) { return 0; }
+int errdetail(const char *, ...) { return 0; }
+int errhint(const char *, ...) { return 0; }
 void errfinish(const char *, int, const char *) {}
 
 }  /* extern "C" */

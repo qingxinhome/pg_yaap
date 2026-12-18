@@ -24,6 +24,7 @@
 #include "runtime/operator.hpp"
 #include "runtime/sink.hpp"
 #include "runtime/source.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -254,7 +255,7 @@ public:
 	}
 	virtual SinkFinalizeType FinalizePartition(ExecCtx &ctx, GlobalSinkState &gstate, uint32_t partition_id) {
 		(void) ctx; (void) gstate; (void) partition_id;
-		elog(ERROR, "pg_yaap: partitioned FINALIZE task is not supported by sink operator");
+		YAAP_ERROR("pg_yaap: partitioned FINALIZE task is not supported by sink operator");
 		return SinkFinalizeType::BLOCKED;
 	}
 	virtual SinkTaskPlan GetCombineTaskPlan(ExecCtx &ctx, uint32_t run_tasks) const {

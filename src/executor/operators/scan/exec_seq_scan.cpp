@@ -26,6 +26,7 @@ extern "C" {
 #include "runtime/execution_slots.hpp"
 #include "runtime/plan_publication.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -350,7 +351,7 @@ ExecSeqScan::OpenNextPartition(SeqScanLocalState &local,
 				ExecutionWorkerCount(ctx), SeqScanTraceEnabled(ctx));
 		local.read_stream = local.scan_desc->rs_read_stream;
 		if (local.read_stream == nullptr)
-			elog(ERROR, "pg_yaap: SeqScan failed to initialize read stream for partition");
+			YAAP_ERROR("pg_yaap: SeqScan failed to initialize read stream for partition");
 		local.check_serializable =
 			CheckForSerializableConflictOutNeeded(local.rel, GetActiveSnapshot());
 		local.page_visible_index = 0;
@@ -414,10 +415,9 @@ ExecSeqScan::InitializeSharedSourceState(ExecCtx &ctx)
 	{
 		char *relname = pstrdup(RelationGetRelationName(rel));
 		relation_close(rel, AccessShareLock);
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("materialized view \"%s\" has not been populated", relname),
-				 errhint("Use the REFRESH MATERIALIZED VIEW command.")));
+		YAAP_ERROR_CODE_HINT(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+		                     "Use the REFRESH MATERIALIZED VIEW command.",
+		                     "materialized view \"%s\" has not been populated", relname);
 	}
 	BlockNumber total = RelationGetNumberOfBlocks(rel);
 
@@ -446,7 +446,7 @@ ExecSeqScan::GetGlobalSourceState(ExecCtx &ctx)
 
 	state->shared = ResolveSeqScanPayload(ctx, state->shared_payload_dp);
 	if (state->shared == nullptr)
-		elog(ERROR, "pg_yaap: seq scan shared payload not initialized");
+		YAAP_ERROR("pg_yaap: seq scan shared payload not initialized");
 	state->max_threads = ComputeMaxThreadsFromPayload(state->shared, ctx);
 	return state;
 }
@@ -493,7 +493,7 @@ ExecSeqScan::GetLocalSourceState(ExecCtx &ctx, GlobalSourceState &gstate)
 			ExecutionWorkerCount(ctx), SeqScanTraceEnabled(ctx));
 	local->read_stream = local->scan_desc->rs_read_stream;
 	if (local->read_stream == nullptr)
-		elog(ERROR, "pg_yaap: SeqScan failed to initialize read stream");
+		YAAP_ERROR("pg_yaap: SeqScan failed to initialize read stream");
 	local->check_serializable =
 		CheckForSerializableConflictOutNeeded(local->rel, GetActiveSnapshot());
 	local->exhausted = (global.shared == nullptr || global.shared->total_blocks == 0);
@@ -519,9 +519,9 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 			return SourceResultType::FINISHED;
 
 		if (output_schema_ == nullptr)
-			elog(ERROR, "pg_yaap: ExecSeqScan output_schema not bound");
+			YAAP_ERROR("pg_yaap: ExecSeqScan output_schema not bound");
 		if (n_filter_inputs_ > 0 && filter_inputs_ == nullptr)
-			elog(ERROR, "pg_yaap: ExecSeqScan filter_inputs not bound");
+			YAAP_ERROR("pg_yaap: ExecSeqScan filter_inputs not bound");
 
 		if (!local.runtime_filters_ready)
 		{
@@ -769,7 +769,7 @@ ExecSeqScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &inpu
 						if (!zero_col_output)
 						{
 							if (base_row + batch_n > PIPELINE_DEFAULT_CHUNK_SIZE)
-								elog(ERROR, "pg_yaap: SeqScan output chunk overflow after batch deform");
+								YAAP_ERROR("pg_yaap: SeqScan output chunk overflow after batch deform");
 							local.proj_deformer->deform_tuple_headers_batch(
 								batch_hdrs, batch_n, base_row, proj_bindings);
 							NoteDeformDecimalSpecial(out, local.proj_deform_program);

@@ -9,6 +9,7 @@ extern "C" {
 #include <cstring>
 
 #include "common/dsa_allocation.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "common/trace_probe.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
 #include "row_store/yaap_segmented_tdc.hpp"
@@ -371,7 +372,9 @@ pg_yaap_segment_selftest(PG_FUNCTION_ARGS)
 
 	PG_TRY();
 	{
-		ok = RunSegmentSelftestBody(context, dsa, errbuf, sizeof(errbuf));
+		ok = yaap::postgres::InvokeWithCppToPgBridge([&]() {
+			return RunSegmentSelftestBody(context, dsa, errbuf, sizeof(errbuf));
+		});
 	}
 	PG_CATCH();
 	{

@@ -16,6 +16,7 @@ extern "C" {
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -80,7 +81,7 @@ ResolveGenericCallbackAggOrError(const TdcAggregateDesc &agg)
 	if (unlikely(fn == nullptr || !fn->is_generic_callback ||
 				 fn->init_state == nullptr || !has_update ||
 				 fn->combine == nullptr || fn->finalize == nullptr))
-		elog(ERROR, "pg_yaap: missing generic aggregate callback for hash %llu",
+		YAAP_ERROR("pg_yaap: missing generic aggregate callback for hash %llu",
 			 static_cast<unsigned long long>(agg.agg_hash));
 	return fn;
 }
@@ -146,7 +147,7 @@ ReadGenericCallbackSlotBytes(const PipelineChunk &chunk,
 			return false;
 		}
 		default:
-			elog(ERROR, "pg_yaap: unsupported generic aggregate input bank %u",
+			YAAP_ERROR("pg_yaap: unsupported generic aggregate input bank %u",
 				 static_cast<unsigned>(phys));
 	}
 	return true;
@@ -157,9 +158,7 @@ CheckGenericCallbackAggOverflow(const yaap::core::AggregateFunction *fn,
                                 const uint8_t *state)
 {
 	if (unlikely(fn->has_overflow != nullptr && fn->has_overflow(state)))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("value out of range: overflow")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: overflow");
 }
 
 inline void

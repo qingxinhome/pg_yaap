@@ -1,6 +1,7 @@
 #include "row_store/tuple_data_ops_internal.hpp"
 #include "types/temporal_compare.hpp"
 #include "util/simd_dispatch.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -94,7 +95,7 @@ MatchStringBytes(const RefA &ref_a,
 	if (((flags_a | flags_b) & kTdcColFlagIsInterval) != 0)
 	{
 		if ((ref_a.len != 0 && ptr_a == nullptr) || (ref_b.len != 0 && ptr_b == nullptr))
-			elog(ERROR, "%s", err_msg);
+			YAAP_ERROR("%s", err_msg);
 		return yaap::core::CompareIntervalBytes(ptr_a, ref_a.len, ptr_b, ref_b.len) == 0;
 	}
 	const bool trim_a = (flags_a & kTdcColFlagTrimsTrailingSpaces) != 0;
@@ -106,11 +107,11 @@ MatchStringBytes(const RefA &ref_a,
 		if (ref_a.len != ref_b.len || ref_a.prefix_u32_le() != ref_b.prefix_u32_le())
 			return false;
 		if (ptr_a == nullptr || ptr_b == nullptr)
-			elog(ERROR, "%s", err_msg);
+			YAAP_ERROR("%s", err_msg);
 		return std::memcmp(ptr_a + 4, ptr_b + 4, ref_a.len - 4) == 0;
 	}
 	if ((ref_a.len != 0 && ptr_a == nullptr) || (ref_b.len != 0 && ptr_b == nullptr))
-		elog(ERROR, "%s", err_msg);
+		YAAP_ERROR("%s", err_msg);
 	const uint32_t eff_a = (trim_a && ref_a.len > 0) ? TrimTrailingSpacesLen(ptr_a, ref_a.len) : ref_a.len;
 	const uint32_t eff_b = (trim_b && ref_b.len > 0) ? TrimTrailingSpacesLen(ptr_b, ref_b.len) : ref_b.len;
 	if (eff_a != eff_b)
@@ -277,7 +278,7 @@ HashGroup(const TupleDataLayout *layout,
 					const VecStringRef ref = chunk.get_string_ref(col.src_col_idx, row_idx);
 					const char *ptr = chunk.get_string_ptr(col.src_col_idx, row_idx);
 					if (ptr == nullptr && ref.len != 0)
-						elog(ERROR, "pg_yaap: STRING_REF chunk hashing missing arena backing");
+						YAAP_ERROR("pg_yaap: STRING_REF chunk hashing missing arena backing");
 					value = HashStringBytes(ref, ptr, col.flags);
 					break;
 				}
@@ -326,7 +327,7 @@ HashStringValue(const VecStringRef &ref, const char *arena_base, uint8_t col_fla
 		return HashStringBytes(ref, nullptr, col_flags);
 	const char *ptr = VecStringRefDataPtr(ref, arena_base);
 	if (ptr == nullptr)
-		elog(ERROR, "pg_yaap: STRING_REF chunk hashing missing arena backing");
+		YAAP_ERROR("pg_yaap: STRING_REF chunk hashing missing arena backing");
 	return HashStringBytes(ref, ptr, col_flags);
 }
 
@@ -1254,7 +1255,7 @@ HashGroupRow(const TupleDataLayout *layout,
 					const char *ptr = TdcStringRefDataPtr(ref,
 						tdc != nullptr ? reinterpret_cast<const char *>(TupleDataCollectionHeapConst(tdc)) : nullptr);
 					if (ptr == nullptr && ref.len != 0)
-						elog(ERROR, "pg_yaap: STRING_REF row-store hashing missing heap backing");
+						YAAP_ERROR("pg_yaap: STRING_REF row-store hashing missing heap backing");
 					value = HashStringBytes(ref, ptr, col.flags);
 					break;
 				}

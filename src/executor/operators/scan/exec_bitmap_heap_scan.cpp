@@ -20,6 +20,7 @@ extern "C" {
 #include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline {
 
@@ -350,10 +351,9 @@ ExecBitmapHeapScan::InitializeSharedSourceState(ExecCtx &ctx)
 	{
 		char *relname = pstrdup(RelationGetRelationName(rel));
 		relation_close(rel, AccessShareLock);
-		ereport(ERROR,
-		        (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-		         errmsg("materialized view \"%s\" has not been populated", relname),
-		         errhint("Use the REFRESH MATERIALIZED VIEW command.")));
+		YAAP_ERROR_CODE_HINT(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+		                     "Use the REFRESH MATERIALIZED VIEW command.",
+		                     "materialized view \"%s\" has not been populated", relname);
 	}
 	const BlockNumber total = RelationGetNumberOfBlocks(rel);
 	relation_close(rel, AccessShareLock);
@@ -515,7 +515,7 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
                                        ExecCtx &ctx) const
 {
 	if (bitmap_nodes_ == nullptr || node_idx >= n_bitmap_nodes_)
-		elog(ERROR, "pg_yaap: BitmapNodeSpec index %u out of range", node_idx);
+		YAAP_ERROR("pg_yaap: BitmapNodeSpec index %u out of range", node_idx);
 
 	const BitmapNodeSpec &node = bitmap_nodes_[node_idx];
 	const Size tbm_max_bytes = static_cast<Size>(work_mem) * static_cast<Size>(1024);
@@ -530,7 +530,7 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 				const Oid *part_oids = node.partition_index_oids.Resolve(
 					plan_image_base_, plan_image_bytes_);
 				if (part_oids == nullptr || partition_idx >= node.partition_index_oids.count)
-					elog(ERROR, "pg_yaap: missing partition index OID for bitmap leaf");
+					YAAP_ERROR("pg_yaap: missing partition index OID for bitmap leaf");
 				idx_oid = part_oids[partition_idx];
 			}
 
@@ -572,7 +572,7 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 			const uint32_t *children = node.children.Resolve(
 				plan_image_base_, plan_image_bytes_);
 			if (children == nullptr || node.children.count == 0)
-				elog(ERROR, "pg_yaap: empty BITMAP_AND node");
+				YAAP_ERROR("pg_yaap: empty BITMAP_AND node");
 
 			/* First arm allocates in target_dsa (if root/shared); secondary arms
 			 * allocate in private memory and free immediately after tbm_intersect
@@ -614,7 +614,7 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 			const uint32_t *children = node.children.Resolve(
 				plan_image_base_, plan_image_bytes_);
 			if (children == nullptr || node.children.count == 0)
-				elog(ERROR, "pg_yaap: empty BITMAP_OR node");
+				YAAP_ERROR("pg_yaap: empty BITMAP_OR node");
 
 			TIDBitmap *result = (or_target != nullptr)
 				? or_target
@@ -644,7 +644,7 @@ ExecBitmapHeapScan::BuildBitmapSubtree(uint32_t node_idx,
 		}
 	}
 
-	elog(ERROR, "pg_yaap: unknown BitmapNodeKindDesc %u", static_cast<unsigned>(node.kind));
+	YAAP_ERROR("pg_yaap: unknown BitmapNodeKindDesc %u", static_cast<unsigned>(node.kind));
 	return nullptr;
 }
 
@@ -731,7 +731,7 @@ ExecBitmapHeapScan::GetGlobalSourceState(ExecCtx &ctx)
 		: LoadSharedPayloadFromDescriptor(this);
 	state->shared = ResolveBitmapScanPayload(ctx, state->shared_payload_dp);
 	if (state->shared == nullptr)
-		elog(ERROR, "pg_yaap: bitmap heap scan shared payload not initialized");
+		YAAP_ERROR("pg_yaap: bitmap heap scan shared payload not initialized");
 	state->max_threads = ComputeBitmapEmitWorkers(state->shared, ctx);
 	return state;
 }
@@ -787,7 +787,7 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 			return SourceResultType::FINISHED;
 
 		if (output_schema_ == nullptr)
-			elog(ERROR, "pg_yaap: ExecBitmapHeapScan output_schema not bound");
+			YAAP_ERROR("pg_yaap: ExecBitmapHeapScan output_schema not bound");
 
 		if (!local.runtime_filters_ready)
 		{
@@ -860,7 +860,7 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 							local.attno_map,
 							local.attno_map_len,
 							local.residual_deform_program))
-						ereport(ERROR, (errmsg("pg_yaap: failed to build BitmapHeapScan residual deformer")));
+						YAAP_ERROR("pg_yaap: failed to build BitmapHeapScan residual deformer");
 					local.residual_deformer = std::make_unique<DataChunkDeformer>(
 						local.scan_tupdesc, &local.residual_deform_program);
 					scan_detail::TryAttachScanJitDeformer(
@@ -889,7 +889,7 @@ ExecBitmapHeapScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInpu
 							local.attno_map,
 							local.attno_map_len,
 							local.recheck_deform_program))
-						ereport(ERROR, (errmsg("pg_yaap: failed to build BitmapHeapScan recheck deformer")));
+						YAAP_ERROR("pg_yaap: failed to build BitmapHeapScan recheck deformer");
 					local.recheck_deformer = std::make_unique<DataChunkDeformer>(
 						local.scan_tupdesc, &local.recheck_deform_program);
 				}

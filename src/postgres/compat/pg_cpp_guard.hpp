@@ -82,21 +82,35 @@ private:
  */
 class YaapPgError : public std::exception {
 public:
-	YaapPgError(int sqlstate, const char *msg) noexcept
+	YaapPgError(int sqlstate, const char *msg,
+				const char *detail = nullptr,
+				const char *hint = nullptr) noexcept
 		: sqlstate_(sqlstate != 0 ? sqlstate : ERRCODE_INTERNAL_ERROR)
 	{
 		if (msg != nullptr)
 			std::snprintf(msg_, sizeof(msg_), "%s", msg);
 		else
 			msg_[0] = '\0';
+		if (detail != nullptr)
+			std::snprintf(detail_, sizeof(detail_), "%s", detail);
+		else
+			detail_[0] = '\0';
+		if (hint != nullptr)
+			std::snprintf(hint_, sizeof(hint_), "%s", hint);
+		else
+			hint_[0] = '\0';
 	}
 
 	int sqlstate() const noexcept { return sqlstate_; }
 	const char *what() const noexcept override { return msg_; }
+	const char *detail() const noexcept { return detail_; }
+	const char *hint() const noexcept { return hint_; }
 
 private:
 	int sqlstate_;
 	char msg_[2048];
+	char detail_[1024];
+	char hint_[512];
 };
 
 [[noreturn]] __attribute__((format(printf, 2, 3))) inline void
@@ -110,11 +124,31 @@ YaapThrowPgError(int sqlstate, const char *fmt, ...)
 	throw YaapPgError(sqlstate, buf);
 }
 
+[[noreturn]] __attribute__((format(printf, 3, 4))) inline void
+YaapThrowPgErrorHint(int sqlstate, const char *hint, const char *fmt, ...)
+{
+	char buf[2048];
+	va_list ap;
+	va_start(ap, fmt);
+	std::vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	throw YaapPgError(sqlstate, buf, nullptr, hint);
+}
+
+[[noreturn]] inline void
+YaapThrowPgErrorWithDetail(int sqlstate, const char *msg, const char *detail)
+{
+	throw YaapPgError(sqlstate, msg, detail, nullptr);
+}
+
 #define YAAP_ERROR(...) \
 	::yaap::postgres::YaapThrowPgError(ERRCODE_INTERNAL_ERROR, __VA_ARGS__)
 
 #define YAAP_ERROR_CODE(sqlstate, ...) \
 	::yaap::postgres::YaapThrowPgError((sqlstate), __VA_ARGS__)
+
+#define YAAP_ERROR_CODE_HINT(sqlstate, hint, ...) \
+	::yaap::postgres::YaapThrowPgErrorHint((sqlstate), (hint), __VA_ARGS__)
 
 inline int
 MapCoreErrorToPgSqlState(yaap::core::CoreErrorCode code) noexcept
@@ -266,6 +300,27 @@ InvokePgKernelCall(Fn &&fn)
 }
 
 /*
+ * Executes `body` inside InvokePgKernelCall (capturing any PostgreSQL C
+ * ereport(ERROR) into PgKernelErrorException while also catching C++
+ * exceptions such as YaapPgError) and runs `on_error_cleanup` on any failure
+ * before rethrowing as a C++ exception so outer C++ RAII frames unwind cleanly.
+ */
+template <typename BodyFn, typename CleanupFn>
+inline void
+InvokePgTryWithCleanup(BodyFn &&body, CleanupFn &&on_error_cleanup)
+{
+	try
+	{
+		InvokePgKernelCall(std::forward<BodyFn>(body));
+	}
+	catch (...)
+	{
+		on_error_cleanup();
+		throw;
+	}
+}
+
+/*
  * C++-to-PostgreSQL exception firewall for extern "C" boundaries and PG_TRY()
  * blocks. Catches any C++ exception, lets all C++ locals AND the catch clause
  * itself (__cxa_end_catch) finish unwinding completely, and only then raises
@@ -283,7 +338,25 @@ InvokeWithCppToPgBridge(Fn &&fn)
 	bool caught_cpp = false;
 	int sqlstate = ERRCODE_INTERNAL_ERROR;
 	char err_msg[2048];
+	char err_detail[1024];
+	char err_hint[512];
 	err_msg[0] = '\0';
+	err_detail[0] = '\0';
+	err_hint[0] = '\0';
+
+	auto emit_caught_pg_error = [&]() {
+		if (err_detail[0] != '\0' && err_hint[0] != '\0')
+			ereport(ERROR, (errcode(sqlstate), errmsg("%s", err_msg),
+							errdetail("%s", err_detail), errhint("%s", err_hint)));
+		else if (err_detail[0] != '\0')
+			ereport(ERROR, (errcode(sqlstate), errmsg("%s", err_msg),
+							errdetail("%s", err_detail)));
+		else if (err_hint[0] != '\0')
+			ereport(ERROR, (errcode(sqlstate), errmsg("%s", err_msg),
+							errhint("%s", err_hint)));
+		else
+			ereport(ERROR, (errcode(sqlstate), errmsg("%s", err_msg)));
+	};
 
 	if constexpr (std::is_void_v<RetT>)
 	{
@@ -305,6 +378,10 @@ InvokeWithCppToPgBridge(Fn &&fn)
 						  (e.what() != nullptr && e.what()[0] != '\0')
 							  ? e.what()
 							  : "pg_yaap: internal error");
+			if (e.detail() != nullptr && e.detail()[0] != '\0')
+				std::snprintf(err_detail, sizeof(err_detail), "%s", e.detail());
+			if (e.hint() != nullptr && e.hint()[0] != '\0')
+				std::snprintf(err_hint, sizeof(err_hint), "%s", e.hint());
 		}
 		catch (const yaap::core::CoreEvalError &e)
 		{
@@ -351,7 +428,7 @@ InvokeWithCppToPgBridge(Fn &&fn)
 		if (rethrow_edata != nullptr)
 			ReThrowTopMemoryErrorData(rethrow_edata);
 		if (caught_cpp)
-			ereport(ERROR, (errcode(sqlstate), errmsg("%s", err_msg)));
+			emit_caught_pg_error();
 		return;
 	}
 	else
@@ -375,6 +452,10 @@ InvokeWithCppToPgBridge(Fn &&fn)
 						  (e.what() != nullptr && e.what()[0] != '\0')
 							  ? e.what()
 							  : "pg_yaap: internal error");
+			if (e.detail() != nullptr && e.detail()[0] != '\0')
+				std::snprintf(err_detail, sizeof(err_detail), "%s", e.detail());
+			if (e.hint() != nullptr && e.hint()[0] != '\0')
+				std::snprintf(err_hint, sizeof(err_hint), "%s", e.hint());
 		}
 		catch (const yaap::core::CoreEvalError &e)
 		{
@@ -421,7 +502,7 @@ InvokeWithCppToPgBridge(Fn &&fn)
 		if (rethrow_edata != nullptr)
 			ReThrowTopMemoryErrorData(rethrow_edata);
 		if (caught_cpp)
-			ereport(ERROR, (errcode(sqlstate), errmsg("%s", err_msg)));
+			emit_caught_pg_error();
 		return result;
 	}
 }

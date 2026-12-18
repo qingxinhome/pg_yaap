@@ -11,6 +11,7 @@ extern "C" {
 
 #include "row_store/tuple_data_ops.hpp"
 #include "vector/pg_data_chunk.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline {
 
@@ -131,7 +132,7 @@ EncodeOutputColumnFromRow(const ColumnSchema &col,
 	const TdcAggregateDesc *layout_agg = nullptr;
 	const TdcColumnKind expected_kind = PhysicalTypeToTdcKind(col.storage_phys);
 	if (!ResolveOutputRowValueLocation(layout, col.chunk_slot, expected_kind, layout_col, layout_agg))
-		elog(ERROR, "pg_yaap: output chunk slot %u not present in row layout",
+		YAAP_ERROR("pg_yaap: output chunk slot %u not present in row layout",
 		     static_cast<unsigned>(col.chunk_slot));
 
 	const uint16_t offset = layout_col != nullptr ? layout_col->offset : layout_agg->offset;
@@ -195,7 +196,7 @@ EncodeOutputColumnFromRow(const ColumnSchema &col,
 		{
 			float value = 0.0f;
 			if (layout_col == nullptr)
-				elog(ERROR, "pg_yaap: float32 output slot %u missing row column",
+				YAAP_ERROR("pg_yaap: float32 output slot %u missing row column",
 				     static_cast<unsigned>(col.chunk_slot));
 			std::memcpy(&value, row_ptr + offset, sizeof(value));
 			return PgEdgeCodec::EncodeFloat32SlotDatum(spec, value);
@@ -204,7 +205,7 @@ EncodeOutputColumnFromRow(const ColumnSchema &col,
 		{
 			double value = 0.0;
 			if (layout_col == nullptr)
-				elog(ERROR, "pg_yaap: float64 output slot %u missing row column",
+				YAAP_ERROR("pg_yaap: float64 output slot %u missing row column",
 				     static_cast<unsigned>(col.chunk_slot));
 			std::memcpy(&value, row_ptr + offset, sizeof(value));
 			return PgEdgeCodec::EncodeDoubleSlotDatum(spec, value);
@@ -220,7 +221,7 @@ EncodeOutputColumnFromRow(const ColumnSchema &col,
 		default:
 			break;
 	}
-	elog(ERROR, "pg_yaap: unknown storage_phys %u", static_cast<unsigned>(col.storage_phys));
+	YAAP_ERROR("pg_yaap: unknown storage_phys %u", static_cast<unsigned>(col.storage_phys));
 	return (Datum) 0;
 }
 
@@ -262,7 +263,7 @@ EncodeOutputColumnFromChunk(const ColumnSchema &col,
 		default:
 			break;
 	}
-	elog(ERROR, "pg_yaap: unknown storage_phys %u", static_cast<unsigned>(col.storage_phys));
+	YAAP_ERROR("pg_yaap: unknown storage_phys %u", static_cast<unsigned>(col.storage_phys));
 	return (Datum) 0;
 }
 

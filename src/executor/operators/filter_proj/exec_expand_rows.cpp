@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -31,7 +32,7 @@ ExecExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Ope
 
 	const uint16_t cslot = count_slot_;
 	if (cslot >= yaap::core::kDataChunkMaxSlots || st.schema == nullptr)
-		elog(ERROR, "pg_yaap: expand_rows missing schema or invalid count slot %u", (unsigned) cslot);
+		YAAP_ERROR("pg_yaap: expand_rows missing schema or invalid count slot %u", (unsigned) cslot);
 
 	if (st.cur_row == 0 && st.remaining == 0 && in.is_encoded())
 	{
@@ -173,7 +174,7 @@ ExecExpandRows::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, Ope
 					break;
 				}
 				default:
-					elog(ERROR, "pg_yaap: unsupported physical bank %u in ExecExpandRows",
+					YAAP_ERROR("pg_yaap: unsupported physical bank %u in ExecExpandRows",
 						 static_cast<unsigned>(cs.storage_phys));
 			}
 		}

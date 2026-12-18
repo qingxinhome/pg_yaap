@@ -488,9 +488,8 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 		if (local_row_count == 0)
 			return SinkCombineResultType::FINISHED;
 		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
-		PG_TRY();
-		{
-			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		yaap::postgres::InvokePgTryWithCleanup(
+			[&]() {
 				auto *first = static_cast<buffer::YaapSharedSegmentDesc *>(
 					dsa_get_address(ctx.dsa, global.payload->segment_first_desc_dp));
 				auto *tail = static_cast<buffer::YaapSharedSegmentDesc *>(
@@ -543,14 +542,11 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 				global.payload->segment_desc_dp = new_tail->self_dp;
 				global.payload->segment_id = new_tail->segment_id;
 				global.payload->segment_generation = new_tail->generation;
-			});
-		}
-		PG_CATCH();
-		{
+			
+					},
+			[&]() {
 			LWLockRelease(&global.payload->mutex);
-			PG_RE_THROW();
-		}
-		PG_END_TRY();
+					});
 		LWLockRelease(&global.payload->mutex);
 		pg_atomic_write_u32(&local.build_rows->row_count, 0);
 		pg_atomic_write_u32(&local.build_rows->heap_used, 0);
@@ -563,9 +559,8 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			return SinkCombineResultType::FINISHED;
 		const uint32_t batch_end = std::min(static_cast<uint32_t>(row_idx) + 64u, local_row_count);
 		::pg_yaap::pipeline::YaapLWLockAcquireTraced(&global.payload->mutex, LW_EXCLUSIVE, ::pg_yaap::pipeline::YaapTraceLockSite::CROSS_PRODUCT);
-		PG_TRY();
-		{
-			yaap::postgres::InvokeWithCppToPgBridge([&]() {
+		yaap::postgres::InvokePgTryWithCleanup(
+			[&]() {
 				/* Another completed RUN may have grown the shared TDC. The shared
 				 * root is authoritative, not this task's earlier wrapper snapshot. */
 				global.build_rows = ResolveTdc(ctx.dsa, global.payload->build_rows_dp);
@@ -589,14 +584,11 @@ ExecCrossProduct::Combine(ExecCtx &ctx, OperatorSinkCombineInput &input)
 						YAAP_ERROR("pg_yaap: cross product global build row capacity exceeded during combine");
 					CopyBuildRow(global.right_layout, local.build_rows, src_row, global.build_rows, dst_row);
 				}
-			});
-		}
-		PG_CATCH();
-		{
+			
+					},
+			[&]() {
 			LWLockRelease(&global.payload->mutex);
-			PG_RE_THROW();
-		}
-		PG_END_TRY();
+					});
 		LWLockRelease(&global.payload->mutex);
 	}
 	pg_atomic_write_u32(&local.build_rows->row_count, 0);

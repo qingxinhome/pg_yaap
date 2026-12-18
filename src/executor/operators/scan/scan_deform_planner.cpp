@@ -11,6 +11,7 @@ extern "C" {
 #include "postgres/types/pg_edge_codec.hpp"
 #include "runtime/dsm_control.hpp"
 #include "vector/llvmjit_deform_datachunk.h"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline::seq_scan_detail {
 
@@ -147,11 +148,10 @@ TryAttachSeqScanJitDeformer(const ExecCtx &ctx,
 			? reason : "unknown reason";
 		if (mode == YAAP_JIT_REQUIRED)
 		{
-			ereport(ERROR,
-					(errmsg("pg_yaap: pg_yaap.jit = 'required' failed for SeqScan %s deformer (worker=%d): %s",
+			YAAP_ERROR("pg_yaap: pg_yaap.jit = 'required' failed for SeqScan %s deformer (worker=%d): %s",
 							role_name,
 							ctx.worker_index,
-							detail)));
+							detail);
 		}
 		if (should_compile)
 		{
@@ -214,7 +214,7 @@ ResolveChunkSlotDataHead(PipelineChunk &chunk, uint16_t slot_idx, yaap::core::Ph
 		case PhysicalType::FLOAT64: return static_cast<void *>(chunk.double_col(slot_idx));
 		case PhysicalType::STRING:  return static_cast<void *>(chunk.string_col(slot_idx));
 		default:
-			elog(ERROR, "pg_yaap: unsupported storage_phys=%u in SeqScan deform binding",
+			YAAP_ERROR("pg_yaap: unsupported storage_phys=%u in SeqScan deform binding",
 			     static_cast<unsigned>(phys));
 	}
 }
@@ -237,7 +237,7 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 {
 	const uint16_t n = out_schema->n_columns;
 	if (n > kDataChunkMaxSlots)
-		elog(ERROR, "pg_yaap: SeqScan projection schema has too many columns (%u)",
+		YAAP_ERROR("pg_yaap: SeqScan projection schema has too many columns (%u)",
 		     static_cast<unsigned>(n));
 	if (local.proj_cols_data.size() < n)
 	{
@@ -253,8 +253,7 @@ BuildDeformBindings(const SchemaDescriptor *out_schema,
 		const ColumnSchema &col = out_schema->columns[s];
 		const uint16_t      slot_idx = col.chunk_slot;
 		if (slot_idx >= kDataChunkMaxSlots)
-			elog(ERROR,
-			     "pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
+			YAAP_ERROR("pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
 			     static_cast<unsigned>(s),
 			     static_cast<unsigned>(slot_idx));
 		bindings.columns_data[s]  = ResolveChunkSlotDataHead(out, slot_idx, col.storage_phys);
@@ -479,8 +478,7 @@ BuildSinglePassDeformBindings(const SchemaDescriptor *out_schema,
 		const ColumnSchema &col = out_schema->columns[s];
 		const uint16_t slot_idx = col.chunk_slot;
 		if (slot_idx >= kDataChunkMaxSlots)
-			elog(ERROR,
-			     "pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
+			YAAP_ERROR("pg_yaap: SeqScan projection column %u has invalid chunk slot %u",
 			     static_cast<unsigned>(s),
 			     static_cast<unsigned>(slot_idx));
 		bindings.columns_data[s] = ResolveChunkSlotDataHead(out, slot_idx, col.storage_phys);
@@ -857,8 +855,7 @@ EnsureSeqScanDeformersBuilt(const ExecCtx &ctx,
 			                              local.attno_map,
 			                              local.attno_map_len,
 			                              local.filter_deform_program))
-				ereport(ERROR,
-				        (errmsg("pg_yaap: failed to build SeqScan filter deformer")));
+				YAAP_ERROR("pg_yaap: failed to build SeqScan filter deformer");
 			local.filter_cols_data.assign(n_filter_inputs, nullptr);
 			local.filter_cols_validity.assign(n_filter_inputs, nullptr);
 			local.filter_deformer = std::make_unique<DataChunkDeformer>(

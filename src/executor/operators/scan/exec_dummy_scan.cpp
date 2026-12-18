@@ -11,6 +11,7 @@ extern "C" {
 #include "runtime/execution_slots.hpp"
 #include "runtime/pipeline_expr_eval.hpp"
 #include "types/decimal.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -175,13 +176,13 @@ CopyEvaluatedValuesCell(const PipelineChunk &cell_chunk,
 			const yaap::core::VecStringRef &ref = cell_chunk.get_string_ref(src_slot, 0);
 			const char *ptr = cell_chunk.get_string_ptr(src_slot, 0);
 			if (ptr == nullptr && ref.len != 0)
-				elog(ERROR, "pg_yaap: values scan string cell missing backing bytes");
+				YAAP_ERROR("pg_yaap: values scan string cell missing backing bytes");
 			out.string_col(dst_slot)[dst_row] =
 				out.store_column_string_bytes(dst_slot, ptr, ref.len);
 			return;
 		}
 		default:
-			elog(ERROR, "pg_yaap: unsupported values scan output physical type %u",
+			YAAP_ERROR("pg_yaap: unsupported values scan output physical type %u",
 			     static_cast<unsigned>(eff_phys));
 	}
 }
@@ -244,7 +245,7 @@ ExecDummyScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &in
 	(void) ctx;
 	auto &global = static_cast<DummyScanGlobalSourceState &>(input.global_state);
 	if (global.payload == nullptr)
-		elog(ERROR, "pg_yaap: dummy scan shared payload not initialized");
+		YAAP_ERROR("pg_yaap: dummy scan shared payload not initialized");
 	if (pg_atomic_exchange_u32(&global.payload->emitted, 1) != 0)
 		return SourceResultType::FINISHED;
 
@@ -299,11 +300,11 @@ ExecValuesScan::GetGlobalSourceState(ExecCtx &ctx)
 		: LoadSharedPayloadFromDescriptor(this);
 	state->payload = ResolveValuesPayload(ctx.dsa, payload_dp);
 	if (state->payload == nullptr)
-		elog(ERROR, "pg_yaap: values scan shared payload not initialized");
+		YAAP_ERROR("pg_yaap: values scan shared payload not initialized");
 
 	state->schema = output_schema_;
 	if (state->schema == nullptr)
-		elog(ERROR, "pg_yaap: values scan descriptor missing output schema");
+		YAAP_ERROR("pg_yaap: values scan descriptor missing output schema");
 	return state;
 }
 
@@ -321,7 +322,7 @@ ExecValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 	auto &global = static_cast<ValuesScanGlobalSourceState &>(input.global_state);
 	auto &local = static_cast<ValuesScanLocalSourceState &>(input.local_state);
 	if (global.payload == nullptr || global.schema == nullptr)
-		elog(ERROR, "pg_yaap: values scan state not initialized");
+		YAAP_ERROR("pg_yaap: values scan state not initialized");
 
 	const uint32_t total = std::min<uint32_t>(
 		global.payload->total_rows, static_cast<uint32_t>(row_programs_.size()));
@@ -349,7 +350,7 @@ ExecValuesScan::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &i
 		const auto exprs = row_prog.ExprsView();
 		const auto steps = row_prog.StepsView();
 		if (exprs.size() != n_cols)
-			elog(ERROR, "pg_yaap: values scan row %u expression count mismatch (%zu vs %u)",
+			YAAP_ERROR("pg_yaap: values scan row %u expression count mismatch (%zu vs %u)",
 			     r, exprs.size(), static_cast<unsigned>(n_cols));
 
 		local.cell_chunk->reset_lightweight();

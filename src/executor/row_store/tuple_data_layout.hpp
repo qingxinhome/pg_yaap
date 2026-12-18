@@ -35,6 +35,7 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -204,9 +205,7 @@ inline yaap::core::NumericWideInt
 DecimalSumFiniteResult(yaap::core::NumericWideInt sum)
 {
 	if (!yaap::core::DecimalFitsBank128(sum))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("numeric value out of range for 128-bit decimal")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
 	return sum;
 }
 
@@ -215,9 +214,7 @@ DecimalSumAverage(yaap::core::NumericWideInt sum, int64_t cnt, int64_t scale_fac
 {
 	yaap::core::NumericWideInt res = yaap::core::WideIntFromInt64(0);
 	if (!yaap::core::agg_kernels::DecimalSumStateOps::TryAverage(sum, cnt, scale_factor, res))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("numeric value out of range for 128-bit decimal")));
+		YAAP_ERROR_CODE(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "numeric value out of range for 128-bit decimal");
 	return res;
 }
 

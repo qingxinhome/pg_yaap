@@ -162,7 +162,7 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 	if (chunk.logical_count() == 0)
 		return;
 	if (!scratch.initialized)
-		elog(ERROR, "pg_yaap: ExprProgram executed before state initialization");
+		YAAP_ERROR("pg_yaap: ExprProgram executed before state initialization");
 
 	EvalBatchArena arena(chunk, &scratch.bank);
 	EvalCtx eval_ctx = MakeEvalCtx(ctx, chunk, scratch);
@@ -228,9 +228,7 @@ EvalExprProgramExecute(ExecCtx &ctx, PipelineChunk &chunk, ExprEvalScratchState 
 	}
 	if (!ok)
 	{
-		ereport(ERROR,
-				(errcode(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code)),
-				 errmsg("%s", err_buf)));
+		YAAP_ERROR_CODE(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code), "%s", err_buf);
 	}
 }
 
@@ -243,7 +241,7 @@ EvalExprProgramSelect(ExecCtx &ctx,
 	if (chunk.logical_count() == 0 || out_rows == nullptr)
 		return 0;
 	if (!scratch.initialized)
-		elog(ERROR, "pg_yaap: ExprProgram selected before state initialization");
+		YAAP_ERROR("pg_yaap: ExprProgram selected before state initialization");
 
 	EvalBatchArena arena(chunk, &scratch.bank);
 	EvalCtx eval_ctx = MakeEvalCtx(ctx, chunk, scratch);
@@ -294,9 +292,7 @@ EvalExprProgramSelect(ExecCtx &ctx,
 	}
 	if (!ok)
 	{
-		ereport(ERROR,
-				(errcode(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code)),
-				 errmsg("%s", err_buf)));
+		YAAP_ERROR_CODE(host_sqlstate != 0 ? host_sqlstate : SqlStateForCoreError(err_code), "%s", err_buf);
 	}
 	return out_count;
 }

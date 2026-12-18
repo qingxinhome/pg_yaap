@@ -6,6 +6,7 @@ extern "C" {
 #include "row_store/yaap_segmented_tdc.hpp"
 
 #include <cstring>
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace buffer {
@@ -56,11 +57,11 @@ AllocateActiveWithGeometry(dsa_area *dsa,
 		tdc->owner_worker, tdc->owner_tag, tdc->zero_payload, min_seg_capacity);
 	auto *segment = Resolve(dsa, tdc->arena_dp, handle);
 	if (segment == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: segmented TDC successor is missing")));
+		YAAP_ERROR("pg_yaap: segmented TDC successor is missing");
 	const uint64_t required = offsetof(TupleDataCollection, rows) +
 		static_cast<uint64_t>(row_cap) * tdc->row_width + heap_cap;
 	if (required > segment->capacity)
-		ereport(ERROR, (errmsg("pg_yaap: segmented TDC page layout exceeds segment capacity")));
+		YAAP_ERROR("pg_yaap: segmented TDC page layout exceeds segment capacity");
 	auto *store = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
 	TupleDataCollectionInit(store, row_cap, tdc->row_width,
 		tdc->layout_dp, heap_cap);
@@ -70,7 +71,7 @@ AllocateActiveWithGeometry(dsa_area *dsa,
 	{
 		auto *previous_segment = Resolve(dsa, tdc->arena_dp, previous);
 		if (previous_segment == nullptr)
-			ereport(ERROR, (errmsg("pg_yaap: segmented TDC predecessor is missing")));
+			YAAP_ERROR("pg_yaap: segmented TDC predecessor is missing");
 		previous_segment->chain_next_dp = segment->self_dp;
 	}
 	tdc->active = handle;
@@ -113,7 +114,7 @@ SealActive(dsa_area *dsa, YaapSegmentedTdc *tdc)
 		return;
 	auto *segment = Resolve(dsa, tdc->arena_dp, tdc->active);
 	if (segment == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: segmented TDC active segment is missing")));
+		YAAP_ERROR("pg_yaap: segmented TDC active segment is missing");
 	/* Spill keeps the active handle as the chain predecessor so a later
 	 * append can link a fresh successor.  Its payload is intentionally gone,
 	 * so never dereference payload_dp for an already sealed/spilled segment. */
@@ -122,7 +123,7 @@ SealActive(dsa_area *dsa, YaapSegmentedTdc *tdc)
 		return;
 	auto *store = static_cast<TupleDataCollection *>(dsa_get_address(dsa, segment->payload_dp));
 	if (store == nullptr)
-		ereport(ERROR, (errmsg("pg_yaap: segmented TDC active store is missing")));
+		YAAP_ERROR("pg_yaap: segmented TDC active store is missing");
 	const uint32_t heap_used = pg_atomic_read_u32(&store->heap_used);
 	/* The heap begins after the reserved row area, not after row_count.
 	 * A partial tail with strings must retain that gap in its raw image. */
@@ -130,7 +131,7 @@ SealActive(dsa_area *dsa, YaapSegmentedTdc *tdc)
 		static_cast<uint64_t>(heap_used > 0 ? store->row_capacity :
 			pg_atomic_read_u32(&store->row_count)) * store->row_width + heap_used;
 	if (used > segment->capacity)
-		ereport(ERROR, (errmsg("pg_yaap: segmented TDC used bytes exceed segment capacity")));
+		YAAP_ERROR("pg_yaap: segmented TDC used bytes exceed segment capacity");
 	segment->used = static_cast<uint32_t>(used);
 	const uint32_t state = pg_atomic_read_u32(&segment->state);
 	if (state == static_cast<uint32_t>(YaapSharedSegmentState::WRITABLE_LOCAL))
@@ -186,7 +187,7 @@ YaapSegmentedTdcReload(const YaapSpillExtent &extent, YaapSpillStore *store,
 		header.checksum != TdcChecksum(payload, payload_bytes))
 	{
 		MemoryContextSwitchTo(old_context);
-		ereport(ERROR, (errmsg("pg_yaap: invalid TDC spill image")));
+		YAAP_ERROR("pg_yaap: invalid TDC spill image");
 	}
 	const size_t alloc_size = TupleDataCollectionAllocSize(header.row_capacity,
 		header.row_width, header.heap_capacity);
@@ -214,9 +215,9 @@ YaapSegmentedTdcInit(YaapSegmentedTdc *tdc, dsa_pointer arena_dp,
 								 const char *purpose, bool zero_payload)
 {
 	if (tdc == nullptr || !DsaPointerIsValid(arena_dp) || row_width == 0 || row_capacity == 0)
-		ereport(ERROR, (errmsg("pg_yaap: invalid segmented TDC parameters for %s (arena=%llu row_width=%u row_capacity=%u owner=%u)",
+		YAAP_ERROR("pg_yaap: invalid segmented TDC parameters for %s (arena=%llu row_width=%u row_capacity=%u owner=%u)",
 			purpose != nullptr ? purpose : "unspecified",
-			(unsigned long long) arena_dp, row_width, row_capacity, owner_worker)));
+			(unsigned long long) arena_dp, row_width, row_capacity, owner_worker);
 	*tdc = YaapSegmentedTdc{};
 	tdc->arena_dp = arena_dp;
 	tdc->layout_dp = layout_dp;
@@ -423,7 +424,7 @@ YaapSegmentedTdcDestroy(dsa_area *dsa, YaapBufferSharedState *state,
 			YaapSharedSegmentPublish(segment);
 		}
 		if (!YaapSharedSegmentRetire(dsa, state, tdc->arena_dp, handle))
-			ereport(ERROR, (errmsg("pg_yaap: segmented TDC destroy failed")));
+			YAAP_ERROR("pg_yaap: segmented TDC destroy failed");
 		segment = DsaPointerIsValid(next_dp)
 			? static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, next_dp)) : nullptr;
 	}

@@ -103,6 +103,8 @@ int errmsg(const char *fmt, ...) {
     va_end(ap);
     return 0;
 }
+int errdetail(const char *, ...) { return 0; }
+int errhint(const char *, ...) { return 0; }
 
 dsa_pointer dsa_allocate_extended(dsa_area *, size_t size, int flags) {
     assert(g_dsa_base != nullptr);

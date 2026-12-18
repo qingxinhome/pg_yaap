@@ -797,6 +797,20 @@ TestPrefixLoserTreeAndRankSplit()
 }  // namespace
 
 extern "C" {
+#undef snprintf
+#undef vsnprintf
+int pg_vsnprintf(char *str, size_t count, const char *fmt, va_list args)
+{
+	return ::vsnprintf(str, count, fmt, args);
+}
+int pg_snprintf(char *str, size_t count, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	int r = ::vsnprintf(str, count, fmt, ap);
+	va_end(ap);
+	return r;
+}
 bool errstart(int elevel, const char *domain)
 {
 	(void) elevel;

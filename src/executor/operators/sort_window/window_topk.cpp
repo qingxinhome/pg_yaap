@@ -2,6 +2,7 @@
 #include "operators/sort_window/window_partition.hpp"
 
 #include "row_store/prefix_sort.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap::pipeline::window_detail {
 

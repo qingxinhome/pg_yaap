@@ -7,6 +7,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -49,10 +50,10 @@ ExecLimit::GetOperatorState(ExecCtx &ctx)
 	if (!DsaPointerIsValid(sp_dp))
 		sp_dp = shared_payload_dp_;
 	if (!DsaPointerIsValid(sp_dp) || ctx.dsa == nullptr)
-		elog(ERROR, "pg_yaap: limit shared payload missing");
+		YAAP_ERROR("pg_yaap: limit shared payload missing");
 	auto *payload = static_cast<LimitSharedPayload *>(dsa_get_address(ctx.dsa, sp_dp));
 	if (payload == nullptr)
-		elog(ERROR, "pg_yaap: limit shared payload resolve failed");
+		YAAP_ERROR("pg_yaap: limit shared payload resolve failed");
 	auto st = std::make_unique<LimitOperatorState>();
 	st->shared_payload = payload;
 	st->has_limit = has_limit_;
@@ -88,7 +89,7 @@ ExecLimit::ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &sta
 		return OperatorResultType::NEED_MORE_INPUT;
 	}
 	if (op_state.shared_payload == nullptr)
-		elog(ERROR, "pg_yaap: limit operator state missing shared payload");
+		YAAP_ERROR("pg_yaap: limit operator state missing shared payload");
 
 	const bool has_limit = op_state.has_limit;
 	const uint64_t limit_count = op_state.limit_count;

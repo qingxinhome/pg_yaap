@@ -65,8 +65,7 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 		if (optimizer_bundle == nullptr)
 		{
 			MemoryContextSwitchTo(old_context);
-			ereport(ERROR,
-					(errmsg("pg_yaap: no optimizer physical plan bundle registered for execution")));
+			YAAP_ERROR("pg_yaap: no optimizer physical plan bundle registered for execution");
 		}
 
 		MemoryContextSwitchTo(old_context);
@@ -100,9 +99,8 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 			if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
 			{
 				MemoryContextSwitchTo(old_context);
-				ereport(ERROR,
-						(errmsg("pg_yaap: %s",
-								dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed")));
+				YAAP_ERROR("pg_yaap: %s",
+						   dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed");
 			}
 		}
 
@@ -141,9 +139,8 @@ pg_yaap_initialize_plan(QueryDesc *queryDesc, PgYaapQueryState *state)
 					: MemoryContextStrdup(old_context, compile_error.c_str());
 				MemoryContextSwitchTo(old_context);
 				pg_yaap::pipeline::DestroyRuntimeDsm(state);
-				ereport(ERROR,
-						(errmsg("pg_yaap: optimizer physical plan could not be lowered: %s",
-								detail_cstr)));
+				YAAP_ERROR("pg_yaap: optimizer physical plan could not be lowered: %s",
+						   detail_cstr);
 			}
 		}
 
@@ -226,15 +223,13 @@ pg_yaap_execute_query(QueryDesc *queryDesc, PgYaapQueryState *state,
 					? pg_yaap::LookupOptimizerPlanBundle(queryDesc->plannedstmt)
 					: nullptr;
 			if (optimizer_bundle == nullptr)
-				ereport(ERROR,
-						(errmsg("pg_yaap: recursive optimizer plan bundle not found")));
+				YAAP_ERROR("pg_yaap: recursive optimizer plan bundle not found");
 			if (state->runtime_dsa == nullptr)
 			{
 				const char *dsm_err = nullptr;
 				if (!pg_yaap::pipeline::CreateRuntimeDsm(state, &dsm_err))
-					ereport(ERROR,
-							(errmsg("pg_yaap: %s",
-									dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed")));
+					YAAP_ERROR("pg_yaap: %s",
+							   dsm_err != nullptr ? dsm_err : "runtime DSM/DSA allocation failed");
 			}
 			return pg_yaap::ExecuteRecursiveOptimizerPlan(
 				queryDesc, state, *optimizer_bundle, &failure_reason);

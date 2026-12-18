@@ -21,6 +21,7 @@ extern "C" {
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 
 #include "postgres/compat/pg_yaap_guc.h"
+#include "postgres/compat/pg_cpp_guard.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -336,8 +337,7 @@ RuntimeAcquireExternalBytes(ExecCtx &ctx, uint64_t bytes, const char *what)
 		}
 		if (++empty_retries >= 100)
 		{
-			elog(ERROR,
-				 "pg_yaap: %s exceeds query memory limit (req=%llu res=%llu hard=%llu)",
+			YAAP_ERROR("pg_yaap: %s exceeds query memory limit (req=%llu res=%llu hard=%llu)",
 				 what != nullptr ? what : "runtime reservation",
 				 (unsigned long long) bytes,
 				 (unsigned long long) buffer::YaapBufferResidentBytes(budget),

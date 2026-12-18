@@ -125,7 +125,7 @@ ExecuteSinglePoppedTask(const TaskDescriptor &desc,
 	{
 		yaap::postgres::InvokeWithCppToPgBridge([&]() {
 			if (ExecutePoppedTaskBody(desc, pipeline, &rt) != TaskExecutionResult::TASK_FINISHED)
-				ereport(ERROR, (errmsg("pg_yaap: pipeline task failed on pipeline %u", desc.pipeline_id)));
+				YAAP_ERROR("pg_yaap: pipeline task failed on pipeline %u", desc.pipeline_id);
 			const YaapTraceTaskOutcome outcome = hooks.IsCancelled()
 				? YaapTraceTaskOutcome::CANCELLED
 				: YaapTraceTaskOutcome::OK;
