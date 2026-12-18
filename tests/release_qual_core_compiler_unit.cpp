@@ -5873,6 +5873,88 @@ TestSqlsmithRun49844975630Remediation()
 	}
 }
 
+static void
+TestPhysicalPlanValidatorUnsupportedVsInvariant()
+{
+	auto make_get = [](size_t tid, const char *name) {
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{tid}, static_cast<int>(tid),
+													static_cast<unsigned int>(9950u + tid), name);
+		g->estimated_cardinality = 10;
+		g->output_names = {"x"};
+		g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		g->projected_columns = {yaap::ProjectionIndex{0}};
+		return g;
+	};
+
+	yaap::PhysicalPlanGenerator ppg;
+
+	/* 1. Un-decorrelated dependent join (with outer column ref in inner scan filter)
+	 *    must classify as UnsupportedQueryException, never InternalPlanInvariantException. */
+	{
+		auto outer = make_get(1, "outer_t");
+		auto inner = make_get(2, "inner_t");
+		inner->filters.push_back(yaap::MakeBoundComparison(
+			"=",
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+				"inner_t", "x", LogicalType::Integer()),
+			std::make_unique<yaap::BoundColumnRefExpression>(
+				yaap::ColumnBinding{yaap::TableIndex{1}, yaap::ProjectionIndex{0}},
+				"outer_t", "x", LogicalType::Integer())));
+		auto dep = std::make_unique<yaap::LogicalDependentJoin>(yaap::JOIN_SINGLE);
+		dep->dependent = true;
+		dep->children.push_back(std::move(outer));
+		dep->children.push_back(std::move(inner));
+
+		bool caught_unsupported = false;
+		try {
+			(void) ppg.Plan(std::move(dep));
+		} catch (const yaap::UnsupportedQueryException &) {
+			caught_unsupported = true;
+		}
+		assert(caught_unsupported);
+	}
+
+	/* 2. Surviving unlowered BoundSubqueryExpression (referencing inner plan table)
+	 *    must classify as UnsupportedQueryException, never InternalPlanInvariantException. */
+	{
+		auto outer = make_get(1, "outer_t");
+		auto sub_inner = make_get(2, "sub_t");
+		auto sq = std::make_unique<yaap::BoundSubqueryExpression>(1, "ALL");
+		sq->return_type = LogicalType::Boolean();
+		sq->subquery_plan = std::move(sub_inner);
+		outer->filters.push_back(std::move(sq));
+
+		bool caught_unsupported = false;
+		try {
+			(void) ppg.Plan(std::move(outer));
+		} catch (const yaap::UnsupportedQueryException &) {
+			caught_unsupported = true;
+		}
+		assert(caught_unsupported);
+	}
+
+	/* 3. Genuinely broken column binding in a lowered physical plan
+	 *    must throw InternalPlanInvariantException. */
+	{
+		auto base = make_get(1, "base_t");
+		auto bad_proj = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{2});
+		bad_proj->output_names = {"dangling"};
+		bad_proj->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{999}, yaap::ProjectionIndex{0}},
+			"ghost", "col", LogicalType::Integer()));
+		bad_proj->children.push_back(std::move(base));
+
+		bool caught_invariant = false;
+		try {
+			(void) ppg.Plan(std::move(bad_proj));
+		} catch (const yaap::InternalPlanInvariantException &) {
+			caught_invariant = true;
+		}
+		assert(caught_invariant);
+	}
+}
+
 }  // namespace
 
 int
@@ -5893,6 +5975,7 @@ main()
 	TestSqlsmithRun49517828515Remediation();
 	TestSqlsmithRun49589314924Remediation();
 	TestSqlsmithRun49844975630Remediation();
+	TestPhysicalPlanValidatorUnsupportedVsInvariant();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

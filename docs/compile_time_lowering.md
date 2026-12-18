@@ -12,7 +12,7 @@ Prior to this refactoring, `pg_yaap` incurred a **five-stage plan representation
 4. **DSA `PipelineDescriptor[]` + `OpDescriptor[]`** (`ExecutorRun` -> `MetaPipeline::Build` + `LeaderSerializePipelines`): Slices the first C++ tree into `Pipeline`s and copies operator metadata into DSA POD descriptors (performing additional `dsa_allocate0` calls in `EmitFilter`, `EmitProjection`, and `EmitHashAgg`).
 5. **Leader's 2nd `pipeline::PhysicalOperator` C++ tree + Worker trees** (`pipeline_leader.cpp` & `pipeline_worker_main.cpp` -> `WorkerReconstructPipelines`): When `leader_participates` is active (default), the leader does not execute its 1st C++ tree; instead, both the leader and every background worker deserialize `OpDescriptor[]` back into process-local `pipeline::PhysicalOperator` trees so operator instances bind to DSA `OpDescriptor` runtime stats and shared-payload slots.
 
-Additionally, `WITH RECURSIVE` (`yaap_recursive_executor.cpp` -> `LowerAndRunBranchEpoch`) re-runs AST lowering and `ExprProgram` compilation on the recursive branch during **every fixpoint iteration**.
+Additionally, `WITH RECURSIVE` (`yaap_recursive_executor.cpp`, now `src/executor/runtime/recursive/recursive_executor.cpp` -> `LowerAndRunBranchEpoch`) re-runs AST lowering and `ExprProgram` compilation on the recursive branch during **every fixpoint iteration**.
 
 ---
 

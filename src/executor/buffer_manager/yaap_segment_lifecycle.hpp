@@ -75,14 +75,14 @@ void YaapSegmentAcquireReadOrReload(dsa_area *dsa,
                                     uint32_t max_attempts = 50000,
                                     const std::function<bool()> &on_try_evict = {});
 
-uint32_t YaapSegmentRetireChain(dsa_area *dsa,
-                                YaapBufferSharedState *buffer_state,
-                                dsa_pointer arena_dp,
-                                dsa_pointer first_desc_dp,
-                                bool discard_payload = false,
-                                const std::function<void()> &on_retry_poll = {},
-                                uint32_t max_attempts_per_segment = 50000,
-                                const char *err_ctx = "segment chain");
+[[nodiscard]] uint32_t YaapSegmentRetireChain(dsa_area *dsa,
+                                              YaapBufferSharedState *buffer_state,
+                                              dsa_pointer arena_dp,
+                                              dsa_pointer first_desc_dp,
+                                              bool discard_payload = false,
+                                              const std::function<void()> &on_retry_poll = {},
+                                              uint32_t max_attempts_per_segment = 50000,
+                                              const char *err_ctx = "segment chain");
 
 }  /* namespace buffer */
 }  /* namespace pg_yaap */

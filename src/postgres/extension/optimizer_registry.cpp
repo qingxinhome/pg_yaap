@@ -232,6 +232,13 @@ TryBuildOptimizerPlanCpp(Query *parse,
 		}
 		return BuildPlanOutcome::UNSUPPORTED;
 	}
+	catch (const yaap::InternalPlanInvariantException &e)
+	{
+		std::snprintf(error_buf, error_buf_len,
+					  "pg_yaap: internal physical plan invariant violation: %s",
+					  e.what() != nullptr ? e.what() : "(null)");
+		return BuildPlanOutcome::FATAL_ERROR;
+	}
 	catch (const std::exception &e)
 	{
 		std::snprintf(error_buf, error_buf_len,

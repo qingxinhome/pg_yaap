@@ -25,10 +25,11 @@ def quote(val):
     return "'" + str(val).replace("'", "''") + "'"
 
 
-def checked_sql(sql, timeout=90):
-    res = subprocess.run(BASE, input=sql, text=True, capture_output=True, timeout=timeout)
+def checked_sql(sql, timeout=90, with_schema=True):
+    effective_sql = f'SET search_path TO {SCHEMA}, public;\n{sql}' if with_schema else sql
+    res = subprocess.run(BASE, input=effective_sql, text=True, capture_output=True, timeout=timeout)
     if res.returncode != 0:
-        raise RuntimeError(f'psql failed:\n{res.stderr}\nSQL:\n{sql}')
+        raise RuntimeError(f'psql failed:\n{res.stderr}\nSQL:\n{effective_sql}')
     return res.stdout
 
 
@@ -77,7 +78,7 @@ def assert_parity(name, query, must_contain_explain=None, must_not_contain_expla
 
 
 def main():
-    checked_sql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE; CREATE SCHEMA {SCHEMA};')
+    checked_sql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE; CREATE SCHEMA {SCHEMA};', with_schema=False)
     try:
         checked_sql(f"""
         SET search_path TO {SCHEMA}, public;
@@ -604,7 +605,7 @@ def main():
 
         print('=== ALL CH OPTIMIZATIONS (OPTS 1-6) DIFFERENTIAL PARITY CHECKS PASSED ===')
     finally:
-        checked_sql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;')
+        checked_sql(f'DROP SCHEMA IF EXISTS {SCHEMA} CASCADE;', with_schema=False)
 
 
 if __name__ == '__main__':

@@ -85,12 +85,91 @@ ExpressionContainsBoundAggregate(const Expression *expression, bool allow_root_a
 	return false;
 }
 
+bool
+ExpressionContainsUnloweredNode(const Expression *expression)
+{
+	if (expression == nullptr) {
+		return false;
+	}
+	if (expression->type == ExpressionType::BOUND_SUBQUERY ||
+		expression->type == ExpressionType::OPAQUE) {
+		return true;
+	}
+	if (expression->type == ExpressionType::BOUND_PARAM) {
+		return static_cast<const BoundParamExpression *>(expression)->IsSublink();
+	}
+	if (expression->type == ExpressionType::BOUND_AGGREGATE) {
+		const auto *aggregate = static_cast<const BoundAggregateExpression *>(expression);
+		for (const auto &child : aggregate->children) {
+			if (ExpressionContainsUnloweredNode(child.get())) {
+				return true;
+			}
+		}
+		if (aggregate->filter_expr &&
+			ExpressionContainsUnloweredNode(aggregate->filter_expr.get())) {
+			return true;
+		}
+		for (const auto &ok : aggregate->order_by) {
+			if (ExpressionContainsUnloweredNode(ok.expr.get())) {
+				return true;
+			}
+		}
+		for (const auto &da : aggregate->direct_args) {
+			if (ExpressionContainsUnloweredNode(da.get())) {
+				return true;
+			}
+		}
+		return false;
+	}
+	if (expression->type == ExpressionType::BOUND_FUNCTION) {
+		const auto *function = static_cast<const BoundFunctionExpression *>(expression);
+		if (function->winref != 0 || function->function_name.rfind("__deferred_", 0) == 0) {
+			return true;
+		}
+		for (const auto &child : function->children) {
+			if (ExpressionContainsUnloweredNode(child.get())) {
+				return true;
+			}
+		}
+		return function->filter_expr &&
+			   ExpressionContainsUnloweredNode(function->filter_expr.get());
+	}
+	if (expression->type == ExpressionType::BOUND_CONJUNCTION) {
+		const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expression);
+		for (const auto &child : conjunction->children) {
+			if (ExpressionContainsUnloweredNode(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	}
+	if (expression->type == ExpressionType::BOUND_CASE) {
+		const auto *c = static_cast<const BoundCaseExpression *>(expression);
+		for (const auto &chk : c->case_checks) {
+			if (ExpressionContainsUnloweredNode(chk.when_expr.get()) ||
+				ExpressionContainsUnloweredNode(chk.then_expr.get())) {
+				return true;
+			}
+		}
+		return c->else_expr && ExpressionContainsUnloweredNode(c->else_expr.get());
+	}
+	if (expression->type == ExpressionType::BOUND_CAST) {
+		return ExpressionContainsUnloweredNode(
+			static_cast<const BoundCastExpression *>(expression)->child.get());
+	}
+	return false;
+}
+
 void
-VerifyNoBoundAggregateExpressions(const std::vector<Expression *> &expressions,
-								  const char *context,
-								  bool allow_root_aggregate = false)
+VerifyNoUnloweredExpressions(const std::vector<Expression *> &expressions,
+							 const char *context,
+							 bool allow_root_aggregate = false)
 {
 	for (const Expression *expression : expressions) {
+		if (ExpressionContainsUnloweredNode(expression)) {
+			throw UnsupportedQueryException(
+				std::string("Unsupported query shape: unlowered expression remains in ") + context);
+		}
 		if (ExpressionContainsBoundAggregate(expression, allow_root_aggregate)) {
 			throw UnsupportedQueryException(
 				std::string("Unsupported query shape: uncanonicalized aggregate expression remains in ") + context);
@@ -103,41 +182,35 @@ VerifyNoBoundAggregateExpressions(const std::vector<Expression *> &expressions,
 void
 ValidatePhysicalPlan(const PhysicalOperator &op)
 {
-	for (const auto &child : op.children) {
-		if (child != nullptr) {
-			ValidatePhysicalPlan(*child);
-		}
-	}
-
 	switch (op.type) {
 		case PhysicalOperatorType::TABLE_SCAN: {
 			const auto &scan = static_cast<const PhysicalTableScan &>(op);
-			VerifyNoBoundAggregateExpressions(scan.filters, "PhysicalTableScan.filters");
-			return;
+			VerifyNoUnloweredExpressions(scan.filters, "PhysicalTableScan.filters");
+			break;
 		}
 		case PhysicalOperatorType::DUMMY_SCAN:
-			return;
+			break;
 		case PhysicalOperatorType::VALUES_SCAN: {
 			const auto &values = static_cast<const PhysicalValuesScan &>(op);
 			for (const auto &row : values.rows) {
-				VerifyNoBoundAggregateExpressions(row, "PhysicalValuesScan.rows");
+				VerifyNoUnloweredExpressions(row, "PhysicalValuesScan.rows");
 			}
-			return;
+			break;
 		}
 		case PhysicalOperatorType::PROJECTION: {
 			const auto &projection = static_cast<const PhysicalProjection &>(op);
-			VerifyNoBoundAggregateExpressions(projection.select_list, "PhysicalProjection.select_list");
-			return;
+			VerifyNoUnloweredExpressions(projection.select_list, "PhysicalProjection.select_list");
+			break;
 		}
 		case PhysicalOperatorType::FILTER: {
 			const auto &filter = static_cast<const PhysicalFilter &>(op);
-			VerifyNoBoundAggregateExpressions(filter.expressions, "PhysicalFilter.expressions");
-			return;
+			VerifyNoUnloweredExpressions(filter.expressions, "PhysicalFilter.expressions");
+			break;
 		}
 		case PhysicalOperatorType::DISTINCT: {
 			const auto &distinct = static_cast<const PhysicalDistinct &>(op);
-			VerifyNoBoundAggregateExpressions(distinct.expressions, "PhysicalDistinct.expressions");
-			return;
+			VerifyNoUnloweredExpressions(distinct.expressions, "PhysicalDistinct.expressions");
+			break;
 		}
 		case PhysicalOperatorType::LIMIT: {
 			const auto &limit = static_cast<const PhysicalLimit &>(op);
@@ -148,45 +221,49 @@ ValidatePhysicalPlan(const PhysicalOperator &op)
 			if (limit.limit_offset != nullptr) {
 				limit_exprs.push_back(limit.limit_offset);
 			}
-			VerifyNoBoundAggregateExpressions(limit_exprs, "PhysicalLimit");
-			return;
+			VerifyNoUnloweredExpressions(limit_exprs, "PhysicalLimit");
+			break;
 		}
 		case PhysicalOperatorType::EXPAND_ROWS: {
 			const auto &expand = static_cast<const PhysicalExpandRows &>(op);
 			if (expand.repeat_count != nullptr) {
-				VerifyNoBoundAggregateExpressions({expand.repeat_count}, "PhysicalExpandRows.repeat_count");
+				VerifyNoUnloweredExpressions({expand.repeat_count}, "PhysicalExpandRows.repeat_count");
 			}
-			return;
+			break;
 		}
 		case PhysicalOperatorType::WINDOW: {
 			const auto &window = static_cast<const PhysicalWindow &>(op);
-			VerifyNoBoundAggregateExpressions(window.partitions, "PhysicalWindow.partitions");
-			VerifyNoBoundAggregateExpressions(window.orders, "PhysicalWindow.orders");
+			VerifyNoUnloweredExpressions(window.partitions, "PhysicalWindow.partitions");
+			VerifyNoUnloweredExpressions(window.orders, "PhysicalWindow.orders");
 			for (const auto &pw : window.window_exprs) {
-				VerifyNoBoundAggregateExpressions(pw.args, "PhysicalWindow.window_exprs.args");
+				VerifyNoUnloweredExpressions(pw.args, "PhysicalWindow.window_exprs.args");
 				if (pw.filter_expr != nullptr) {
-					VerifyNoBoundAggregateExpressions(
+					VerifyNoUnloweredExpressions(
 						std::vector<Expression *>{pw.filter_expr},
 						"PhysicalWindow.window_exprs.filter_expr");
 				}
 			}
-			return;
+			break;
 		}
 		case PhysicalOperatorType::HASH_JOIN: {
 			const auto &join = static_cast<const PhysicalHashJoin &>(op);
-			VerifyNoBoundAggregateExpressions(join.conditions, "PhysicalHashJoin.conditions");
-			return;
+			if (join.dependent) {
+				throw UnsupportedQueryException(
+					"Unsupported query shape: un-decorrelated dependent join");
+			}
+			VerifyNoUnloweredExpressions(join.conditions, "PhysicalHashJoin.conditions");
+			break;
 		}
 		case PhysicalOperatorType::HASH_GROUP_BY: {
 			const auto &aggregate = static_cast<const PhysicalHashAggregate &>(op);
-			VerifyNoBoundAggregateExpressions(aggregate.groups, "PhysicalHashAggregate.groups");
-			VerifyNoBoundAggregateExpressions(aggregate.expressions, "PhysicalHashAggregate.expressions", true);
-			return;
+			VerifyNoUnloweredExpressions(aggregate.groups, "PhysicalHashAggregate.groups");
+			VerifyNoUnloweredExpressions(aggregate.expressions, "PhysicalHashAggregate.expressions", true);
+			break;
 		}
 		case PhysicalOperatorType::ORDER_BY: {
 			const auto &order = static_cast<const PhysicalOrderBy &>(op);
-			VerifyNoBoundAggregateExpressions(order.orders, "PhysicalOrderBy.orders");
-			return;
+			VerifyNoUnloweredExpressions(order.orders, "PhysicalOrderBy.orders");
+			break;
 		}
 		case PhysicalOperatorType::SET_OPERATION:
 		case PhysicalOperatorType::DELIM_SCAN:
@@ -194,7 +271,13 @@ ValidatePhysicalPlan(const PhysicalOperator &op)
 		case PhysicalOperatorType::RECURSIVE_CTE:
 		case PhysicalOperatorType::CTE_SCAN:
 		case PhysicalOperatorType::CROSS_PRODUCT:
-			return;
+			break;
+	}
+
+	for (const auto &child : op.children) {
+		if (child != nullptr) {
+			ValidatePhysicalPlan(*child);
+		}
 	}
 }
 
@@ -224,8 +307,8 @@ VerifyExpressionBindings(const Expression *expr,
 	CollectExpressionBindings(expr, refs);
 	for (const auto &key : refs) {
 		if (avail.count(key) == 0) {
-			throw UnsupportedQueryException(
-				std::string("Invalid physical plan: unresolved column binding (table=") +
+			throw InternalPlanInvariantException(
+				std::string("unresolved column binding (table=") +
 				std::to_string(key.first) + ", col=" + std::to_string(key.second) +
 				") in " + context);
 		}
