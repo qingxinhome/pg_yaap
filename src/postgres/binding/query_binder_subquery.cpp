@@ -333,7 +333,7 @@ BuildDependentJoin(QueryBinder &binder,
 			join->conditions.empty() &&
 			join->children.size() == 2 &&
 			join->children[1] != nullptr &&
-			!IsSubqueryProvablyAtMostOneRow(join->children[1].get()))
+			!yaap::IsSubplanProvablyAtMostOneRow(join->children[1].get()))
 		{
 			auto lim = std::make_unique<yaap::LogicalLimit>();
 			lim->limit_count = std::make_unique<yaap::BoundConstantExpression>(
@@ -920,12 +920,6 @@ ConjoinGuardExprs(const yaap::Expression *lhs, std::unique_ptr<yaap::Expression>
 	return conj;
 }
 
-bool
-IsSubqueryProvablyAtMostOneRow(const yaap::LogicalOperator *op)
-{
-	return yaap::IsSubplanProvablyAtMostOneRow(op);
-}
-
 static bool
 IsGuaranteedNonThrowingExpr(const yaap::Expression *expr) noexcept
 {
@@ -1387,7 +1381,7 @@ PromoteScalarSubqueryExpressionImpl(std::unique_ptr<yaap::Expression> &expressio
 				(subquery->sublink_type == static_cast<int>(ARRAY_SUBLINK));
 			const bool need_branch_guard =
 				active_guard != nullptr &&
-				((!is_array_sublink && !IsSubqueryProvablyAtMostOneRow(subquery_plan.get())) ||
+				((!is_array_sublink && !yaap::IsSubplanProvablyAtMostOneRow(subquery_plan.get())) ||
 				 !IsGuaranteedNonThrowingSubplan(subquery_plan.get()));
 			bool guard_has_outer_refs = false;
 			if (need_branch_guard)

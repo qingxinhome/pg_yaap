@@ -147,6 +147,7 @@ PhysicalPlanGenerator::Plan(std::unique_ptr<LogicalOperator> op)
 	if (plan != nullptr) {
 		ValidatePhysicalPlan(*plan);
 		NormalizePhysicalPlan(*plan);
+		ValidatePhysicalPlanBindings(*plan);
 	}
 	return plan;
 }

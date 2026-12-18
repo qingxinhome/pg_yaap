@@ -51,6 +51,18 @@ struct SharedChannelState {
 	pg_atomic_uint64 payload_dp;
 };
 
+inline dsa_pointer
+LookupChannelPayload(const SharedChannelState *channels,
+                     uint32_t num_channels,
+                     SharedChannelId cid) noexcept
+{
+	if (channels == nullptr || cid >= num_channels)
+		return InvalidDsaPointer;
+	return static_cast<dsa_pointer>(
+		pg_atomic_read_membarrier_u64(
+			const_cast<pg_atomic_uint64 *>(&channels[cid].payload_dp)));
+}
+
 /* Immutable per-pipeline descriptor packed inside CompiledPlanImage. */
 struct PipelineSpec {
 	int32_t                        pipeline_id;

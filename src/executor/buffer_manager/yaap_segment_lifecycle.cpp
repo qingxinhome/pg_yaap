@@ -231,7 +231,7 @@ YaapSegmentAcquireReadOrReload(dsa_area *dsa,
 	YAAP_ERROR("pg_yaap: %s reload timed out", ctx_label);
 }
 
-void
+uint32_t
 YaapSegmentRetireChain(dsa_area *dsa,
                        YaapBufferSharedState *buffer_state,
                        dsa_pointer arena_dp,
@@ -243,9 +243,10 @@ YaapSegmentRetireChain(dsa_area *dsa,
 {
 	if (dsa == nullptr || buffer_state == nullptr ||
 	    !DsaPointerIsValid(arena_dp) || !DsaPointerIsValid(first_desc_dp))
-		return;
+		return 0;
 
 	const char *ctx_label = (err_ctx != nullptr) ? err_ctx : "segment chain";
+	uint32_t unretired_count = 0;
 	for (dsa_pointer dp = first_desc_dp; DsaPointerIsValid(dp);)
 	{
 		auto *segment = static_cast<YaapSharedSegmentDesc *>(dsa_get_address(dsa, dp));
@@ -276,11 +277,20 @@ YaapSegmentRetireChain(dsa_area *dsa,
 				break;
 			on_retry_poll();
 		}
-		if (!retired && on_retry_poll)
-			YAAP_ERROR("pg_yaap: %s retire timed out for segment %u",
-			           ctx_label, segment->segment_id);
+		if (!retired)
+		{
+			if (on_retry_poll)
+				YAAP_ERROR("pg_yaap: %s retire timed out for segment %u",
+				           ctx_label, segment->segment_id);
+			++unretired_count;
+			const uint32_t st = pg_atomic_read_u32(&segment->state);
+			elog(WARNING,
+			     "pg_yaap: %s skipped retiring pinned segment %u (state=%u)",
+			     ctx_label, segment->segment_id, st);
+		}
 		dp = next_dp;
 	}
+	return unretired_count;
 }
 
 }  /* namespace buffer */

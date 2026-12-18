@@ -53,17 +53,6 @@ namespace pg_yaap::pipeline {
 
 namespace {
 
-static dsa_pointer
-LookupChannelPayload(const SharedChannelState *channels,
-                     uint32_t num_channels,
-                     SharedChannelId cid) noexcept
-{
-	if (channels == nullptr || cid >= num_channels)
-		return InvalidDsaPointer;
-	return static_cast<dsa_pointer>(
-		pg_atomic_read_membarrier_u64(const_cast<pg_atomic_uint64 *>(&channels[cid].payload_dp)));
-}
-
 static std::unique_ptr<ExecOperator>
 ReconstructOp(const OpDescriptor &op,
               const void *plan_image_base,

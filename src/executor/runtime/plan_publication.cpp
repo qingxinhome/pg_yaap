@@ -25,21 +25,6 @@ extern "C" {
 
 namespace pg_yaap::pipeline {
 
-namespace {
-
-static dsa_pointer
-LookupChannelPayload(const SharedChannelState *channels,
-                     uint32_t num_channels,
-                     SharedChannelId cid) noexcept
-{
-	if (channels == nullptr || cid >= num_channels)
-		return InvalidDsaPointer;
-	return static_cast<dsa_pointer>(
-		pg_atomic_read_membarrier_u64(const_cast<pg_atomic_uint64 *>(&channels[cid].payload_dp)));
-}
-
-}  // namespace
-
 dsa_pointer
 SerializeTupleDataLayout(const TupleDataLayoutSpec &spec, dsa_area *dsa)
 {

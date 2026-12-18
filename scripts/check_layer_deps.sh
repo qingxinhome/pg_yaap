@@ -129,25 +129,25 @@ check_zero_matches \
 
 check_zero_matches \
   "src/core/ lower sublayers (util, types, vector, eval, functions) must not depend on expression/ or plan/" \
-  '#include\s+"(core/)?(expression|plan)/' \
+  '#include\s+[<"](\.\./)*(core/)?(expression|plan)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/util/ src/core/types/ src/core/vector/ src/core/eval/ src/core/functions/
 
 check_zero_matches \
   "src/core/ lower sublayers (util, types, vector, eval) must not depend on functions/" \
-  '#include\s+"(core/)?functions/' \
+  '#include\s+[<"](\.\./)*(core/)?functions/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/util/ src/core/types/ src/core/vector/ src/core/eval/
 
 check_zero_matches \
   "src/core/ base sublayers (util, types) must not depend on vector/ or eval/" \
-  '#include\s+"(core/)?(vector|eval)/' \
+  '#include\s+[<"](\.\./)*(core/)?(vector|eval)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/util/ src/core/types/
 
 check_zero_matches \
   "src/core/expression/ must not depend on plan/" \
-  '#include\s+"(core/)?plan/' \
+  '#include\s+[<"](\.\./)*(core/)?plan/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/expression/
 
@@ -210,113 +210,113 @@ check_zero_matches \
 
 check_zero_matches \
   "src/core/ and src/optimizer/ must not depend on src/executor/ or src/postgres/" \
-  '#include\s+"(executor/|postgres/|buffer_manager/|row_store/|runtime/|compiler/|operators/|vector/(chunk_pool|data_chunk_deform|deform_jit_host|pipeline_chunk)|common/(memory|pipeline_types|query_state))' \
+  '#include\s+[<"](\.\./)*(executor/|postgres/|buffer_manager/|row_store/|runtime/|compiler/|operators/|vector/(chunk_pool|data_chunk_deform|deform_jit_host|pipeline_chunk)|common/(memory|pipeline_types|query_state))' \
   --glob '*.{h,hpp,c,cpp}' \
   src/core/ src/optimizer/
 
 check_zero_matches \
   "src/executor/ runtime & kernel modules (excluding compiler/) must not depend on compiler/ or optimizer/" \
-  '#include\s+"(executor/)?(compiler|optimizer)/' \
+  '#include\s+[<"](\.\./)*(executor/)?(compiler|optimizer)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/compiler/**' \
   src/executor/
 
 check_zero_matches \
   "src/executor/runtime/ (excluding operator_factory.cpp) must not depend on operators/" \
-  '#include\s+"(executor/)?operators/' \
+  '#include\s+[<"](\.\./)*(executor/)?operators/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/executor/runtime/operator_factory.cpp' \
   src/executor/runtime/
 
 check_zero_matches \
   "src/executor/compiler/ must not depend on operators/" \
-  '#include\s+"(executor/)?operators/' \
+  '#include\s+[<"](\.\./)*(executor/)?operators/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/compiler/
 
 check_zero_matches \
   "src/executor/ lower modules (common, vector, buffer_manager, row_store) must not depend on operators/, runtime/, or compiler/" \
-  '#include\s+"(executor/)?(operators|runtime|compiler)/' \
+  '#include\s+[<"](\.\./)*(executor/)?(operators|runtime|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/ src/executor/vector/ src/executor/buffer_manager/ src/executor/row_store/
 
 check_zero_matches \
   "src/executor/common/ must not depend on vector/, buffer_manager/, row_store/, runtime/, operators/, or compiler/" \
-  '#include\s+"(executor/)?(vector|buffer_manager|row_store|runtime|operators|compiler)/' \
+  '#include\s+[<"](\.\./)*(executor/)?(vector|buffer_manager|row_store|runtime|operators|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/common/
 
 check_zero_matches \
   "src/executor/vector/ must not depend on buffer_manager/, row_store/, runtime/, operators/, or compiler/" \
-  '#include\s+"(executor/)?(buffer_manager|row_store|runtime|operators|compiler)/' \
+  '#include\s+[<"](\.\./)*(executor/)?(buffer_manager|row_store|runtime|operators|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/vector/
 
 check_zero_matches \
   "src/executor/buffer_manager/ must not depend on row_store/, vector/, runtime/, operators/, or compiler/" \
-  '#include\s+"(executor/)?(row_store|vector|runtime|operators|compiler)/' \
+  '#include\s+[<"](\.\./)*(executor/)?(row_store|vector|runtime|operators|compiler)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/buffer_manager/
 
 check_zero_matches \
   "src/executor/ must not depend on postgres/{binding,catalog,functions,routing,extension}/ or type_binder.hpp" \
-  '#include\s+"(postgres/(binding|catalog|functions|routing|extension)/|postgres/types/type_binder\.hpp)' \
+  '#include\s+[<"](\.\./)*(postgres/(binding|catalog|functions|routing|extension)/|postgres/types/type_binder\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/executor/
 
 check_zero_matches \
   "Lower src/postgres/ modules must not depend on src/executor/" \
-  '#include\s+"(executor|common|vector|buffer_manager|row_store|runtime|compiler|operators)/' \
+  '#include\s+[<"](\.\./)*(executor|common|vector|buffer_manager|row_store|runtime|compiler|operators)/' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/postgres/
 
 check_zero_matches \
   "src/core/, src/executor/, and lower src/postgres/ must not depend on src/postgres/extension/" \
-  '(postgres/extension/|#include\s+"(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|execute\.h|state\.h)")' \
+  '(postgres/extension/|#include\s+[<"](\.\./)*(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|execute\.h|state\.h)")' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/
 
 check_zero_matches \
   "src/postgres/compat/ and src/postgres/types/ must not depend on higher postgres sublayers or YAAP optimizer" \
-  '#include\s+"(postgres/(functions|catalog|binding|routing|extension)/|optimizer/.*\.hpp)' \
+  '#include\s+[<"](\.\./)*(postgres/(functions|catalog|binding|routing|extension)/|optimizer/.*\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/compat/ src/postgres/types/
 
 check_zero_matches \
   "src/postgres/compat/ must not depend on src/postgres/types/" \
-  '#include\s+"postgres/types/' \
+  '#include\s+[<"](\.\./)*postgres/types/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/compat/
 
 check_zero_matches \
   "src/postgres/functions/ must not depend on catalog/, binding/, routing/, extension/, or YAAP optimizer" \
-  '#include\s+"(postgres/(catalog|binding|routing|extension)/|optimizer/)' \
+  '#include\s+[<"](\.\./)*(postgres/(catalog|binding|routing|extension)/|optimizer/)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/functions/
 
 check_zero_matches \
   "src/postgres/catalog/ must not depend on binding/, routing/, or extension/" \
-  '#include\s+"postgres/(binding|routing|extension)/' \
+  '#include\s+[<"](\.\./)*postgres/(binding|routing|extension)/' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/catalog/
 
 check_zero_matches \
   "src/postgres/binding/ must not depend on routing/, extension/, or direct heap/buffer/prosupport internals" \
-  '(#include\s+"postgres/(routing|extension)/|access/heapam\.h|access/tableam\.h|storage/bufmgr\.h|nodes/supportnodes\.h)' \
+  '(#include\s+[<"](\.\./)*postgres/(routing|extension)/|access/heapam\.h|access/tableam\.h|storage/bufmgr\.h|nodes/supportnodes\.h)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/binding/
 
 check_zero_matches \
   "src/postgres/routing/ must remain an isolated outer query-routing layer (only compat/ and PG parse/planner headers)" \
-  '#include\s+"(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)' \
+  '#include\s+[<"](\.\./)*(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/postgres/routing/
 
 check_zero_matches \
   "src/postgres/extension/pg_yaap.c must stay a thin hook dispatcher without catalog, clause-walker, or tuplestore internals" \
-  '#include\s+"(access/table\.h|access/relation\.h|catalog/pg_index\.h|optimizer/clauses\.h|utils/syscache\.h|utils/lsyscache\.h|utils/tuplestore\.h)"' \
+  '#include\s+[<"](\.\./)*(access/table\.h|access/relation\.h|catalog/pg_index\.h|optimizer/clauses\.h|utils/syscache\.h|utils/lsyscache\.h|utils/tuplestore\.h)[>"]' \
   src/postgres/extension/pg_yaap.c
 
 check_zero_matches \
@@ -374,8 +374,8 @@ check_zero_matches \
   src/optimizer/physical/
 
 check_zero_matches \
-  "src/optimizer/ must remain strictly host-neutral (no pg_* or Pg* identifiers)" \
-  '\b(pg_[A-Za-z0-9_]*|Pg[A-Z][A-Za-z0-9_]*)' \
+  "src/optimizer/ must remain strictly host-neutral (no pg_*, PG_*, or Pg* identifiers)" \
+  '\b(pg_[A-Za-z0-9_]*|PG_[A-Za-z0-9_]*|Pg[A-Z][A-Za-z0-9_]*)' \
   --glob '*.{h,hpp,c,cpp}' \
   src/optimizer/
 

@@ -1,4 +1,5 @@
 #include "postgres/binding/query_binder_internal.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
 #include "postgres/catalog/pg_stats_provider.hpp"
 
 extern "C" bool contain_agg_clause(::Node *clause);
@@ -460,7 +461,7 @@ QueryBinder::BindProjection(::Query *pg_query, std::unique_ptr<yaap::LogicalOper
 						j->children.size() > 1 ? j->children[1].get() : nullptr;
 					if (j->join_type == yaap::JOIN_SINGLE)
 					{
-						if (!IsSubqueryProvablyAtMostOneRow(rhs) ||
+						if (!yaap::IsSubplanProvablyAtMostOneRow(rhs) ||
 							!IsGuaranteedNonThrowingSubplan(rhs))
 						{
 							pin_promoted = true;

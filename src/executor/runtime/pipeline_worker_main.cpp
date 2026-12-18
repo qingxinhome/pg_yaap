@@ -242,6 +242,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			}
 			PG_CATCH();
 			{
+				HOLD_INTERRUPTS();
 				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
 				if (in_epoch)
 				{
@@ -258,6 +259,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				                   1);
 				YaapTraceDetachProcess(true);
 				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+				RESUME_INTERRUPTS();
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
