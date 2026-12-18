@@ -16,10 +16,7 @@ static constexpr uint16_t AGG_DELTA_EMPTY_SLOT = UINT16_MAX;
 static inline void
 AddInt64At(uint8_t *row_ptr, uint16_t offset, int64_t add) noexcept
 {
-	uint64_t acc = 0;
-	std::memcpy(&acc, row_ptr + offset, sizeof(acc));
-	acc += static_cast<uint64_t>(add);
-	std::memcpy(row_ptr + offset, &acc, sizeof(acc));
+	yaap::core::agg_kernels::CountStateOps::Add(row_ptr + offset, add);
 }
 
 
@@ -2156,13 +2153,14 @@ CombineAggregates(const TupleDataLayout *layout,
 		switch (agg.kind)
 		{
 			case TdcAggKind::SUM_INT64:
-				AddInt64At(dst_row, agg.offset, ReadInt64At(src_row, agg.offset));
-				AddInt64At(dst_row, agg.offset + 8, ReadInt64At(src_row, agg.offset + 8));
+				yaap::core::agg_kernels::Int64SumStateOps::Combine(
+					dst_row + agg.offset, src_row + agg.offset);
 				break;
 			case TdcAggKind::COUNT_STAR:
 			case TdcAggKind::COUNT_NONNULL:
 			case TdcAggKind::COUNT_DISTINCT_NONNULL:
-				AddInt64At(dst_row, agg.offset, ReadInt64At(src_row, agg.offset));
+				yaap::core::agg_kernels::CountStateOps::Combine(
+					dst_row + agg.offset, src_row + agg.offset);
 				break;
 			case TdcAggKind::SUM_NUMERIC:
 			case TdcAggKind::AVG_NUMERIC:

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "operators/join/hash_join_shared_state.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"

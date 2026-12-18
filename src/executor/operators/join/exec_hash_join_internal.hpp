@@ -27,11 +27,11 @@ extern "C" {
 #include "runtime/pipeline_expr_eval.hpp"
 #include "operators/join/exec_hash_join_combine.hpp"
 #include "operators/join/exec_hash_join_fast_probe.hpp"
-#include "operators/scan/exec_seq_scan.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
+#include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "buffer_manager/yaap_segment_row_refs.hpp"
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
 
 

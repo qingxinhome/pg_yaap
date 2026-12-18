@@ -25,9 +25,10 @@ extern "C" {
 #include "runtime/execution_slots.hpp"
 #include "row_store/tuple_data_ops.hpp"
 #include "common/pipeline_types.hpp"
+#include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
 #include "buffer_manager/yaap_segment_row_refs.hpp"
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
 #include "buffer_manager/yaap_spill_store.hpp"
 
 

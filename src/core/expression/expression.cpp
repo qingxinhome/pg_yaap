@@ -245,7 +245,7 @@ std::unique_ptr<Expression>
 BoundParamExpression::Copy() const
 {
 	return std::make_unique<BoundParamExpression>(
-		param_id, type_tag, typmod, collation_tag, name, return_type);
+		param_id, type_tag, typmod, collation_tag, name, return_type, param_kind);
 }
 
 bool
@@ -254,7 +254,8 @@ BoundParamExpression::Equals(const Expression &other) const
 	if (other.type != ExpressionType::BOUND_PARAM)
 		return false;
 	const auto &o = static_cast<const BoundParamExpression &>(other);
-	return param_id == o.param_id &&
+	return param_kind == o.param_kind &&
+		   param_id == o.param_id &&
 		   type_tag == o.type_tag &&
 		   typmod == o.typmod &&
 		   collation_tag == o.collation_tag &&
@@ -266,6 +267,7 @@ BoundParamExpression::Hash() const
 {
 	uint64_t h = 14695981039346656037ULL;
 	HashMix(h, static_cast<uint64_t>(ExpressionType::BOUND_PARAM));
+	HashMix(h, static_cast<uint64_t>(param_kind));
 	HashMix(h, static_cast<uint64_t>(param_id));
 	HashMix(h, static_cast<uint64_t>(type_tag));
 	HashMix(h, static_cast<uint64_t>(static_cast<uint32_t>(typmod)));

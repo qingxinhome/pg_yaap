@@ -41,8 +41,9 @@ extern "C" {
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
 #include "runtime/epoch_task_loop.hpp"
+#include "runtime/operator_factory.hpp"
 #include "runtime/pipeline.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan_publication.hpp"
 #include "runtime/pipeline_dsm_lookup.hpp"
 #include "runtime/runtime_dsm.hpp"
 #include "buffer_manager/yaap_buffer_shared.hpp"
@@ -241,6 +242,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 			}
 			PG_CATCH();
 			{
+				HOLD_INTERRUPTS();
 				queue->SetWorkerSleeping(static_cast<uint32_t>(worker_index), false);
 				if (in_epoch)
 				{
@@ -257,6 +259,7 @@ ExecuteWorkerQueryAttached(dsm_segment *seg,
 				                   1);
 				YaapTraceDetachProcess(true);
 				WakeProcessCached(ctl->leader_pid, ctl->leader_proc);
+				RESUME_INTERRUPTS();
 				PG_RE_THROW();
 			}
 			PG_END_TRY();

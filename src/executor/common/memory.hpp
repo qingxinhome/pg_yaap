@@ -12,6 +12,7 @@ extern "C" {
 #include <limits>
 #include <memory>
 #include <new>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -34,19 +35,25 @@ public:
 
 	static void *operator new(std::size_t size)
 	{
-		const int flags = (size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
+		const int flags = MCXT_ALLOC_NO_OOM | ((size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
+		void *ptr = nullptr;
 		if constexpr (kDefaultNewAlign > MAXIMUM_ALIGNOF)
-			return MemoryContextAllocAligned(CurrentMemoryContext, size, kDefaultNewAlign, flags);
-		if (size <= MaxAllocSize)
-			return MemoryContextAlloc(CurrentMemoryContext, size);
-		return MemoryContextAllocExtended(CurrentMemoryContext, size, flags);
+			ptr = MemoryContextAllocAligned(CurrentMemoryContext, size, kDefaultNewAlign, flags);
+		else
+			ptr = MemoryContextAllocExtended(CurrentMemoryContext, size, flags);
+		if (ptr == nullptr)
+			throw std::bad_alloc();
+		return ptr;
 	}
 
 	static void *operator new(std::size_t size, std::align_val_t al)
 	{
 		const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), kDefaultNewAlign);
-		const int flags = (size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
-		return MemoryContextAllocAligned(CurrentMemoryContext, size, align, flags);
+		const int flags = MCXT_ALLOC_NO_OOM | ((size > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
+		void *ptr = MemoryContextAllocAligned(CurrentMemoryContext, size, align, flags);
+		if (ptr == nullptr)
+			throw std::bad_alloc();
+		return ptr;
 	}
 
 	static void operator delete(void *ptr) noexcept
@@ -97,18 +104,18 @@ public:
 	T *allocate(std::size_t n)
 	{
 		if (n > (std::numeric_limits<std::size_t>::max() / sizeof(T)))
-			elog(ERROR, "pg_yaap allocator size overflow");
+			throw std::bad_alloc();
 		const std::size_t bytes = n * sizeof(T);
 		MemoryContext mcxt = (context_ != nullptr) ? context_ : CurrentMemoryContext;
-		const int flags = (bytes > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0;
+		const int flags = MCXT_ALLOC_NO_OOM | ((bytes > MaxAllocSize) ? MCXT_ALLOC_HUGE : 0);
+		void *ptr = nullptr;
 		if constexpr (alignof(T) > MAXIMUM_ALIGNOF)
-		{
-			return static_cast<T *>(
-				MemoryContextAllocAligned(mcxt, bytes, alignof(T), flags));
-		}
-		if (bytes <= MaxAllocSize)
-			return static_cast<T *>(MemoryContextAlloc(mcxt, bytes));
-		return static_cast<T *>(MemoryContextAllocExtended(mcxt, bytes, flags));
+			ptr = MemoryContextAllocAligned(mcxt, bytes, alignof(T), flags);
+		else
+			ptr = MemoryContextAllocExtended(mcxt, bytes, flags);
+		if (ptr == nullptr)
+			throw std::bad_alloc();
+		return static_cast<T *>(ptr);
 	}
 
 	void deallocate(T *ptr, std::size_t) noexcept
@@ -141,11 +148,13 @@ private:
 /*
  * MemoryContext-aware STL aliases.
  *
- * Use these in place of bare std::vector / std::unordered_map / std::make_shared
+ * Use these in place of bare std::vector / std::unordered_map / std::string
  * anywhere the container's lifetime is bounded by a per-query MemoryContext.
  */
 template <typename T>
 using PgVector = std::vector<T, PgMemoryContextAllocator<T>>;
+
+using PgString = std::basic_string<char, std::char_traits<char>, PgMemoryContextAllocator<char>>;
 
 template <typename Key,
           typename Value,

@@ -7,8 +7,8 @@ extern "C" {
 }
 
 #include "common/query_state.hpp"
+#include "compiler/optimizer_plan_bundle.hpp"
 #include "plan/compiled_plan_arena.hpp"
-#include "postgres/binding/optimizer_plan_bundle.hpp"
 
 namespace pg_yaap {
 

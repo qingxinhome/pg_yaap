@@ -1,4 +1,5 @@
 #include "postgres/binding/query_binder_internal.hpp"
+#include "postgres/catalog/pg_stats_provider.hpp"
 
 namespace yaap::postgres {
 
@@ -71,137 +72,6 @@ MarkOuterJoinNullableRtes(const ::JoinExpr *jexpr, std::set<int> &nullable_rtis)
  *   64-bit DECIMAL(18, 3), upgrade the column's fixed-point representation to
  *   128-bit Decimal(38, eff_scale).
  */
-bool
-InspectBareNumericRelAttrStats(Oid relid,
-							   AttrNumber attnum,
-							   bool inh,
-							   bool &out_found_tuple,
-							   int &io_max_int_digits,
-							   int &io_max_scale,
-							   bool &io_needs_wide128)
-{
-	out_found_tuple = false;
-	if (!OidIsValid(relid) || attnum <= 0)
-		return true;
-
-	ScopedSysCacheTuple stat_tup = ScopedSysCacheTuple::Search3(
-		STATRELATTINH,
-		ObjectIdGetDatum(relid),
-		Int16GetDatum(attnum),
-		BoolGetDatum(inh));
-	if (!stat_tup.valid())
-		return true;
-	out_found_tuple = true;
-
-	auto inspect_datum = [&](Datum raw_d) -> bool {
-		const struct varlena *raw_vl =
-			reinterpret_cast<const struct varlena *>(DatumGetPointer(raw_d));
-		if (raw_vl == nullptr)
-			return true;
-		struct varlena *packed = nullptr;
-		if (VARATT_IS_EXTENDED(raw_vl))
-		{
-			packed = InvokePgKernelCall([&]() {
-				return pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl));
-			});
-		}
-		else
-		{
-			packed = const_cast<struct varlena *>(raw_vl);
-		}
-		struct PackedGuard {
-			const struct varlena *raw;
-			struct varlena *det;
-			~PackedGuard()
-			{
-				if (det != nullptr && det != raw)
-					InvokePgKernelCall([d = det]() { pfree(d); });
-			}
-		} guard{raw_vl, packed};
-
-		if (PgNumericIsSpecial(packed))
-			return true;
-
-		const int dscale = PgNumericDscale(packed);
-		const int ndigits = PgNumericNDigits(packed);
-		const int weight = PgNumericWeight(packed);
-		const char *digits_bytes = PgNumericDigitsBytes(packed);
-
-		int actual_scale = std::max(0, dscale);
-		int int_digits = 0;
-		if (ndigits > 0)
-		{
-			if (weight >= 0)
-			{
-				const int16 d0 = PgNumericDigitAt(digits_bytes, 0);
-				const int lead = (d0 >= 1000) ? 4 : (d0 >= 100 ? 3 : (d0 >= 10 ? 2 : 1));
-				int_digits = lead + weight * kPgNumericDecDigits;
-			}
-			for (int i = std::max(0, weight + 1); i < ndigits; ++i)
-			{
-				const int16 dg = PgNumericDigitAt(digits_bytes, i);
-				if (dg <= 0)
-					continue;
-				int trim = 0;
-				if (dg % 1000 == 0) trim = 3;
-				else if (dg % 100 == 0) trim = 2;
-				else if (dg % 10 == 0) trim = 1;
-				const int pos_scale = (i - weight) * kPgNumericDecDigits - trim;
-				if (pos_scale > actual_scale)
-					actual_scale = pos_scale;
-			}
-		}
-
-		if (actual_scale > 18 || int_digits > 38)
-			return false;
-
-		const int cand_scale = std::max(
-			yaap::core::kDefaultNumericScale,
-			std::max(io_max_scale, actual_scale));
-		if (int_digits + cand_scale > 38)
-			return false;
-
-		yaap::core::NumericWideInt wide_val = 0;
-		if (!TryFastNumericToScaledWideInt(PointerGetDatum(packed), cand_scale, &wide_val))
-			return false;
-
-		int64_t i64_val = 0;
-		if (actual_scale > yaap::core::kDefaultNumericScale ||
-			!TryFastNumericToScaledInt64(
-				PointerGetDatum(packed), yaap::core::kDefaultNumericScale, &i64_val))
-		{
-			io_needs_wide128 = true;
-		}
-		if (int_digits > io_max_int_digits)
-			io_max_int_digits = int_digits;
-		if (actual_scale > io_max_scale)
-			io_max_scale = actual_scale;
-		return true;
-	};
-
-	const int kinds[2] = {STATISTIC_KIND_MCV, STATISTIC_KIND_HISTOGRAM};
-	for (int kind : kinds)
-	{
-		AttStatsSlot sslot{};
-		const bool has_slot = InvokePgKernelCall([&]() {
-			return get_attstatsslot(&sslot, stat_tup.get(), kind, InvalidOid, ATTSTATSSLOT_VALUES);
-		});
-		if (!has_slot)
-			continue;
-		struct SlotGuard {
-			AttStatsSlot *s;
-			~SlotGuard() { InvokePgKernelCall([p = s]() { free_attstatsslot(p); }); }
-		} slot_guard{&sslot};
-
-		for (int i = 0; i < sslot.nvalues; ++i)
-		{
-			if (!inspect_datum(sslot.values[i]))
-				return false;
-		}
-	}
-	return (io_max_int_digits + std::max(yaap::core::kDefaultNumericScale, io_max_scale)) <= 38;
-}
-
 }  // namespace
 
 std::unique_ptr<yaap::LogicalOperator>
@@ -233,7 +103,6 @@ QueryBinder::BindFromExprList(::List *fromlist)
 				dep->perform_delim = true;
 				dep->is_lateral_join = true;
 				dep->correlated_columns = std::move(corr);
-				dep->estimated_cardinality = left_child->estimated_cardinality;
 				dep->children.push_back(std::move(left_child));
 				dep->children.push_back(std::move(child));
 				left_child = std::move(dep);
@@ -243,7 +112,6 @@ QueryBinder::BindFromExprList(::List *fromlist)
 				auto cp = std::make_unique<yaap::LogicalCrossProduct>();
 				cp->children.push_back(std::move(left_child));
 				cp->children.push_back(std::move(child));
-				PropagateCrossProductCardinality(*cp);
 				left_child = std::move(cp);
 			}
 		}
@@ -395,15 +263,8 @@ QueryBinder::BindFromNode(::Node *pg_node)
 						}
 					}
 
-					BlockNumber leaf_pages = 0;
-					double leaf_tuples = 0.0;
-					double leaf_allvis = 0.0;
-					InvokePgKernelCall([&]() {
-						estimate_rel_size(leaf, nullptr, &leaf_pages, &leaf_tuples, &leaf_allvis);
-					});
-					const size_t est_rows = leaf_tuples > 0.0
-						? static_cast<size_t>(leaf_tuples)
-						: static_cast<size_t>(leaf_pages) * 100u;
+					const size_t est_rows = PgStatsProvider::EstimatePartitionLeafCardinality(
+						static_cast<uint32_t>(leaf_oid));
 					spec.estimated_cardinality = est_rows;
 					multi_rel_est_rows += est_rows;
 					multi_rel_leaves.push_back(std::move(spec));
@@ -469,7 +330,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 									int max_int_digits = 0;
 									int max_scale = yaap::core::kDefaultNumericScale;
 									bool needs_wide128 = false;
-									if (!InspectBareNumericRelAttrStats(
+									if (!PgStatsProvider::InspectBareNumericAttrStats(
 											rte->relid, attr->attnum, is_multi_rel,
 											found_parent_stats, max_int_digits, max_scale, needs_wide128))
 									{
@@ -484,7 +345,7 @@ QueryBinder::BindFromNode(::Node *pg_node)
 												leaf_spec.parent_to_leaf_attno[idx] > 0)
 											{
 												bool found_leaf = false;
-												if (!InspectBareNumericRelAttrStats(
+												if (!PgStatsProvider::InspectBareNumericAttrStats(
 														static_cast<Oid>(leaf_spec.relid),
 														leaf_spec.parent_to_leaf_attno[idx],
 														false,
@@ -518,13 +379,13 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			{
 				get->is_partitioned = true;
 				get->partitions = std::move(multi_rel_leaves);
-				get->estimated_cardinality = get->partitions.empty()
+				get->SetBaseCardinality(get->partitions.empty()
 					? 0
-					: std::max<size_t>(1, multi_rel_est_rows);
+					: std::max<size_t>(1, multi_rel_est_rows));
 			}
 			else
 			{
-				get->estimated_cardinality = EstimateBaseCardinality(rte);
+				get->SetBaseCardinality(EstimateBaseCardinality(rte));
 			}
 			if (rte->tablesample != nullptr)
 			{
@@ -573,14 +434,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 					});
 				}
 				get->tablesample = spec;
-				if (spec.sample_percent <= 0.0)
-					get->estimated_cardinality = 0;
-				else
-					get->estimated_cardinality = std::max<size_t>(
-						1,
-						static_cast<size_t>(std::llround(
-							static_cast<double>(get->estimated_cardinality) *
-							(spec.sample_percent / 100.0))));
 			}
 			RegisterOutputBindings(rtref->rtindex, rte, get.get());
 			return get;
@@ -660,7 +513,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 							info.logical_type = lt;
 							cte_ref->output_types.push_back(std::move(info));
 						}
-						cte_ref->estimated_cardinality = EstimateBaseCardinality(rte);
 						RegisterOutputBindings(rtref->rtindex, rte, cte_ref.get());
 						return cte_ref;
 					}
@@ -889,7 +741,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 			join_op->perform_delim = true;
 			join_op->is_lateral_join = true;
 			join_op->correlated_columns = std::move(corr);
-			join_op->estimated_cardinality = left_child->estimated_cardinality;
 			join_op->children.push_back(std::move(left_child));
 			join_op->children.push_back(std::move(right_child));
 			if (jexpr->quals != nullptr)
@@ -919,10 +770,6 @@ QueryBinder::BindFromNode(::Node *pg_node)
 		auto join_op = std::make_unique<yaap::LogicalComparisonJoin>(jt);
 		join_op->children.push_back(std::move(left_child));
 		join_op->children.push_back(std::move(right_child));
-		if (join_op->children[0]->estimated_cardinality != 0 &&
-			join_op->children[1]->estimated_cardinality != 0)
-			join_op->estimated_cardinality =
-				join_op->children[0]->estimated_cardinality * join_op->children[1]->estimated_cardinality;
 
 		if (jexpr->quals != nullptr)
 		{
@@ -1102,7 +949,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 			proj->expressions.push_back(std::move(expr));
 		}
 		proj->children.push_back(std::move(branch));
-		PropagateUnaryCardinality(*proj);
 		branch = std::move(proj);
 		branch_outs = CollectProducedOutputs(branch.get());
 		remap_pg_bindings(old_outs, branch_outs);
@@ -1141,7 +987,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 			}
 			join_op->children.push_back(std::move(left));
 			join_op->children.push_back(std::move(right));
-			join_op->estimated_cardinality = join_op->children[0]->estimated_cardinality;
 
 			auto distinct = std::make_unique<yaap::LogicalDistinct>();
 			for (size_t idx = 0; idx < col_count; ++idx)
@@ -1150,7 +995,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 					left_outputs[idx].binding, "setop_l", left_outputs[idx].name, common_types[idx]));
 			}
 			distinct->children.push_back(std::move(join_op));
-			PropagateUnaryCardinality(*distinct);
 			remap_pg_bindings(right_outputs, left_outputs);
 			return distinct;
 		}
@@ -1183,7 +1027,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				"count", std::move(count_star), false, LogicalType::Bigint()));
 			agg->aggregate_names.push_back("__setop_cnt");
 			agg->children.push_back(std::move(branch));
-			PropagateUnaryCardinality(*agg);
 			return agg;
 		};
 
@@ -1222,7 +1065,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 		}
 		join_op->children.push_back(std::move(agg_l));
 		join_op->children.push_back(std::move(agg_r));
-		join_op->estimated_cardinality = join_op->children[0]->estimated_cardinality;
 
 		auto pre_expand_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 		pre_expand_proj->expressions.reserve(col_count + 1);
@@ -1264,7 +1106,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 		pre_expand_proj->expressions.push_back(std::move(emit_cnt));
 		pre_expand_proj->output_names.push_back("__setop_repeat_cnt");
 		pre_expand_proj->children.push_back(std::move(join_op));
-		PropagateUnaryCardinality(*pre_expand_proj);
 
 		const yaap::TableIndex pre_expand_tbl = pre_expand_proj->table_index;
 		auto expand = std::make_unique<yaap::LogicalExpandRows>();
@@ -1272,7 +1113,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 			yaap::ColumnBinding{pre_expand_tbl, yaap::ProjectionIndex{col_count}},
 			"proj", "__setop_repeat_cnt", LogicalType::Bigint());
 		expand->children.push_back(std::move(pre_expand_proj));
-		PropagateUnaryCardinality(*expand);
 
 		auto out_proj = std::make_unique<yaap::LogicalProjection>(GenerateTableIndex());
 		out_proj->expressions.reserve(col_count);
@@ -1285,7 +1125,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 			out_proj->output_names.push_back(left_outputs[idx].name);
 		}
 		out_proj->children.push_back(std::move(expand));
-		PropagateUnaryCardinality(*out_proj);
 
 		auto out_proj_outs = CollectProducedOutputs(out_proj.get());
 		remap_pg_bindings(left_outputs, out_proj_outs);
@@ -1301,8 +1140,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 	setop->output_types = common_types;
 	setop->children.push_back(std::move(left));
 	setop->children.push_back(std::move(right));
-	setop->estimated_cardinality =
-		setop->children[0]->estimated_cardinality + setop->children[1]->estimated_cardinality;
 
 	auto setop_outs = CollectProducedOutputs(setop.get());
 	remap_pg_bindings(left_outputs, setop_outs);
@@ -1320,7 +1157,6 @@ QueryBinder::BindSetOperation(::Query *pg_query, ::Node *setop_node)
 				common_types[idx]));
 		}
 		distinct->children.push_back(std::move(setop));
-		PropagateUnaryCardinality(*distinct);
 		return distinct;
 	}
 	return setop;
@@ -1497,7 +1333,6 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 			proj->expressions.push_back(std::move(expr));
 		}
 		proj->children.push_back(std::move(branch));
-		term_binder.PropagateUnaryCardinality(*proj);
 		branch = std::move(proj);
 		branch_outs = CollectProducedOutputs(branch.get());
 	};
@@ -1539,7 +1374,6 @@ QueryBinder::BindRecursiveCte(::CommonTableExpr *cte)
 		rec_op->output_bindings.push_back(nr_outputs[idx].binding);
 		rec_op->recursive_output_bindings.push_back(rec_outputs[idx].binding);
 	}
-	rec_op->estimated_cardinality = std::max<size_t>(1, non_rec->estimated_cardinality * 4);
 	rec_op->children.push_back(std::move(non_rec));
 	rec_op->children.push_back(std::move(rec_plan));
 

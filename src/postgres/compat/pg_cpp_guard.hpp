@@ -12,7 +12,7 @@ extern "C" {
 #include "utils/syscache.h"
 }
 
-#include "expression/eval_batch.hpp"
+#include "eval/eval_batch.hpp"
 
 #include <cstdarg>
 #include <cstdio>

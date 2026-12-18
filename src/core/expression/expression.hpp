@@ -166,33 +166,49 @@ public:
 	uint64_t Hash() const override;
 };
 
+enum class ConstProvenance : uint8_t {
+	LITERAL = 0,
+	RUNTIME_DERIVED = 1,
+	NOT_NULL_DERIVED = 2,
+	RUNTIME_CONTRADICTION = 3,
+};
+
 class BoundConstantExpression : public Expression {
 public:
 	core::Value val;
-	bool runtime_derived = false;
-	bool from_not_null_test = false;
-	bool from_runtime_contradiction = false;
+	ConstProvenance provenance = ConstProvenance::LITERAL;
 
-	explicit BoundConstantExpression(core::Value value)
+	explicit BoundConstantExpression(core::Value value,
+									 ConstProvenance prov = ConstProvenance::LITERAL)
 		: Expression(ExpressionType::BOUND_CONSTANT, value.type()),
-		  val(std::move(value)) {}
+		  val(std::move(value)),
+		  provenance(prov) {}
 
 	BoundConstantExpression(std::string text,
 							bool is_null,
-							core::LogicalType logical_type = core::LogicalType::Invalid())
+							core::LogicalType logical_type = core::LogicalType::Invalid(),
+							ConstProvenance prov = ConstProvenance::LITERAL)
 		: Expression(ExpressionType::BOUND_CONSTANT, logical_type),
-		  val(core::Value::FromText(logical_type, std::move(text), is_null)) {}
+		  val(core::Value::FromText(logical_type, std::move(text), is_null)),
+		  provenance(prov) {}
 
 	bool IsNull() const noexcept { return val.IsNull(); }
 	const std::string &Text() const noexcept { return val.Text(); }
+	bool IsPlanTimeLiteral() const noexcept { return provenance == ConstProvenance::LITERAL; }
+	bool IsRuntimeDerived() const noexcept
+	{
+		return provenance == ConstProvenance::RUNTIME_DERIVED ||
+			   provenance == ConstProvenance::NOT_NULL_DERIVED;
+	}
+	bool IsFromNotNullTest() const noexcept { return provenance == ConstProvenance::NOT_NULL_DERIVED; }
+	bool IsFromRuntimeContradiction() const noexcept
+	{
+		return provenance == ConstProvenance::RUNTIME_CONTRADICTION;
+	}
 
 	std::unique_ptr<BoundConstantExpression> Clone() const
 	{
-		auto copy = std::make_unique<BoundConstantExpression>(val);
-		copy->runtime_derived = runtime_derived;
-		copy->from_not_null_test = from_not_null_test;
-		copy->from_runtime_contradiction = from_runtime_contradiction;
-		return copy;
+		return std::make_unique<BoundConstantExpression>(val, provenance);
 	}
 
 	std::unique_ptr<Expression> Copy() const override;
@@ -223,12 +239,18 @@ public:
 	uint64_t Hash() const override;
 };
 
+enum class ParamKind : uint8_t {
+	EXTERN = 0,
+	SUBLINK = 1,
+};
+
 class BoundParamExpression : public Expression {
 public:
 	uint32_t param_id = 0;
 	uint32_t type_tag = 0;
 	int32_t typmod = -1;
 	uint32_t collation_tag = 0;
+	ParamKind param_kind = ParamKind::EXTERN;
 	std::string name;
 
 	BoundParamExpression(uint32_t param_id,
@@ -236,13 +258,30 @@ public:
 						 int32_t typmod,
 						 uint32_t collation_tag,
 						 std::string name,
-						 core::LogicalType ret_type)
+						 core::LogicalType ret_type,
+						 ParamKind kind = ParamKind::EXTERN)
 		: Expression(ExpressionType::BOUND_PARAM, ret_type),
 		  param_id(param_id),
 		  type_tag(type_tag),
 		  typmod(typmod),
 		  collation_tag(collation_tag),
+		  param_kind(kind),
 		  name(std::move(name)) {}
+
+	static std::unique_ptr<BoundParamExpression> MakeSublink(uint32_t param_id,
+															 uint32_t type_tag,
+															 int32_t typmod,
+															 uint32_t collation_tag,
+															 core::LogicalType ret_type)
+	{
+		return std::make_unique<BoundParamExpression>(
+			param_id, type_tag, typmod, collation_tag,
+			"$sublink" + std::to_string(param_id),
+			ret_type, ParamKind::SUBLINK);
+	}
+
+	bool IsExtern() const noexcept { return param_kind == ParamKind::EXTERN; }
+	bool IsSublink() const noexcept { return param_kind == ParamKind::SUBLINK; }
 
 	std::unique_ptr<Expression> Copy() const override;
 	bool Equals(const Expression &other) const override;
@@ -751,6 +790,7 @@ IsLimitRuntimeParamExpr(const yaap::Expression *expr) noexcept
 	const auto *inner = UnwrapLimitCoercionExpr(expr);
 	return inner != nullptr &&
 		   inner->type == yaap::ExpressionType::BOUND_PARAM &&
+		   static_cast<const yaap::BoundParamExpression &>(*inner).IsExtern() &&
 		   inner->return_type.IsIntegral();
 }
 

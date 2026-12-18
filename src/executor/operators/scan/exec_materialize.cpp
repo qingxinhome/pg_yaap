@@ -9,15 +9,16 @@ extern "C" {
 #include <algorithm>
 #include <cstddef>
 
-#include "buffer_manager/yaap_segmented_tdc.hpp"
+#include "buffer_manager/yaap_segment_lifecycle.hpp"
 #include "buffer_manager/yaap_shared_segment_arena.hpp"
-#include "buffer_manager/yaap_spill_store.hpp"
-#include "runtime/cancel.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_ops.hpp"
+#include "row_store/yaap_segmented_tdc.hpp"
+#include "runtime/cancel.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/execution_slots.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/pipeline_spec.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -76,39 +77,18 @@ static void
 SpillMaterializeSegments(ExecCtx &ctx, dsa_pointer arena_dp,
                          dsa_pointer first_desc_dp, bool force)
 {
-	if (ctx.control == nullptr || !DsaPointerIsValid(arena_dp) || !DsaPointerIsValid(first_desc_dp))
+	if (ctx.control == nullptr)
 		return;
-	auto *budget = ResolveBufferState(ctx);
-	if (budget == nullptr || (!force && !buffer::YaapBufferOverSoftLimit(budget)))
-		return;
-	buffer::YaapSpillStore spill(ctx.mcxt);
-	bool spill_attached = false;
-	for (dsa_pointer dp = first_desc_dp; DsaPointerIsValid(dp);)
-	{
-		auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(dsa_get_address(ctx.dsa, dp));
-		if (segment == nullptr)
-			break;
-		const dsa_pointer next_dp = segment->chain_next_dp;
-		if (pg_atomic_read_u32(&segment->state) ==
-			static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
-		{
-			const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
-			buffer::YaapSpillExtent extent{};
-			buffer::YaapSpillStore *spill_ptr = nullptr;
-			if (segment->spill_extent.file_name[0] == '\0')
-			{
-				if (!spill_attached)
-				{
-					spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
-					spill_attached = true;
-				}
-				spill_ptr = &spill;
-			}
-			if (!buffer::YaapSharedSegmentSpill(ctx.dsa, budget, handle, arena_dp, spill_ptr, &extent))
-				break;
-		}
-		dp = next_dp;
-	}
+	(void) buffer::YaapSegmentSpillPublishedChain(
+		ctx.dsa,
+		ResolveBufferState(ctx),
+		arena_dp,
+		first_desc_dp,
+		&ctx.control->spill_fileset,
+		ctx.mcxt,
+		"materialize",
+		force,
+		/*stop_when_under_soft_limit=*/false);
 }
 
 static void
@@ -118,111 +98,74 @@ AcquireMaterializeSegmentRead(ExecCtx &ctx, dsa_pointer arena_dp,
                               buffer::YaapSharedSegmentReadLease *lease)
 {
 	if (segment == nullptr || lease == nullptr || !DsaPointerIsValid(arena_dp))
-		ereport(ERROR, (errmsg("pg_yaap: materialize segment descriptor missing")));
-	const buffer::YaapSegmentHandle handle{segment->arena_id, segment->segment_id, segment->generation};
+		YAAP_ERROR("pg_yaap: materialize segment descriptor missing");
+	const buffer::YaapSegmentHandle handle{
+		segment->arena_id, segment->segment_id, segment->generation};
 	auto *budget = ResolveBufferState(ctx);
-	for (uint32_t attempt = 0; attempt < 20000; ++attempt)
-	{
-		if (buffer::YaapSharedSegmentAcquireRead(ctx.dsa, arena_dp, handle, lease))
-			return;
-		const uint32_t state = pg_atomic_read_u32(&segment->state);
-		if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLED))
-		{
-			if (ctx.control == nullptr)
-				ereport(ERROR, (errmsg("pg_yaap: materialize spill control missing")));
-			buffer::YaapSpillStore spill(ctx.mcxt);
-			spill.AttachSharedFileSet(&ctx.control->spill_fileset, segment->spill_extent.file_name);
-			if (buffer::YaapSharedSegmentReload(ctx.dsa, budget, handle,
-				arena_dp, &spill, segment->spill_extent, lease))
-				return;
-			if (budget != nullptr && ctx.control != nullptr)
+	const dsa_pointer large_arena_dp = ctx.control != nullptr
+		? ctx.control->large_shared_segment_arena_root
+		: InvalidDsaPointer;
+	const dsa_pointer std_arena_dp = ctx.control != nullptr
+		? ctx.control->shared_segment_arena_root
+		: InvalidDsaPointer;
+	SharedFileSet *spill_fs = ctx.control != nullptr
+		? &ctx.control->spill_fileset
+		: nullptr;
+
+	buffer::YaapSegmentAcquireReadOrReload(
+		ctx.dsa,
+		budget,
+		arena_dp,
+		large_arena_dp,
+		std_arena_dp,
+		spill_fs,
+		ctx.mcxt,
+		segment,
+		handle,
+		lease,
+		[&]() {
+			yaap::postgres::InvokePgKernelCall([]() { CHECK_FOR_INTERRUPTS(); });
+			ctx.PollLeaderWork();
+			pg_usleep(100L);
+		},
+		"materialize segment",
+		20000u,
+		[&]() -> bool {
+			if (!DsaPointerIsValid(chains_head_dp) || spill_fs == nullptr)
+				return false;
+			for (dsa_pointer cdp = chains_head_dp; DsaPointerIsValid(cdp);)
 			{
-				bool freed = false;
-				if (DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
-					buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, budget,
-						ctx.control->shared_segment_arena_root) > 0)
-					freed = true;
-				if (DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
-					buffer::YaapSharedSegmentArenaReleaseFreePayloads(ctx.dsa, budget,
-						ctx.control->large_shared_segment_arena_root) > 0)
-					freed = true;
-				if (!freed && DsaPointerIsValid(chains_head_dp))
+				auto *chain = static_cast<MaterializeChain *>(dsa_get_address(ctx.dsa, cdp));
+				if (chain == nullptr)
+					break;
+				const dsa_pointer next_chain = chain->next;
+				const auto *cdesc = DsaPointerIsValid(chain->data_desc)
+					? buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, chain->data_desc)
+					: nullptr;
+				if (cdesc != nullptr && DsaPointerIsValid(cdesc->arena_dp))
 				{
-					for (dsa_pointer cdp = chains_head_dp; DsaPointerIsValid(cdp);)
+					for (dsa_pointer sdp = cdesc->first_desc_dp; DsaPointerIsValid(sdp);)
 					{
-						auto *chain = static_cast<MaterializeChain *>(dsa_get_address(ctx.dsa, cdp));
-						if (chain == nullptr)
+						auto *other = static_cast<buffer::YaapSharedSegmentDesc *>(
+							dsa_get_address(ctx.dsa, sdp));
+						if (other == nullptr)
 							break;
-						const dsa_pointer next_chain = chain->next;
-						const auto *cdesc = DsaPointerIsValid(chain->data_desc)
-							? buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, chain->data_desc)
-							: nullptr;
-						if (cdesc != nullptr && DsaPointerIsValid(cdesc->arena_dp))
+						const dsa_pointer next_seg = other->chain_next_dp;
+						if (other != segment &&
+						    pg_atomic_read_u32(&other->readers) == 0 &&
+						    buffer::YaapSegmentSpillSingleIfPublished(
+								ctx.dsa, budget, cdesc->arena_dp, other,
+								spill_fs, ctx.mcxt, "materialize"))
 						{
-							for (dsa_pointer sdp = cdesc->first_desc_dp; DsaPointerIsValid(sdp);)
-							{
-								auto *other = static_cast<buffer::YaapSharedSegmentDesc *>(
-									dsa_get_address(ctx.dsa, sdp));
-								if (other == nullptr)
-									break;
-								const dsa_pointer next_seg = other->chain_next_dp;
-								if (other != segment &&
-									pg_atomic_read_u32(&other->state) ==
-										static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
-									pg_atomic_read_u32(&other->readers) == 0)
-								{
-									buffer::YaapSpillStore evict_spill(ctx.mcxt);
-									evict_spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
-									const buffer::YaapSegmentHandle oh{
-										other->arena_id, other->segment_id, other->generation};
-									buffer::YaapSpillExtent ext{};
-									if (buffer::YaapSharedSegmentSpill(ctx.dsa, budget, oh,
-										cdesc->arena_dp, &evict_spill, &ext))
-									{
-										freed = true;
-										break;
-									}
-								}
-								sdp = next_seg;
-							}
+							return true;
 						}
-						if (freed)
-							break;
-						cdp = next_chain;
+						sdp = next_seg;
 					}
 				}
-				if (!freed && DsaPointerIsValid(ctx.control->large_shared_segment_arena_root) &&
-					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->large_shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
-					freed = true;
-				if (!freed && DsaPointerIsValid(ctx.control->shared_segment_arena_root) &&
-					buffer::YaapSharedSegmentArenaEvictPublished(ctx.dsa, budget,
-						ctx.control->shared_segment_arena_root,
-						&ctx.control->spill_fileset, ctx.mcxt, segment->capacity, handle) > 0)
-					freed = true;
-				if (freed)
-					continue;
+				cdp = next_chain;
 			}
-		}
-		else if (state == static_cast<uint32_t>(buffer::YaapSharedSegmentState::WRITABLE_LOCAL))
-		{
-			buffer::YaapSharedSegmentSeal(segment);
-			buffer::YaapSharedSegmentPublish(segment);
-			continue;
-		}
-		else if (state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED) &&
-		         state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::CONSUMING) &&
-		         state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::RELOADING) &&
-		         state != static_cast<uint32_t>(buffer::YaapSharedSegmentState::SPILLING))
-		{
-			ereport(ERROR, (errmsg("pg_yaap: materialize segment in unexpected state %u", state)));
-		}
-		CHECK_FOR_INTERRUPTS();
-		ctx.PollLeaderWork();
-		pg_usleep(100L);
-	}
-	ereport(ERROR, (errmsg("pg_yaap: materialize segment read lease failed")));
+			return false;
+		});
 }
 
 }  /* namespace */
@@ -269,20 +212,16 @@ RetireMaterializeShared(ExecCtx &ctx, dsa_pointer payload_dp)
 			const auto *desc = buffer::YaapSegmentedTdcResolveDesc(ctx.dsa, node->data_desc);
 			if (desc != nullptr && DsaPointerIsValid(desc->arena_dp))
 			{
-				for (dsa_pointer seg_dp = desc->first_desc_dp; DsaPointerIsValid(seg_dp);)
-				{
-					auto *segment = static_cast<buffer::YaapSharedSegmentDesc *>(
-						dsa_get_address(ctx.dsa, seg_dp));
-					const dsa_pointer next_seg = segment->chain_next_dp;
-					const buffer::YaapSegmentHandle handle{
-						segment->arena_id, segment->segment_id, segment->generation};
-					(void) buffer::YaapSharedSegmentRetire(ctx.dsa, budget, desc->arena_dp, handle);
-					seg_dp = next_seg;
-				}
+				buffer::YaapSegmentRetireChain(
+					ctx.dsa, budget, desc->arena_dp, desc->first_desc_dp);
 			}
-			dsa_free(ctx.dsa, node->data_desc);
+			yaap::postgres::InvokePgKernelCall([&]() {
+				dsa_free(ctx.dsa, node->data_desc);
+			});
 		}
-		dsa_free(ctx.dsa, node_dp);
+		yaap::postgres::InvokePgKernelCall([&]() {
+			dsa_free(ctx.dsa, node_dp);
+		});
 		node_dp = next_node;
 	}
 }
@@ -361,7 +300,7 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 	if (!local.initialized)
 	{
 		if (!ctx.control || !DsaPointerIsValid(ctx.control->shared_segment_arena_root))
-			elog(ERROR, "pg_yaap: materialize requires shared segment arena");
+			YAAP_ERROR("pg_yaap: materialize requires shared segment arena");
 		shared->arena_dp = ctx.control->shared_segment_arena_root;
 		const auto *arena = buffer::YaapSharedSegmentArenaResolve(
 			ctx.dsa, ctx.control->shared_segment_arena_root);
@@ -391,7 +330,7 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 				heap_cap = static_cast<uint32_t>(arena->segment_size - fixed);
 		}
 		buffer::YaapSegmentedTdcInit(&local.writer, ctx.control->shared_segment_arena_root,
-			layout_dp, ExecutionTaskSlot(ctx), row_layout->row_width,
+			layout_dp, ExecutionPartialSlot(ctx), row_layout->row_width,
 			rows, heap_cap, 0, "materialize");
 		local.initialized = true;
 	}
@@ -421,8 +360,11 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 		buffer::YaapSegmentedRowHandle handle;
 		TupleDataCollection *store = nullptr;
 		uint8_t *row = nullptr;
-		if (!buffer::YaapSegmentedTdcAppendWithHeap(
-			ctx.dsa, budget, &local.writer, heap, &handle, &store, &row))
+		const bool appended = yaap::postgres::InvokePgKernelCall([&]() {
+			return buffer::YaapSegmentedTdcAppendWithHeap(
+				ctx.dsa, budget, &local.writer, heap, &handle, &store, &row);
+		});
+		if (!appended)
 		{
 			buffer::YaapSegmentedTdcSealPublish(ctx.dsa, &local.writer);
 			auto *first_seg = local.writer.first.IsValid()
@@ -430,9 +372,12 @@ ExecMaterialize::SinkChunk(ExecCtx &ctx, PipelineChunk &in, OperatorSinkInput &i
 				: nullptr;
 			if (first_seg != nullptr)
 				SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, true);
-			if (!buffer::YaapSegmentedTdcAppendWithHeap(
-				ctx.dsa, budget, &local.writer, heap, &handle, &store, &row))
-				elog(ERROR, "pg_yaap: materialize memory budget exhausted");
+			const bool retried = yaap::postgres::InvokePgKernelCall([&]() {
+				return buffer::YaapSegmentedTdcAppendWithHeap(
+					ctx.dsa, budget, &local.writer, heap, &handle, &store, &row);
+			});
+			if (!retried)
+				YAAP_ERROR("pg_yaap: materialize memory budget exhausted");
 		}
 		Scatter(row_layout, store, row, in, i);
 	}
@@ -444,7 +389,7 @@ SinkCombineResultType
 ExecMaterialize::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 {
 	if (input.local_state == nullptr)
-		elog(ERROR, "pg_yaap: materialize RUN-local publication has no writer state");
+		YAAP_ERROR("pg_yaap: materialize RUN-local publication has no writer state");
 	auto &local = static_cast<MaterializeLocalSink &>(*input.local_state);
 	auto *shared = static_cast<MaterializeShared *>(dsa_get_address(ctx.dsa, payload_dp));
 	if (local.initialized)
@@ -455,9 +400,13 @@ ExecMaterialize::FinishLocalSink(ExecCtx &ctx, OperatorSinkCombineInput &input)
 			: nullptr;
 		if (first_seg != nullptr)
 			SpillMaterializeSegments(ctx, local.writer.arena_dp, first_seg->self_dp, false);
-		const dsa_pointer node_dp = dsa_allocate0(ctx.dsa, sizeof(MaterializeChain));
+		const dsa_pointer node_dp = yaap::postgres::InvokePgKernelCall([&]() {
+			return dsa_allocate0(ctx.dsa, sizeof(MaterializeChain));
+		});
 		auto *node = static_cast<MaterializeChain *>(dsa_get_address(ctx.dsa, node_dp));
-		node->data_desc = buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, local.writer);
+		node->data_desc = yaap::postgres::InvokePgKernelCall([&]() {
+			return buffer::YaapSegmentedTdcPublishDesc(ctx.dsa, local.writer);
+		});
 		uint64_t head = pg_atomic_read_u64(&shared->chains_head);
 		do
 		{
@@ -556,25 +505,12 @@ ExecMaterialize::GetData(ExecCtx &ctx, PipelineChunk &out, OperatorSourceInput &
 			const dsa_pointer next_dp = segment->chain_next_dp;
 			local.CloseLease();
 			auto *budget = ResolveBufferState(ctx);
-			if (budget != nullptr && buffer::YaapBufferOverSoftLimit(budget) &&
-				pg_atomic_read_u32(&segment->state) ==
-				static_cast<uint32_t>(buffer::YaapSharedSegmentState::PUBLISHED))
+			if (budget != nullptr && ctx.control != nullptr &&
+			    buffer::YaapBufferOverSoftLimit(budget))
 			{
-				const buffer::YaapSegmentHandle handle{
-					segment->arena_id, segment->segment_id, segment->generation};
-				buffer::YaapSpillExtent extent{};
-				if (segment->spill_extent.file_name[0] != '\0')
-				{
-					(void) buffer::YaapSharedSegmentSpill(
-						ctx.dsa, budget, handle, local.arena_dp, nullptr, &extent);
-				}
-				else
-				{
-					buffer::YaapSpillStore spill(ctx.mcxt);
-					spill.AttachSharedFileSet(&ctx.control->spill_fileset, nullptr);
-					(void) buffer::YaapSharedSegmentSpill(
-						ctx.dsa, budget, handle, local.arena_dp, &spill, &extent);
-				}
+				(void) buffer::YaapSegmentSpillSingleIfPublished(
+					ctx.dsa, budget, local.arena_dp, segment,
+					&ctx.control->spill_fileset, ctx.mcxt, "materialize");
 			}
 			local.current_desc_dp = next_dp;
 			if (!DsaPointerIsValid(next_dp))

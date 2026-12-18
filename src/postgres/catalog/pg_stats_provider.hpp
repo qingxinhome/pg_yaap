@@ -2,13 +2,43 @@
 
 #include "optimizer/stats_provider.hpp"
 
+#include <cstddef>
+#include <cstdint>
+
 namespace yaap::postgres {
 
 class PgStatsProvider final : public yaap::StatsProvider {
 public:
 	static const PgStatsProvider &Instance() noexcept;
 
-	bool PopulateGetStats(const yaap::LogicalGet &get, yaap::RelationStats &out_stats) const override;
+	static size_t EstimateBaseRelationCardinality(
+		uint32_t relid,
+		size_t fallback = 0);
+
+	static size_t EstimatePartitionLeafCardinality(uint32_t relid);
+
+	static bool RelAttrBigintExceedsCap(
+		uint32_t relid,
+		int16_t attnum,
+		bool inh,
+		int64_t cap,
+		bool &out_found_stats);
+
+	static bool UnanalyzedRelAttrBigintExceedsCap(
+		uint32_t relid,
+		int16_t attnum,
+		int64_t cap);
+
+	static bool InspectBareNumericAttrStats(
+		uint32_t relid,
+		int16_t attnum,
+		bool inh,
+		bool &out_found_tuple,
+		int &io_max_int_digits,
+		int &io_max_scale,
+		bool &io_needs_wide128);
+
+	bool PopulateGetStats(const yaap::LogicalGet &get, yaap::BaseRelationStats &out_stats) const override;
 
 	double EstimateComparisonSelectivity(
 		const yaap::ColumnStats &column,
@@ -18,12 +48,6 @@ public:
 	double EstimateCombinedSelectivity(
 		const yaap::ColumnStats &column,
 		const std::vector<yaap::ColumnFilterConstraint> &constraints) const override;
-
-	bool SelectTableAccessPath(
-		const yaap::TableAccessPathRequest &request,
-		yaap::TableAccessPath &out_path) const override;
 };
-
-void RegisterPgStatsProvider();
 
 }  // namespace yaap::postgres

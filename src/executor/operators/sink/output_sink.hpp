@@ -11,8 +11,10 @@ extern "C" {
 #include "utils/snapshot.h"
 }
 
-#include "runtime/pipeline_descriptor.hpp"
+#include "operators/sink/output_ring.hpp"
 #include "runtime/exec_operator.hpp"
+#include "runtime/leader_output_session.hpp"
+#include "runtime/pipeline_descriptor.hpp"
 #include "row_store/tuple_data_collection.hpp"
 #include "row_store/tuple_data_layout.hpp"
 
@@ -25,7 +27,6 @@ namespace pipeline {
 
 class DsmTaskQueue;
 struct OpDescriptor;
-struct OutputSharedPayload;
 struct PipelineSharedControl;
 struct SchemaDescriptor;
 
@@ -37,10 +38,10 @@ struct SchemaDescriptor;
  *   slots incrementally during execution and after worker shutdown, and runs
  *   DestReceiver::rShutdown after ExitParallelMode() on normal completion only.
  */
-class LeaderOutputSession {
+class LeaderOutputSession final : public AbstractLeaderOutputSession {
 public:
 	LeaderOutputSession() = default;
-	~LeaderOutputSession();
+	~LeaderOutputSession() override;
 
 	LeaderOutputSession(const LeaderOutputSession &) = delete;
 	LeaderOutputSession &operator=(const LeaderOutputSession &) = delete;
@@ -54,29 +55,17 @@ public:
 	          const SchemaDescriptor *input_schema,
 	          const TupleDataLayout *layout,
 	          dsa_pointer layout_dp,
-	          dsa_pointer shared_payload_dp);
+	          dsa_pointer shared_payload_dp) override;
 
-	/* Invoke DestReceiver::rStartup before EnterParallelMode(). */
-	void Startup();
-
-	/* Update whether worker ring buffers are needed after parallel launch. */
-	void SetRingNeeded(bool ring_needed);
-
-	/* Zero-copy fast path when Leader executes OutputSink::SinkChunk. */
+	void Startup() override;
+	void SetRingNeeded(bool ring_needed) override;
 	bool EmitChunkDirect(PipelineChunk &in);
-
-	/* Drain any ready ring slots published by background workers. Returns false
-	 * when DestReceiver::receiveSlot requests early termination. */
-	bool DrainReadyRingSlots();
-
-	/* Invoke DestReceiver::rShutdown after ExitParallelMode() on success. */
-	void Shutdown();
-
-	/* Release local contexts/slots on error unwind without rShutdown. */
-	void CleanupOnError();
+	bool DrainReadyRingSlots() override;
+	void Shutdown() override;
+	void CleanupOnError() override;
 
 	bool receiver_done() const { return receiver_done_; }
-	bool started() const { return started_; }
+	bool started() const override { return started_; }
 
 private:
 	void SignalReceiverDoneLocked();
@@ -86,47 +75,31 @@ private:
 	bool DrainReadyRingSlotsInternal();
 	void ReleaseSlotAndRowContext();
 
-	ExecCtx                         ctx_{};
-	QueryDesc                      *query_desc_ = nullptr;
-	DestReceiver                   *dest_ = nullptr;
-	TupleDesc                       tupdesc_ = nullptr;
-	int                             operation_ = 0;
-	Snapshot                        snapshot_ = nullptr;
-	PipelineSharedControl          *control_ = nullptr;
-	DsmTaskQueue                   *queue_ = nullptr;
-	uint32_t                        output_meta_pipeline_id_ = 0;
-	dsa_pointer                     layout_dp_ = InvalidDsaPointer;
-	dsa_pointer                     shared_payload_dp_ = InvalidDsaPointer;
-	const SchemaDescriptor         *schema_ = nullptr;
-	const TupleDataLayout          *layout_ = nullptr;
-	OutputSharedPayload            *shared_payload_ = nullptr;
+	ExecCtx                            ctx_{};
+	QueryDesc                         *query_desc_ = nullptr;
+	DestReceiver                      *dest_ = nullptr;
+	TupleDesc                          tupdesc_ = nullptr;
+	int                                operation_ = 0;
+	Snapshot                           snapshot_ = nullptr;
+	PipelineSharedControl             *control_ = nullptr;
+	DsmTaskQueue                      *queue_ = nullptr;
+	uint32_t                           output_meta_pipeline_id_ = 0;
+	dsa_pointer                        layout_dp_ = InvalidDsaPointer;
+	dsa_pointer                        shared_payload_dp_ = InvalidDsaPointer;
+	const SchemaDescriptor            *schema_ = nullptr;
+	const TupleDataLayout             *layout_ = nullptr;
+	OutputSharedPayload               *shared_payload_ = nullptr;
 	yaap::postgres::PgColumnCodecSpec *out_specs_ = nullptr;
-	int16_t                        *out_scales_ = nullptr;
-	uint16_t                        emit_natts_ = 0;
-	TupleTableSlot                 *slot_ = nullptr;
-	MemoryContext                   receiver_mcxt_ = nullptr;
-	MemoryContext                   row_context_ = nullptr;
-	bool                            initialized_ = false;
-	bool                            started_ = false;
-	bool                            finished_ = false;
-	bool                            cleaned_up_ = false;
-	bool                            receiver_done_ = false;
-};
-
-class OutputGlobalState final : public GlobalSinkState {
-public:
-	const SchemaDescriptor *input_schema = nullptr;
-	const TupleDataLayout  *layout = nullptr;
-	dsa_pointer             layout_dp = InvalidDsaPointer;
-	OutputSharedPayload    *shared_payload = nullptr;
-	dsa_pointer             shared_payload_dp = InvalidDsaPointer;
-};
-
-class OutputLocalState final : public LocalSinkState {
-public:
-	uint32_t             leased_slot = UINT32_MAX;
-	TupleDataCollection *leased_tdc = nullptr;
-	bool                 leased_oversized = false;
+	int16_t                           *out_scales_ = nullptr;
+	uint16_t                           emit_natts_ = 0;
+	TupleTableSlot                    *slot_ = nullptr;
+	MemoryContext                      receiver_mcxt_ = nullptr;
+	MemoryContext                      row_context_ = nullptr;
+	bool                               initialized_ = false;
+	bool                               started_ = false;
+	bool                               finished_ = false;
+	bool                               cleaned_up_ = false;
+	bool                               receiver_done_ = false;
 };
 
 class OutputSink final : public ExecOperator {
@@ -151,9 +124,9 @@ public:
 	dsa_pointer             layout_dp() const { return layout_dp_; }
 	dsa_pointer             shared_payload_dp() const { return shared_payload_dp_; }
 
-	void BindLeaderOutputSession(LeaderOutputSession *session) override
+	void BindLeaderOutputSession(AbstractLeaderOutputSession *session) override
 	{
-		leader_session_ = session;
+		leader_session_ = static_cast<LeaderOutputSession *>(session);
 	}
 
 	void InitializeSharedSinkState(ExecCtx &ctx) override;

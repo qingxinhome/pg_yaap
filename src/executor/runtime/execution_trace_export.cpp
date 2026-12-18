@@ -1,12 +1,11 @@
 #include "runtime/execution_trace.hpp"
 
 extern "C" {
-#include "catalog/pg_authid_d.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
-#include "utils/acl.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
+#include "postgres/compat/pg_server_priv.h"
 }
 
 #include "postgres/compat/pg_yaap_guc.h"
@@ -20,12 +19,13 @@ extern "C" {
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <vector>
 
+#include "common/memory.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "runtime/dsm_control.hpp"
 #include "runtime/dsm_task_queue.hpp"
-#include "runtime/pipeline_descriptor.hpp"
+#include "runtime/plan/compiled_plan_header.hpp"
+#include "runtime/plan_publication.hpp"
 
 namespace pg_yaap {
 namespace pipeline {
@@ -435,11 +435,11 @@ static void
 AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
                            uint64_t count,
                            ProcessProfileStats &proc_stats,
-                           std::vector<PipelineProfileStats> &pipeline_stats)
+                           PgVector<PipelineProfileStats> &pipeline_stats)
 {
-	std::vector<uint64_t> task_indices;
-	std::vector<uint64_t> emit_indices;
-	std::vector<WaitInterval> all_waits;
+	PgVector<uint64_t> task_indices;
+	PgVector<uint64_t> emit_indices;
+	PgVector<WaitInterval> all_waits;
 
 	for (uint64_t i = 0; i < count; ++i)
 	{
@@ -531,8 +531,8 @@ AttributeSlotTasksAndWaits(const YaapTraceEvent *events,
 		          return a.event_idx > b.event_idx;
 	          });
 
-	std::vector<WaitInterval> task_waits;
-	std::vector<size_t> parent_stack;
+	PgVector<WaitInterval> task_waits;
+	PgVector<size_t> parent_stack;
 
 	for (uint64_t idx : task_indices)
 	{
@@ -888,16 +888,16 @@ YaapTraceWriteChromeJsonToFd(PipelineSharedControl *control,
 
 	const uint32_t num_pipelines = control->num_pipelines > 0
 		? static_cast<uint32_t>(control->num_pipelines) : 0u;
-	std::vector<PipelineProfileStats> pipeline_stats(num_pipelines);
+	PgVector<PipelineProfileStats> pipeline_stats(num_pipelines);
 	for (uint32_t p = 0; p < num_pipelines; ++p)
 		pipeline_stats[p].pipeline_id = p;
 
-	std::vector<ProcessProfileStats> proc_stats(shared->num_slots);
+	PgVector<ProcessProfileStats> proc_stats(shared->num_slots);
 
 	uint64_t total_events = 0;
 	uint64_t dropped_events = 0;
 	uint32_t abnormal_processes = 0;
-	std::vector<int32_t> abnormal_pids;
+	PgVector<int32_t> abnormal_pids;
 	bool cpu_time_available = false;
 
 	for (uint32_t slot = 0; slot < shared->num_slots; ++slot)
@@ -1228,8 +1228,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 			elog(NOTICE,
 			     "pg_yaap[trace] trace collected but not written: set pg_yaap.trace_output_dir to an absolute directory");
 		}
-		else if (!superuser() &&
-		         !has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES))
+		else if (!pg_yaap_compat_can_write_server_files())
 		{
 			elog(WARNING,
 			     "pg_yaap[trace] trace file export requires superuser or pg_write_server_files");

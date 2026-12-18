@@ -1,6 +1,6 @@
 #pragma once
 
-#include "expression/eval_batch.hpp"
+#include "eval/eval_batch.hpp"
 #include "functions/function_signature.hpp"
 
 #include <cstdint>

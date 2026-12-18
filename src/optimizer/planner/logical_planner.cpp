@@ -1,18 +1,116 @@
-#include "logical_planner.hpp"
+#include "optimizer/planner/logical_planner.hpp"
 
 #include "optimizer/logical_operator.hpp"
-#include "optimizer/stats_provider.hpp"
-#include "planner_normalizer.hpp"
+#include "optimizer/planner/decorrelation/decorrelate_dependent_join.hpp"
+#include "optimizer/planner/lowering/delim_join_cleanup.hpp"
+#include "optimizer/planner/lowering/dependent_join_preparation.hpp"
+#include "optimizer/rewrite/binding_remapper.hpp"
+#include "optimizer/rewrite/column_pruning_rewriter.hpp"
+#include "optimizer/rewrite/constant_null_folding.hpp"
+#include "optimizer/rewrite/constant_propagation.hpp"
+#include "optimizer/rewrite/mark_join_normalization.hpp"
+#include "optimizer/statistics/cardinality_estimator.hpp"
+
+#include <cstddef>
+#include <map>
+#include <set>
+#include <utility>
 
 namespace yaap {
+
+namespace {
+
+constexpr size_t MAX_PLANNER_NORMALIZATION_ROUNDS = 8;
+constexpr size_t MAX_SUBQUERY_CLEANUP_ITERATIONS = 8;
+
+}  // namespace
+
+void
+LogicalPlanner::RunPass(PlannerPass pass,
+						std::unique_ptr<LogicalOperator> &plan,
+						bool &changed)
+{
+	if (!plan) {
+		return;
+	}
+
+	switch (pass) {
+		case PlannerPass::DECORRELATE_DEPENDENT_JOIN: {
+			DecorrelateDependentJoin decorrelate_dependent_join(stats_provider_);
+			plan = decorrelate_dependent_join.Optimize(std::move(plan), &changed);
+			return;
+		}
+		case PlannerPass::EXISTS_STYLE_MARK_CLEANUP:
+			plan = NormalizeExistsStyleMarkJoins(std::move(plan), &changed);
+			return;
+		case PlannerPass::REDUNDANT_DELIM_CLEANUP:
+			plan = CleanupRedundantDelimJoins(std::move(plan), &changed);
+			return;
+	}
+}
+
+void
+LogicalPlanner::RunSubqueryCleanupLoop(std::unique_ptr<LogicalOperator> &plan,
+									   bool &changed)
+{
+	for (size_t iteration = 0; iteration < MAX_SUBQUERY_CLEANUP_ITERATIONS; ++iteration) {
+		bool iteration_changed = false;
+		RunPass(PlannerPass::EXISTS_STYLE_MARK_CLEANUP, plan, iteration_changed);
+		RunPass(PlannerPass::REDUNDANT_DELIM_CLEANUP, plan, iteration_changed);
+		if (!iteration_changed) {
+			return;
+		}
+		changed = true;
+	}
+}
 
 std::unique_ptr<LogicalOperator>
 LogicalPlanner::Normalize(std::unique_ptr<LogicalOperator> plan)
 {
-	if (!plan)
+	if (!plan) {
 		return nullptr;
-	PlannerNormalizer normalizer(stats_provider_);
-	return normalizer.Normalize(std::move(plan));
+	}
+
+	/*
+	 * Prune dead subquery outputs up front before constant-NULL folding collapses
+	 * live CASE/boolean expressions that reference scalar subqueries.
+	 */
+	plan = PruneUnusedColumnsInPlan(std::move(plan), /*allow_unsafe_single_prune=*/true);
+
+	CardinalityEstimator cardinality_estimator(stats_provider_);
+	for (size_t iteration = 0; iteration < MAX_PLANNER_NORMALIZATION_ROUNDS; ++iteration) {
+		bool iteration_changed = false;
+		(void) PropagateNonNullableProjectionConstants(plan.get(), iteration_changed);
+		FoldConstantNullExpressionsInPlan(plan.get());
+		PruneConstantOrderKeysInPlan(plan);
+		RunPass(PlannerPass::EXISTS_STYLE_MARK_CLEANUP, plan, iteration_changed);
+		plan = PruneUnusedColumnsInPlan(std::move(plan));
+		cardinality_estimator.Estimate(*plan);
+
+		std::map<BindingKey, ColumnBinding> lifted_replacements;
+		const std::set<size_t> empty_outer_tables;
+		bool prep_changed = false;
+		PrepareDependentJoinsForDecorrelation(
+			plan, empty_outer_tables, lifted_replacements, prep_changed);
+		if (prep_changed) {
+			iteration_changed = true;
+		}
+		if (!lifted_replacements.empty()) {
+			RemapPlanColumnBindings(plan.get(), lifted_replacements);
+		}
+		if (prep_changed || !lifted_replacements.empty()) {
+			plan = PruneUnusedColumnsInPlan(std::move(plan));
+			cardinality_estimator.Estimate(*plan);
+		}
+
+		RunPass(PlannerPass::DECORRELATE_DEPENDENT_JOIN, plan, iteration_changed);
+		RunSubqueryCleanupLoop(plan, iteration_changed);
+		if (!iteration_changed) {
+			break;
+		}
+	}
+	plan = PruneUnusedColumnsInPlan(std::move(plan));
+	return plan;
 }
 
 }  // namespace yaap

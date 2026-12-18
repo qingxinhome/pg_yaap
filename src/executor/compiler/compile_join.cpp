@@ -1574,14 +1574,17 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 }
 
 static bool
+IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept
+{
+	return op.type == yaap::PhysicalOperatorType::PROJECTION &&
+		   static_cast<const PhysicalProjection &>(op).is_onetime_gate;
+}
+
+static bool
 IsPhysicalDummyRootedGate(const PhysicalOperator &op)
 {
-	if (op.type == yaap::PhysicalOperatorType::PROJECTION)
-	{
-		const auto &proj = static_cast<const PhysicalProjection &>(op);
-		if (proj.output_names.size() == 1 && proj.output_names[0] == "__yaap_onetime_gate")
-			return true;
-	}
+	if (IsPhysicalExplicitOnetimeGate(op))
+		return true;
 	const PhysicalOperator *cur = &op;
 	while (cur != nullptr)
 	{
@@ -1648,8 +1651,6 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 			const auto *c = static_cast<const BoundConstantExpression *>(e);
 			if (c->IsNull())
 				return true;
-			if (c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
-				return false;
 			if (c->val.HasInt64())
 				return c->val.GetInt64() >= 0;
 			return false;
@@ -1668,15 +1669,6 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 			return false;
 	}
 	return true;
-}
-
-static bool
-IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept
-{
-	if (op.type != yaap::PhysicalOperatorType::PROJECTION)
-		return false;
-	const auto &proj = static_cast<const PhysicalProjection &>(op);
-	return proj.output_names.size() == 1 && proj.output_names[0] == "__yaap_onetime_gate";
 }
 
 bool

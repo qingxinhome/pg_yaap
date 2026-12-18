@@ -4,7 +4,6 @@ extern "C" {
 #include "postgres.h"
 #include "access/heapam.h"
 #include "access/relscan.h"
-#include "catalog/pg_type_d.h"
 #include "executor/execdesc.h"
 #include "storage/block.h"
 #include "storage/read_stream.h"
@@ -28,7 +27,36 @@ namespace pipeline {
 
 struct OpDescriptor;
 struct SchemaDescriptor;
-struct SeqScanSharedPayload;  /* canonical definition in pipeline_descriptor.hpp */
+
+struct SeqScanPartitionRuntimeState {
+	ParallelBlockTableScanDescData pbscan;
+	BlockNumber                    nblocks;
+	uint32_t                       _pad;
+};
+
+struct SeqScanSharedPayload {
+	ParallelBlockTableScanDescData pbscan;
+	BlockNumber                    total_blocks;
+	uint32_t                       n_partitions;
+	uint32_t                       sample_seed;
+	uint32_t                       _sample_pad;
+};
+
+inline size_t
+SeqScanPartitionStatesOffset() noexcept
+{
+	const size_t align = alignof(SeqScanPartitionRuntimeState);
+	return (sizeof(SeqScanSharedPayload) + align - 1) & ~(align - 1);
+}
+
+inline SeqScanPartitionRuntimeState *
+SeqScanPartitionStates(SeqScanSharedPayload *payload) noexcept
+{
+	if (payload == nullptr || payload->n_partitions == 0)
+		return nullptr;
+	return reinterpret_cast<SeqScanPartitionRuntimeState *>(
+		reinterpret_cast<char *>(payload) + SeqScanPartitionStatesOffset());
+}
 
 class SeqScanGlobalState final : public GlobalSourceState {
 public:

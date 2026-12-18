@@ -59,6 +59,8 @@ public:
 	yaap::core::TypeRegistry &GetTypeRegistry() noexcept { return type_registry_; }
 	const std::vector<uint32_t> &ReferencedRelids() const noexcept { return *referenced_relids_; }
 	bool UsesTempTable() const noexcept { return *uses_temp_table_; }
+	bool SawHostAdapterBound() const noexcept { return saw_host_adapter_ != nullptr && *saw_host_adapter_; }
+	void NoteHostAdapterBound() noexcept { if (saw_host_adapter_ != nullptr) *saw_host_adapter_ = true; }
 	bool IsNullableRtIndex(int rtindex) const { return nullable_rtis_.count(rtindex) > 0; }
 
 private:
@@ -108,8 +110,6 @@ private:
 	bool TryLookupRegisteredColumnType(::Var *var, yaap::core::LogicalType &out_lt);
 	size_t EstimateBaseCardinality(::RangeTblEntry *rte);
 	void RegisterOutputBindings(int rtindex, ::RangeTblEntry *rte, yaap::LogicalOperator *plan);
-	void PropagateUnaryCardinality(yaap::LogicalOperator &op);
-	void PropagateCrossProductCardinality(yaap::LogicalCrossProduct &op);
 
 	yaap::core::TypeRegistry &type_registry_;
 	QueryBinder *parent_ = nullptr;
@@ -132,6 +132,8 @@ private:
 	std::vector<uint32_t> *referenced_relids_ = &owned_referenced_relids_;
 	bool owned_uses_temp_table_ = false;
 	bool *uses_temp_table_ = &owned_uses_temp_table_;
+	bool owned_saw_host_adapter_ = false;
+	bool *saw_host_adapter_ = &owned_saw_host_adapter_;
 	bool preserve_targetlist_throwing_exprs_ = false;
 	bool binding_setop_leaf_ = false;
 };

@@ -2,9 +2,11 @@ yaap_optimizer_sources = files(
   'trace_logger.cpp',
 )
 
-subdir('planner')
-subdir('logical')
+subdir('analysis')
+subdir('rewrite')
+subdir('statistics')
 subdir('rules')
+subdir('planner')
 subdir('physical')
 
 yaap_optimizer_inc = include_directories('..', '.')

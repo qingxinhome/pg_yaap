@@ -1,0 +1,58 @@
+#pragma once
+
+/*
+ * operators/sort_window/exec_streaming_window.hpp
+ *
+ * ExecStreamingWindow: O(1)-memory streaming window mid-operator for
+ * global-order window queries (n_partition_keys == 0, n_order_keys > 0) fed
+ * directly by a parallel ExecOrder source.
+ */
+
+#include <cstdint>
+#include <memory>
+
+#include "row_store/tuple_data_layout.hpp"
+#include "runtime/exec_operator.hpp"
+#include "runtime/pipeline_descriptor.hpp"
+
+namespace pg_yaap::pipeline {
+
+class ExecStreamingWindow final : public ExecOperator {
+public:
+	ExecStreamingWindow(const TupleDataLayout *layout,
+	                    const SortKeyDesc *order_keys,
+	                    uint16_t n_order_keys,
+	                    const WindowFuncDesc *window_funcs,
+	                    uint16_t n_window_funcs)
+		: ExecOperator(ExecOperatorType::STREAMING_WINDOW)
+		, layout_(layout)
+		, order_keys_(order_keys)
+		, n_order_keys_(n_order_keys)
+		, window_funcs_(window_funcs)
+		, n_window_funcs_(n_window_funcs)
+	{}
+
+	bool IsSource() const override { return false; }
+	bool IsSink() const override { return false; }
+	bool SupportsInPlace() const override { return true; }
+	bool AcceptsEncodedVectors() const override { return false; }
+	int  MaxThreads(ExecCtx &ctx) const override { (void) ctx; return 1; }
+
+	std::unique_ptr<OperatorState> GetOperatorState(ExecCtx &ctx) override;
+	OperatorResultType             ExecuteInPlace(ExecCtx &ctx, PipelineChunk &chunk, OperatorState &state) override;
+
+	const TupleDataLayout *layout() const { return layout_; }
+	const SortKeyDesc     *order_keys() const { return order_keys_; }
+	uint16_t               n_order_keys() const { return n_order_keys_; }
+	const WindowFuncDesc  *window_funcs() const { return window_funcs_; }
+	uint16_t               n_window_funcs() const { return n_window_funcs_; }
+
+private:
+	const TupleDataLayout *layout_ = nullptr;
+	const SortKeyDesc     *order_keys_ = nullptr;
+	uint16_t               n_order_keys_ = 0;
+	const WindowFuncDesc  *window_funcs_ = nullptr;
+	uint16_t               n_window_funcs_ = 0;
+};
+
+}  // namespace pg_yaap::pipeline

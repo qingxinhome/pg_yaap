@@ -9,6 +9,7 @@ extern "C" {
 
 #include "runtime/exec_operator.hpp"
 #include "operators/sort_window/exec_order.hpp"
+#include "operators/sort_window/topn_shared_state.hpp"
 #include "runtime/pipeline_descriptor.hpp"
 #include "row_store/prefix_sort.hpp"
 #include "row_store/tuple_data_collection.hpp"

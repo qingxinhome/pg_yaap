@@ -1,0 +1,370 @@
+#include "optimizer/analysis/expression_identity.hpp"
+
+#include <algorithm>
+#include <sstream>
+#include <utility>
+#include <vector>
+
+namespace yaap {
+
+namespace {
+
+void
+AppendCanonicalLiteralKey(std::ostream &ss, const BoundConstantExpression &c)
+{
+	ss << "K:" << c.return_type.ToString() << ":" << c.Hash() << ":";
+	if (c.IsNull())
+		ss << "NULL";
+	else
+		ss << c.Text().size() << "#" << c.Text();
+}
+
+}  // namespace
+
+std::string
+SerializeExpression(const Expression *expression)
+{
+	if (expression == nullptr)
+		return "<null>";
+
+	std::stringstream ss;
+	switch (expression->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF: {
+			const auto *column = static_cast<const BoundColumnRefExpression *>(expression);
+			ss << "col(" << column->binding.table_index.index << "."
+			   << column->binding.column_index.index << ")";
+			break;
+		}
+		case ExpressionType::BOUND_CONSTANT: {
+			const auto *constant = static_cast<const BoundConstantExpression *>(expression);
+			ss << "const(" << (constant->IsNull() ? "NULL" : constant->Text()) << ")";
+			break;
+		}
+		case ExpressionType::BOUND_SQL_VALUE: {
+			const auto *sv = static_cast<const BoundSqlValueExpression *>(expression);
+			ss << "sqlval(" << sv->name << ")";
+			break;
+		}
+		case ExpressionType::BOUND_PARAM: {
+			const auto *p = static_cast<const BoundParamExpression *>(expression);
+			ss << "param(" << static_cast<unsigned>(p->param_kind) << ":" << p->param_id << ":"
+			   << p->type_tag << ":" << p->typmod << ":" << p->collation_tag << ")";
+			break;
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *function = static_cast<const BoundFunctionExpression *>(expression);
+			ss << "fn(" << function->function_name << ":";
+			for (size_t i = 0; i < function->children.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << SerializeExpression(function->children[i].get());
+			}
+			if (function->filter_expr)
+				ss << ":filter=" << SerializeExpression(function->filter_expr.get());
+			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *aggregate = static_cast<const BoundAggregateExpression *>(expression);
+			ss << "agg(" << aggregate->function_name << ":"
+			   << (aggregate->is_distinct ? "D:" : "A:")
+			   << (aggregate->is_ordered_set ? "O:" : "")
+			   << (aggregate->distinct_keep_nulls ? "N:" : "");
+			for (size_t i = 0; i < aggregate->children.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << SerializeExpression(aggregate->children[i].get());
+			}
+			if (aggregate->filter_expr)
+				ss << ":filter=" << SerializeExpression(aggregate->filter_expr.get());
+			for (const auto &ok : aggregate->order_by)
+			{
+				ss << ":ord(" << (ok.ascending ? "A" : "D") << (ok.nulls_first ? "F" : "L")
+				   << "," << ok.collation_tag << ")=" << SerializeExpression(ok.expr.get());
+			}
+			for (const auto &da : aggregate->direct_args)
+				ss << ":dir=" << SerializeExpression(da.get());
+			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			const auto *conjunction = static_cast<const BoundConjunctionExpression *>(expression);
+			ss << "conj:" << static_cast<int>(conjunction->conjunction_kind) << "(";
+			for (size_t i = 0; i < conjunction->children.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << SerializeExpression(conjunction->children[i].get());
+			}
+			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_SUBQUERY: {
+			const auto *subquery = static_cast<const BoundSubqueryExpression *>(expression);
+			ss << "subquery(" << subquery->sublink_name << ":";
+			for (size_t i = 0; i < subquery->children.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << SerializeExpression(subquery->children[i].get());
+			}
+			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expression);
+			ss << "case(";
+			for (size_t i = 0; i < c->case_checks.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << SerializeExpression(c->case_checks[i].when_expr.get()) << "->"
+				   << SerializeExpression(c->case_checks[i].then_expr.get());
+			}
+			if (c->else_expr)
+				ss << ",else->" << SerializeExpression(c->else_expr.get());
+			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_CAST: {
+			const auto *cast = static_cast<const BoundCastExpression *>(expression);
+			ss << "cast:" << cast->return_type.ToString() << "("
+			   << SerializeExpression(cast->child.get()) << ")";
+			break;
+		}
+		default:
+			ss << "opaque";
+			break;
+	}
+	return ss.str();
+}
+
+std::string
+CanonicalizeExpr(const Expression *expr,
+				 const std::map<size_t, size_t> &table_to_canon,
+				 bool &ok)
+{
+	if (expr == nullptr)
+	{
+		ok = false;
+		return {};
+	}
+	std::stringstream ss;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF: {
+			const auto *col = static_cast<const BoundColumnRefExpression *>(expr);
+			auto it = table_to_canon.find(col->binding.table_index.index);
+			if (it == table_to_canon.end())
+			{
+				ok = false;
+				return {};
+			}
+			ss << "C:" << it->second << "." << col->binding.column_index.index;
+			break;
+		}
+		case ExpressionType::BOUND_CONSTANT: {
+			AppendCanonicalLiteralKey(ss, *static_cast<const BoundConstantExpression *>(expr));
+			break;
+		}
+		case ExpressionType::BOUND_SQL_VALUE: {
+			const auto *sv = static_cast<const BoundSqlValueExpression *>(expr);
+			ss << "SV:" << sv->op_tag << ":" << sv->type_tag << ":" << sv->typmod << ":"
+			   << sv->name << ":" << sv->Hash();
+			break;
+		}
+		case ExpressionType::BOUND_PARAM: {
+			const auto *p = static_cast<const BoundParamExpression *>(expr);
+			ss << "P:" << static_cast<unsigned>(p->param_kind) << ":" << p->param_id << ":"
+			   << p->type_tag << ":" << p->typmod << ":" << p->collation_tag << ":" << p->Hash();
+			break;
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			if (fn->bound_fn.IsValid() && !fn->bound_fn.properties.deterministic)
+			{
+				ok = false;
+				return {};
+			}
+			std::vector<std::string> args;
+			args.reserve(fn->children.size());
+			for (const auto &ch : fn->children)
+			{
+				args.push_back(CanonicalizeExpr(ch.get(), table_to_canon, ok));
+				if (!ok)
+					return {};
+			}
+			if ((fn->function_name == "=" || fn->function_name == "<>" ||
+				 fn->function_name == "+" || fn->function_name == "*") &&
+				args.size() == 2 && args[1] < args[0])
+			{
+				std::swap(args[0], args[1]);
+			}
+			ss << "F:" << fn->function_name << ":" << fn->bound_fn.kernel_hash << ":"
+			   << fn->bound_fn.bind_data.Hash() << ":" << fn->winref << ":"
+			   << fn->return_type.ToString() << "(";
+			for (size_t i = 0; i < args.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << args[i];
+			}
+			if (fn->filter_expr)
+			{
+				ss << ";F=" << CanonicalizeExpr(fn->filter_expr.get(), table_to_canon, ok);
+				if (!ok)
+					return {};
+			}
+			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_CASE: {
+			const auto *c = static_cast<const BoundCaseExpression *>(expr);
+			ss << "CASE:" << c->return_type.ToString() << "(";
+			for (size_t i = 0; i < c->case_checks.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << CanonicalizeExpr(c->case_checks[i].when_expr.get(), table_to_canon, ok);
+				if (!ok)
+					return {};
+				ss << "->";
+				ss << CanonicalizeExpr(c->case_checks[i].then_expr.get(), table_to_canon, ok);
+				if (!ok)
+					return {};
+			}
+			if (c->else_expr)
+			{
+				ss << ",E:" << CanonicalizeExpr(c->else_expr.get(), table_to_canon, ok);
+				if (!ok)
+					return {};
+			}
+			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_CAST: {
+			const auto *cast = static_cast<const BoundCastExpression *>(expr);
+			if (cast->bound_fn.IsValid() && !cast->bound_fn.properties.deterministic)
+			{
+				ok = false;
+				return {};
+			}
+			ss << "CAST:" << cast->return_type.ToString() << ":" << cast->bound_fn.kernel_hash
+			   << "(" << CanonicalizeExpr(cast->child.get(), table_to_canon, ok) << ")";
+			if (!ok)
+				return {};
+			break;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			ss << "A:" << agg->function_name << ":" << agg->bound_agg.agg_hash << ":"
+			   << (agg->is_distinct ? "D" : "A")
+			   << (agg->is_ordered_set ? ":O" : "")
+			   << (agg->distinct_keep_nulls ? ":N" : "") << "(";
+			for (size_t i = 0; i < agg->children.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << CanonicalizeExpr(agg->children[i].get(), table_to_canon, ok);
+				if (!ok)
+					return {};
+			}
+			if (agg->filter_expr)
+			{
+				ss << ";F=" << CanonicalizeExpr(agg->filter_expr.get(), table_to_canon, ok);
+				if (!ok)
+					return {};
+			}
+			for (const auto &ord : agg->order_by)
+			{
+				ss << ";OB(" << (ord.ascending ? "A" : "D") << (ord.nulls_first ? "F" : "L")
+				   << "," << ord.collation_tag << ")="
+				   << CanonicalizeExpr(ord.expr.get(), table_to_canon, ok);
+				if (!ok)
+					return {};
+			}
+			for (const auto &da : agg->direct_args)
+			{
+				ss << ";DA=" << CanonicalizeExpr(da.get(), table_to_canon, ok);
+				if (!ok)
+					return {};
+			}
+			ss << ")";
+			break;
+		}
+		case ExpressionType::BOUND_CONJUNCTION: {
+			const auto *conj = static_cast<const BoundConjunctionExpression *>(expr);
+			std::vector<std::string> parts;
+			parts.reserve(conj->children.size());
+			for (const auto &ch : conj->children)
+			{
+				parts.push_back(CanonicalizeExpr(ch.get(), table_to_canon, ok));
+				if (!ok)
+					return {};
+			}
+			if (conj->conjunction_kind == ConjunctionKind::AND ||
+				conj->conjunction_kind == ConjunctionKind::OR)
+			{
+				std::sort(parts.begin(), parts.end());
+			}
+			ss << "B:" << static_cast<int>(conj->conjunction_kind) << "(";
+			for (size_t i = 0; i < parts.size(); ++i)
+			{
+				if (i > 0)
+					ss << ",";
+				ss << parts[i];
+			}
+			ss << ")";
+			break;
+		}
+		default:
+			ok = false;
+			return {};
+	}
+	return ss.str();
+}
+
+std::string
+CanonicalSingleGetFilterKey(const Expression *expr, size_t get_table_index, bool &ok)
+{
+	const std::map<size_t, size_t> single_table_map{{get_table_index, 0}};
+	return CanonicalizeExpr(expr, single_table_map, ok);
+}
+
+bool
+SameLogicalGetFilters(const LogicalGet &a, const LogicalGet &b)
+{
+	if (a.relid != b.relid ||
+		a.filters.size() != b.filters.size() ||
+		a.tablesample.method != TableSampleMethod::NONE ||
+		b.tablesample.method != TableSampleMethod::NONE)
+	{
+		return false;
+	}
+	std::vector<std::string> fa;
+	std::vector<std::string> fb;
+	fa.reserve(a.filters.size());
+	fb.reserve(b.filters.size());
+	for (const auto &f : a.filters)
+	{
+		bool ok = true;
+		fa.push_back(CanonicalSingleGetFilterKey(f.get(), a.table_index.index, ok));
+		if (!ok)
+			return false;
+	}
+	for (const auto &f : b.filters)
+	{
+		bool ok = true;
+		fb.push_back(CanonicalSingleGetFilterKey(f.get(), b.table_index.index, ok));
+		if (!ok)
+			return false;
+	}
+	std::sort(fa.begin(), fa.end());
+	std::sort(fb.begin(), fb.end());
+	return fa == fb;
+}
+
+}  // namespace yaap

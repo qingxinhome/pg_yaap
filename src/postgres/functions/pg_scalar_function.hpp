@@ -1,7 +1,7 @@
 #pragma once
 
 #include "postgres/functions/function_binder.hpp"
-#include "expression/host_runtime_bridge.hpp"
+#include "functions/host_runtime_bridge.hpp"
 #include "functions/scalar_function.hpp"
 
 extern "C" {

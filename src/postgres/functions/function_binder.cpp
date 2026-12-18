@@ -241,13 +241,6 @@ CmpKindSymbol(CmpKind k) noexcept
 	return "=";
 }
 
-inline bool
-IsParamPlaceholder(const yaap::BoundConstantExpression *c) noexcept
-{
-	return c != nullptr && !c->IsNull() &&
-		   c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0;
-}
-
 inline std::unique_ptr<yaap::Expression>
 TryReduceDateTimestampConstCmp(Oid func_oid,
 							   std::vector<std::unique_ptr<yaap::Expression>> &children,
@@ -285,8 +278,6 @@ TryReduceDateTimestampConstCmp(Oid func_oid,
 	}
 
 	const auto *ts_const = static_cast<const yaap::BoundConstantExpression *>(children[ts_idx].get());
-	if (IsParamPlaceholder(ts_const))
-		return nullptr;
 	if (ts_const->IsNull())
 	{
 		std::vector<std::unique_ptr<yaap::Expression>> cmp_args;
@@ -539,20 +530,6 @@ FunctionBinder::MakeExplicitCast(std::unique_ptr<yaap::Expression> child,
 	return std::make_unique<yaap::BoundCastExpression>(std::move(child), target, std::move(bf), false);
 }
 
-static uint64_t g_host_adapter_bind_epoch = 0;
-
-uint64_t
-FunctionBinder::HostAdapterBindEpoch() noexcept
-{
-	return g_host_adapter_bind_epoch;
-}
-
-void
-FunctionBinder::NoteHostAdapterBound() noexcept
-{
-	++g_host_adapter_bind_epoch;
-}
-
 BoundFunction
 FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 									  uint32_t func_oid,
@@ -686,7 +663,6 @@ FunctionBinder::MakeHostScalarBinding(const std::string &func_name,
 		env_deps |= kFuncEnvDepNoExecAcl;
 	}
 
-	NoteHostAdapterBound();
 	BoundFunction bf;
 	bf.provider = FunctionProviderKind::HOST_ADAPTER;
 	bf.native_kernel_id = NativeKernelId::kNone;
@@ -1516,7 +1492,7 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 					: nullptr;
 			};
 			auto is_small_nonneg_int_exp = [](const yaap::BoundConstantExpression *cc) -> bool {
-				if (!cc || IsParamPlaceholder(cc))
+				if (!cc)
 					return false;
 				if (cc->IsNull())
 					return true;
@@ -1562,8 +1538,8 @@ FunctionBinder::BindFuncExpr(uint32_t func_oid,
 				children.size() >= 2 ? unwrap_lossless_const(children[1].get()) : nullptr;
 			const bool both_const =
 				children.size() == 2 &&
-				base_const != nullptr && !IsParamPlaceholder(base_const) &&
-				exp_const != nullptr && !IsParamPlaceholder(exp_const);
+				base_const != nullptr &&
+				exp_const != nullptr;
 			const bool small_int_exp =
 				children.size() == 2 && is_small_nonneg_int_exp(exp_const);
 			if (!both_const && !small_int_exp)

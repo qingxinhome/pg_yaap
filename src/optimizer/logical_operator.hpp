@@ -1,6 +1,7 @@
 #pragma once
 
 #include "expression/expression.hpp"
+#include "functions/window_function.hpp"
 #include "types/decimal.hpp"
 #include "types/window_range_offset.hpp"
 
@@ -96,6 +97,7 @@ public:
 	std::vector<std::string> output_names;
 	std::vector<std::string> output_semantic_keys;
 	bool preserve_throwing_expressions = false;
+	bool is_onetime_gate = false;
 	std::set<size_t> pinned_expression_indices;
 	explicit LogicalProjection(TableIndex table_index)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_PROJECTION), table_index(table_index) {}
@@ -201,27 +203,6 @@ enum class WindowFrameExclude : uint8_t {
 	CURRENT_ROW = 1,
 	GROUP = 2,
 	TIES = 3,
-};
-
-enum class WindowFunctionKind : uint8_t {
-	UNKNOWN = 0,
-	ROW_NUMBER,
-	RANK,
-	DENSE_RANK,
-	SUM,
-	COUNT_STAR,
-	COUNT,
-	AVG,
-	MIN,
-	MAX,
-	LAG,
-	LEAD,
-	FIRST_VALUE,
-	LAST_VALUE,
-	NTH_VALUE,
-	NTILE,
-	PERCENT_RANK,
-	CUME_DIST,
 };
 
 using core::WindowRangeOffset;
@@ -392,7 +373,7 @@ struct TableSampleSpec {
 class LogicalGet : public LogicalOperator {
 public:
 	TableIndex table_index;
-	int pg_rtindex = 0;
+	int host_rtindex = 0;
 	unsigned int relid = 0;
 	std::string table_name;
 	std::vector<std::string> output_names;
@@ -402,11 +383,23 @@ public:
 	bool is_partitioned = false;
 	std::vector<PartitionLeafSpec> partitions;
 	TableSampleSpec tablesample;
+	/*
+	 * Unfiltered, unsampled base relation/partition row count seeded at bind
+	 * time. Distinct from LogicalOperator::estimated_cardinality, which holds
+	 * the post-filter, post-TABLESAMPLE output cardinality estimate.
+	 */
+	size_t base_cardinality = 0;
 
-	LogicalGet(TableIndex table_index, int pg_rtindex, unsigned int relid, std::string table_name)
+	void SetBaseCardinality(size_t rows) noexcept
+	{
+		base_cardinality = rows;
+		estimated_cardinality = rows;
+	}
+
+	LogicalGet(TableIndex table_index, int host_rtindex, unsigned int relid, std::string table_name)
 		: LogicalOperator(LogicalOperatorType::LOGICAL_GET),
 		  table_index(table_index),
-		  pg_rtindex(pg_rtindex),
+		  host_rtindex(host_rtindex),
 		  relid(relid),
 		  table_name(std::move(table_name)) {}
 };

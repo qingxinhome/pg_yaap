@@ -53,6 +53,10 @@ extern "C" {
 }
 
 #include "postgres/binding/query_binder.hpp"
+#include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"
@@ -225,6 +229,7 @@ struct ProducedOutput {
 	yaap::ColumnBinding binding;
 	std::string name;
 	std::string semantic_key;
+	std::string raw_semantic_key;
 	std::string table_name;
 	bool has_source_binding = false;
 	bool not_null = false;
@@ -259,7 +264,6 @@ LogicalType ComputeWindowReturnType(yaap::WindowFunctionKind kind,
 void CoerceLagLeadArgs(yaap::WindowFunctionKind kind,
                        std::vector<std::unique_ptr<yaap::Expression>> &args,
                        TypeRegistry &reg);
-bool IsSubqueryProvablyAtMostOneRow(const yaap::LogicalOperator *op);
 bool IsGuaranteedNonThrowingSubplan(const yaap::LogicalOperator *op) noexcept;
 bool PromoteScalarSubqueryExpression(std::unique_ptr<yaap::Expression> &expression,
                                      std::unique_ptr<yaap::LogicalOperator> &input,

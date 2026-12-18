@@ -4,7 +4,7 @@ extern "C" {
 #include "nodes/plannodes.h"
 }
 
-#include "postgres/binding/optimizer_plan_bundle.hpp"
+#include "compiler/optimizer_plan_bundle.hpp"
 #include "optimizer_registry.h"
 
 namespace pg_yaap {

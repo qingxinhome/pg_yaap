@@ -1,7 +1,7 @@
 #pragma once
 
-#include "expression/eval_batch.hpp"
-#include "expression/expr_executor.hpp"
+#include "functions/expr_program.hpp"
+#include "eval/eval_batch.hpp"
 #include "functions/scalar_function.hpp"
 #include "types/decimal.hpp"
 #include "util/bitmask_util.hpp"
