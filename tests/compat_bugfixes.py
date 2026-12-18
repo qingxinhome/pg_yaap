@@ -4033,6 +4033,7 @@ def main():
         test_sqlsmith_run_49589314924_fixes()
         test_sqlsmith_run_49773216798_fixes()
         test_sqlsmith_run_49844975630_fixes()
+        test_sqlsmith_run_50097_50099_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -4509,6 +4510,85 @@ GRANT SELECT ON r49844_extremes, r49844_one, r49844_big TO {unpriv_role};
         )
     finally:
         run_sql(f'DROP ROLE IF EXISTS {unpriv_role};')
+
+
+def test_sqlsmith_run_50097_50099_fixes():
+    """Regression coverage for Nightly SQLsmith runs 50097073043 & 50099623154 (#110-#119) & self-review fixes."""
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE r50097_ext (
+  id int PRIMARY KEY,
+  ts timestamp,
+  s text
+);
+INSERT INTO r50097_ext VALUES
+  (1, '1970-01-01 00:00:00', ''),
+  (2, '2026-06-15 12:34:56', 'normal_ascii'),
+  (3, '2026-06-15 12:34:56', 'longer_than_12_bytes_heap_string_value'),
+  (4, NULL, NULL);
+CREATE TABLE r50097_cp_l (a int, s text);
+INSERT INTO r50097_cp_l SELECT g, 'probe_' || g FROM generate_series(1, 40) g;
+CREATE TABLE r50097_cp_r (b int, t text);
+INSERT INTO r50097_cp_r SELECT g, 'build_long_payload_' || g FROM generate_series(1, 30) g;
+ANALYZE r50097_ext;
+ANALYZE r50097_cp_l;
+ANALYZE r50097_cp_r;
+""")
+
+    assert_parity(
+        'r50097_sliced_case_scratch_string_cmp',
+        'SELECT id FROM r50097_ext '
+        'WHERE CASE WHEN ts >= ts THEN pg_catalog."session_user"() ELSE pg_catalog.pg_client_encoding() END '
+        '      >= pg_catalog.current_database() '
+        '   OR CASE WHEN ts >= ts THEN pg_catalog."session_user"() ELSE NULL END '
+        '      <= pg_catalog.current_database() '
+        'ORDER BY id;',
+        expect_yaap=True,
+        workers_list=(1, 4),
+    )
+
+    assert_parity(
+        'r50097_bpchar_char_empty_ilike_and_lower',
+        'SELECT id, '
+        '       octet_length(lower(pg_catalog.bpchar(pg_catalog.char(s)) COLLATE "C")), '
+        '       octet_length(upper(pg_catalog.bpchar(pg_catalog.char(s)) COLLATE "C")) '
+        'FROM r50097_ext '
+        'WHERE pg_catalog.bpchar(pg_catalog.char(s)) ~~* s COLLATE "C" '
+        'ORDER BY id;',
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    assert_error(
+        'r50097_where_null_sublink_preserves_outer_const_error',
+        "SELECT id FROM r50097_ext "
+        "WHERE NULL::boolean "
+        "  AND (daterange('2020-01-01', '2020-01-02', 'bad') IS NOT NULL "
+        "       AND EXISTS (SELECT 1 FROM r50097_ext));",
+        'invalid range bound flags',
+        expect_yaap=None,
+        workers_list=(1, 2),
+    )
+
+    assert_parity(
+        'r50097_where_false_sublink_short_circuits_outer_const_error',
+        "SELECT id FROM r50097_ext "
+        "WHERE FALSE "
+        "  AND (daterange('2020-01-01', '2020-01-02', 'bad') IS NOT NULL "
+        "       AND EXISTS (SELECT 1 FROM r50097_ext));",
+        expect_yaap=True,
+        workers_list=(1, 2),
+    )
+
+    assert_parity(
+        'r50097_cross_product_single_segment_with_selection',
+        'SELECT count(*), min(l.s), max(r.t) '
+        'FROM (SELECT a, s FROM r50097_cp_l WHERE a % 2 = 1) l '
+        'CROSS JOIN r50097_cp_r r;',
+        expect_yaap=True,
+        extra_setup="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n",
+        workers_list=(1, 2),
+    )
 
 
 if __name__ == '__main__':

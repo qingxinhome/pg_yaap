@@ -43,6 +43,8 @@ struct LogicalProperties {
 
 bool WindowClausesMayThrow(const LogicalWindow &window) noexcept;
 bool WindowExprMayThrow(const WindowExprNode &we) noexcept;
+bool LogicalWindowTargetlistMayThrow(const LogicalProjection &proj,
+									 const LogicalWindow &win) noexcept;
 bool ProjectionExprRefsThrowingWindow(const Expression *expr, const LogicalOperator *child);
 
 bool IsSubplanProvablyAtMostOneRow(const LogicalOperator *op);

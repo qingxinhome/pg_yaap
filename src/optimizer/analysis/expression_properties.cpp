@@ -909,6 +909,62 @@ ExprHasRuntimeDerivedConst(const Expression *expr) noexcept
 	}
 }
 
+bool
+ExprHasNonNotNullRuntimeDerivedConst(const Expression *expr) noexcept
+{
+	if (!expr)
+		return false;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_CONSTANT: {
+			const auto *c = static_cast<const BoundConstantExpression *>(expr);
+			return c->IsRuntimeDerived() && !c->IsFromNotNullTest();
+		}
+		case ExpressionType::BOUND_CAST:
+			return ExprHasNonNotNullRuntimeDerivedConst(
+				static_cast<const BoundCastExpression *>(expr)->child.get());
+		case ExpressionType::BOUND_FUNCTION: {
+			const auto *fn = static_cast<const BoundFunctionExpression *>(expr);
+			for (const auto &c : fn->children)
+			{
+				if (ExprHasNonNotNullRuntimeDerivedConst(c.get()))
+					return true;
+			}
+			return ExprHasNonNotNullRuntimeDerivedConst(fn->filter_expr.get());
+		}
+		case ExpressionType::BOUND_CONJUNCTION:
+			for (const auto &c : static_cast<const BoundConjunctionExpression *>(expr)->children)
+			{
+				if (ExprHasNonNotNullRuntimeDerivedConst(c.get()))
+					return true;
+			}
+			return false;
+		case ExpressionType::BOUND_CASE: {
+			const auto *cs = static_cast<const BoundCaseExpression *>(expr);
+			for (const auto &chk : cs->case_checks)
+			{
+				if (ExprHasNonNotNullRuntimeDerivedConst(chk.when_expr.get()) ||
+					ExprHasNonNotNullRuntimeDerivedConst(chk.then_expr.get()))
+				{
+					return true;
+				}
+			}
+			return ExprHasNonNotNullRuntimeDerivedConst(cs->else_expr.get());
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			const auto *agg = static_cast<const BoundAggregateExpression *>(expr);
+			for (const auto &c : agg->children)
+			{
+				if (ExprHasNonNotNullRuntimeDerivedConst(c.get()))
+					return true;
+			}
+			return ExprHasNonNotNullRuntimeDerivedConst(agg->filter_expr.get());
+		}
+		default:
+			return false;
+	}
+}
+
 NullEvalState
 EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null_tables)
 {

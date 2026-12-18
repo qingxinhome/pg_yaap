@@ -688,6 +688,81 @@ SelectFromBoolSlot(const EvalCtx &ctx,
 	return 0;
 }
 
+static bool
+RangeMayNeedPerRowSlicing(const EvalCtx &ctx,
+						  const EvalBatch &batch,
+						  const ExprProgram &program,
+						  uint16_t first_step,
+						  uint16_t n_steps) noexcept
+{
+	if (n_steps <= 1 || batch.ActiveCount(ctx) <= 1 || ctx.active_count_override == 1)
+		return false;
+	const auto steps = program.StepsView();
+	if (static_cast<size_t>(first_step) + n_steps > steps.size())
+		return false;
+	const uint16_t end_step = static_cast<uint16_t>(first_step + n_steps);
+	uint16_t throwing_call_steps = 0;
+	bool clobbers_external_input = false;
+	uint16_t ext_in_slots[32];
+	uint16_t n_ext_in = 0;
+	uint16_t written_slots[32];
+	uint16_t n_written = 0;
+	auto slot_in_list = [](const uint16_t *arr, uint16_t len, uint16_t s) noexcept {
+		for (uint16_t k = 0; k < len; ++k)
+		{
+			if (arr[k] == s)
+				return true;
+		}
+		return false;
+	};
+	const auto fb = program.FuncBindingsView();
+	for (uint16_t idx = first_step; idx < end_step; ++idx)
+	{
+		const SerializedExprStep &st = steps[idx];
+		if (!clobbers_external_input)
+		{
+			for (uint8_t a = 0; a < st.n_args; ++a)
+			{
+				const uint16_t aslot = program.GetArg(st, a).slot;
+				if (!IsExprScratchSlot(aslot) &&
+					!slot_in_list(written_slots, n_written, aslot) &&
+					!slot_in_list(ext_in_slots, n_ext_in, aslot))
+				{
+					if (n_ext_in < 32)
+						ext_in_slots[n_ext_in++] = aslot;
+					else
+						clobbers_external_input = true;
+				}
+			}
+			const uint16_t oslot = st.out.slot;
+			if (!IsExprScratchSlot(oslot))
+			{
+				if (slot_in_list(ext_in_slots, n_ext_in, oslot))
+					clobbers_external_input = true;
+				else if (!slot_in_list(written_slots, n_written, oslot))
+				{
+					if (n_written < 32)
+						written_slots[n_written++] = oslot;
+					else
+						clobbers_external_input = true;
+				}
+			}
+		}
+		if (st.kind != StepKind::CALL_SCALAR)
+			continue;
+		if (st.func_binding_idx >= program.resolved_funcs.size())
+			break;
+		const ResolvedFuncTarget &tgt = program.resolved_funcs[st.func_binding_idx];
+		const bool may_throw =
+			(tgt.host_fn != nullptr) ||
+			(st.func_binding_idx < fb.size() &&
+			 fb[st.func_binding_idx].properties.can_throw_on_active_row);
+		if (may_throw)
+			++throwing_call_steps;
+	}
+	return clobbers_external_input || throwing_call_steps >= 2;
+}
+
 }  // namespace
 
 uint16_t
@@ -738,7 +813,8 @@ ExprExecutor::Select(EvalCtx &ctx,
 				if (last_step.func_binding_idx >= program.resolved_funcs.size())
 					throw CoreEvalError(CoreErrorCode::INTERNAL, "unresolved scalar function binding");
 				const ResolvedFuncTarget &target = program.resolved_funcs[last_step.func_binding_idx];
-				if (target.select_fn != nullptr)
+				if (target.select_fn != nullptr &&
+					!RangeMayNeedPerRowSlicing(ctx, batch, program, expr.first_step_idx, expr.n_steps))
 				{
 					if (expr.n_steps > 1)
 					{
@@ -862,21 +938,146 @@ ExprExecutor::ExecuteRange(EvalCtx &ctx,
 			throw CoreEvalError(CoreErrorCode::INTERNAL,
 								"EvalBatch physical_count exceeds kMaxChunkRows");
 		EvalBatchArena &slice_arena = *batch.arena;
-		for (uint16_t idx = first_step; idx < end_step; ++idx)
-		{
-			slice_arena.ClearConstant(steps[idx].out.slot);
-			EnsureFlatSlotInitialized(slice_arena, steps[idx].out);
-		}
 		uint16_t rows[kMaxChunkRows];
 		const uint16_t n = CopyActiveRowsToSel(ctx, batch, rows);
+
+		std::vector<uint16_t> live_in_slots;
+		std::vector<uint16_t> written_slots;
+		std::vector<uint16_t> internal_scratch_slots;
+		std::vector<std::pair<uint16_t, ColumnVector>> saved_clobbered_inputs;
+		auto contains_u16 = [](const std::vector<uint16_t> &vec, uint16_t v) noexcept {
+			return std::find(vec.begin(), vec.end(), v) != vec.end();
+		};
+		for (uint16_t idx = first_step; idx < end_step; ++idx)
+		{
+			const SerializedExprStep &st = steps[idx];
+			for (uint8_t a = 0; a < st.n_args; ++a)
+			{
+				const uint16_t aslot = program.GetArg(st, a).slot;
+				if (!contains_u16(written_slots, aslot) && !contains_u16(live_in_slots, aslot))
+					live_in_slots.push_back(aslot);
+			}
+			const uint16_t oslot = st.out.slot;
+			if (!contains_u16(written_slots, oslot))
+				written_slots.push_back(oslot);
+			if (contains_u16(live_in_slots, oslot))
+			{
+				bool already_saved = false;
+				for (const auto &kv : saved_clobbered_inputs)
+				{
+					if (kv.first == oslot)
+					{
+						already_saved = true;
+						break;
+					}
+				}
+				if (!already_saved)
+				{
+					ColumnVector snap;
+					snap.Reference(slice_arena.Col(oslot));
+					saved_clobbered_inputs.emplace_back(oslot, std::move(snap));
+				}
+			}
+			else if (IsExprScratchSlot(oslot) && !contains_u16(internal_scratch_slots, oslot))
+			{
+				internal_scratch_slots.push_back(oslot);
+			}
+		}
+
+		const StepOperand &final_out = steps[end_step - 1].out;
+		const PhysicalType final_bank = final_out.BankType();
+		ColumnVector &orig_final = slice_arena.Col(final_out.slot);
+		ColumnVector acc_col(orig_final.pool(), final_bank, orig_final.capacity());
+		const bool preserve_inactive_final =
+			!IsExprScratchSlot(final_out.slot) &&
+			orig_final.is_active() &&
+			orig_final.ptype() == final_bank &&
+			n < batch.physical_count;
+		if (preserve_inactive_final)
+		{
+			acc_col.DeepCopyFrom(orig_final, batch.physical_count);
+			acc_col.Flatten(batch.physical_count);
+			acc_col.set_dec_may_have_special(orig_final.dec_may_have_special());
+		}
+		else
+		{
+			acc_col.InitializeFlat(final_bank, false);
+			acc_col.set_dec_may_have_special(false);
+		}
+		bool acc_has_null = acc_col.HasNulls(batch.physical_count);
+
 		SelectionCtxGuard slice_guard(ctx);
 		for (uint16_t i = 0; i < n; ++i)
 		{
+			for (const auto &kv : saved_clobbered_inputs)
+				slice_arena.Col(kv.first).Reference(kv.second);
+			for (uint16_t s : internal_scratch_slots)
+			{
+				if (ColumnVector *sc = slice_arena.TryCol(s))
+					sc->PrepareForReuse();
+			}
+			if (!IsExprScratchSlot(final_out.slot) && !contains_u16(live_in_slots, final_out.slot))
+			{
+				slice_arena.ClearConstant(final_out.slot);
+				EnsureFlatSlotInitialized(slice_arena, final_out);
+			}
+
+			const uint16_t r = rows[i];
 			ctx.active_rows_override = &rows[i];
 			ctx.active_count_override = 1;
 			ctx.partial_selection = true;
 			ExecuteRange(ctx, batch, program, first_step, n_steps);
+
+			const ColumnVector &cur_out = slice_arena.Col(final_out.slot);
+			if (cur_out.dec_may_have_special())
+				acc_col.set_dec_may_have_special(true);
+			if (!cur_out.is_active() || cur_out.IsNull(r))
+			{
+				acc_col.SetNull(r);
+				acc_has_null = true;
+				continue;
+			}
+			if (acc_has_null)
+				acc_col.SetValid(r);
+			switch (final_bank)
+			{
+				case PhysicalType::INT8:
+					acc_col.EnsureWritableFlat<uint8_t>()[r] = cur_out.GetValue<uint8_t>(r);
+					break;
+				case PhysicalType::INT16:
+					acc_col.EnsureWritableFlat<int16_t>()[r] = cur_out.GetValue<int16_t>(r);
+					break;
+				case PhysicalType::INT32:
+					acc_col.EnsureWritableFlat<int32_t>()[r] = cur_out.GetValue<int32_t>(r);
+					break;
+				case PhysicalType::UINT32:
+					acc_col.EnsureWritableFlat<uint32_t>()[r] = cur_out.GetValue<uint32_t>(r);
+					break;
+				case PhysicalType::INT64:
+					acc_col.EnsureWritableFlat<int64_t>()[r] = cur_out.GetValue<int64_t>(r);
+					break;
+				case PhysicalType::INT128:
+					acc_col.EnsureWritableFlat<NumericWideInt>()[r] = cur_out.GetValue<NumericWideInt>(r);
+					break;
+				case PhysicalType::FLOAT32:
+					acc_col.EnsureWritableFlat<float>()[r] = cur_out.GetValue<float>(r);
+					break;
+				case PhysicalType::FLOAT64:
+					acc_col.EnsureWritableFlat<double>()[r] = cur_out.GetValue<double>(r);
+					break;
+				case PhysicalType::STRING:
+				{
+					const YaapStringView sv = cur_out.GetStringRef(r);
+					acc_col.EnsureWritableFlat<YaapStringView>()[r] =
+						sv.is_inline() ? sv : acc_col.StoreString(sv.data(), sv.len);
+					break;
+				}
+				default:
+					throw CoreEvalError(CoreErrorCode::INTERNAL,
+										"unsupported final bank in run_sliced_per_row");
+			}
 		}
+		slice_arena.Col(final_out.slot) = std::move(acc_col);
 	};
 	if (active_n > 1 && ctx.active_count_override != 1)
 	{

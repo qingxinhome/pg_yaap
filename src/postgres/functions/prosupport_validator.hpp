@@ -8,6 +8,7 @@
 extern "C" {
 struct ErrorData;
 struct FuncExpr;
+struct Node;
 }
 
 namespace yaap::postgres {
@@ -27,6 +28,18 @@ namespace yaap::postgres {
 bool RunPgProsupportSimplifyInSandbox(
 	uint32_t func_oid,
 	const std::function<::FuncExpr *()> &build_fcall,
+	::ErrorData **out_rethrow_edata = nullptr);
+
+/*
+ * Runs `SupportRequestSimplify` on a real-argument `FuncExpr` built by
+ * `build_fcall` inside a scratch MemoryContext + ResourceOwner and, if the
+ * support hook returns a simplified AST node distinct from `fcall`, deep-copies
+ * it into the caller's MemoryContext via `*out_simplified`.
+ */
+void TryRunPgProsupportRewriteInSandbox(
+	uint32_t func_oid,
+	const std::function<::FuncExpr *()> &build_fcall,
+	::Node **out_simplified,
 	::ErrorData **out_rethrow_edata = nullptr);
 
 bool VerifyBoundFuncProsupportSimplify(const yaap::BoundFunctionExpression &fn);

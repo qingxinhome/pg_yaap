@@ -763,8 +763,13 @@ CaseFoldAsciiKernelFn(EvalCtx &ctx, EvalBatch &batch, const SerializedExprStep &
 		if (ref.len == 0)
 			return EvalStringRef::MakeEmpty();
 		const char *ptr = EvalStringDataPtr(ref, writer != nullptr ? writer->ArenaBase() : arena.StringArenaData());
-		buf.resize(ref.len);
-		for (uint32_t i = 0; i < ref.len; ++i)
+		uint32_t eff_len = ref.len;
+		if (const void *nul = std::memchr(ptr, '\0', eff_len))
+			eff_len = static_cast<uint32_t>(static_cast<const char *>(nul) - ptr);
+		if (eff_len == 0)
+			return EvalStringRef::MakeEmpty();
+		buf.resize(eff_len);
+		for (uint32_t i = 0; i < eff_len; ++i)
 		{
 			const unsigned char c = static_cast<unsigned char>(ptr[i]);
 			if constexpr (ToLower)

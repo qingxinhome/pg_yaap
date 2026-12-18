@@ -569,6 +569,35 @@ FilterPushdown::PushIntoCrossProduct(std::unique_ptr<LogicalOperator> filter_pla
 	SplitFiltersByChildTables(filter->expressions, left_tables, right_tables, false,
 							  keep_filters, left_filters, right_filters);
 
+	if (cross->children.size() == 2 && cross->children[0] && cross->children[1])
+	{
+		const bool right_may_gate =
+			IsSubtreeStaticallyEmpty(cross->children[1].get()) ||
+			SubtreeBlocksSubqueryPullup(cross->children[1].get()) ||
+			IsDummyRootedGateSubtree(cross->children[1].get());
+		const bool left_may_gate =
+			IsSubtreeStaticallyEmpty(cross->children[0].get()) ||
+			SubtreeBlocksSubqueryPullup(cross->children[0].get()) ||
+			IsDummyRootedGateSubtree(cross->children[0].get());
+		auto hold_runtime_folded_throwing = [&](std::vector<std::unique_ptr<Expression>> &side_filters,
+												bool sibling_may_gate) {
+			if (!sibling_may_gate || side_filters.empty())
+				return;
+			std::vector<std::unique_ptr<Expression>> safe;
+			safe.reserve(side_filters.size());
+			for (auto &f : side_filters)
+			{
+				if (ExprMayThrow(f.get()) && ExprHasNonNotNullRuntimeDerivedConst(f.get()))
+					keep_filters.push_back(std::move(f));
+				else
+					safe.push_back(std::move(f));
+			}
+			side_filters = std::move(safe);
+		};
+		hold_runtime_folded_throwing(left_filters, right_may_gate);
+		hold_runtime_folded_throwing(right_filters, left_may_gate);
+	}
+
 	if (!left_filters.empty())
 		cross->children[0] = Rewrite(MakeFilterNode(std::move(cross->children[0]), std::move(left_filters)));
 	if (!right_filters.empty())
@@ -668,6 +697,12 @@ FilterPushdown::PushIntoProjection(std::unique_ptr<LogicalOperator> filter_plan)
 		cursor != nullptr &&
 		!IsDummyRootedGateSubtree(cursor) &&
 		!SubtreeBlocksSubqueryPullup(cursor);
+	if (cursor != nullptr &&
+		cursor->type == LogicalOperatorType::LOGICAL_WINDOW &&
+		LogicalWindowTargetlistMayThrow(*projection, static_cast<const LogicalWindow &>(*cursor)))
+	{
+		return MakeFilterNode(std::move(projection_plan), std::move(filter->expressions));
+	}
 
 	std::map<BindingKey, Expression *> replacements;
 	for (size_t i = 0; i < projection->expressions.size(); ++i)
@@ -1227,6 +1262,40 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 			};
 		reject_throwing_setop_filters(left_filters);
 		reject_throwing_setop_filters(right_filters);
+
+		if ((join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI ||
+			 join->join_type == JOIN_ANTI) &&
+			join->children.size() == 2 && join->children[0] && join->children[1])
+		{
+			const bool right_may_gate =
+				(join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI ||
+				 join->join_type == JOIN_ANTI) &&
+				(IsSubtreeStaticallyEmpty(join->children[1].get()) ||
+				 SubtreeBlocksSubqueryPullup(join->children[1].get()) ||
+				 IsDummyRootedGateSubtree(join->children[1].get()));
+			const bool left_may_gate =
+				(join->join_type == JOIN_INNER || join->join_type == JOIN_SEMI) &&
+				(IsSubtreeStaticallyEmpty(join->children[0].get()) ||
+				 SubtreeBlocksSubqueryPullup(join->children[0].get()) ||
+				 IsDummyRootedGateSubtree(join->children[0].get()));
+			auto hold_runtime_folded_throwing = [&](std::vector<std::unique_ptr<Expression>> &side_filters,
+													bool sibling_may_gate) {
+				if (!sibling_may_gate || side_filters.empty())
+					return;
+				std::vector<std::unique_ptr<Expression>> safe;
+				safe.reserve(side_filters.size());
+				for (auto &f : side_filters)
+				{
+					if (ExprMayThrow(f.get()) && ExprHasNonNotNullRuntimeDerivedConst(f.get()))
+						keep_filters.push_back(std::move(f));
+					else
+						safe.push_back(std::move(f));
+				}
+				side_filters = std::move(safe);
+			};
+			hold_runtime_folded_throwing(left_filters, right_may_gate);
+			hold_runtime_folded_throwing(right_filters, left_may_gate);
+		}
 
 		if (join->join_type == JOIN_SINGLE && !left_filters.empty())
 		{

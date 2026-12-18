@@ -308,15 +308,30 @@ class TestFalsePositiveGuards(unittest.TestCase):
         self.assertEqual(out_skip.category, STATUS_SKIP_NON_DETERMINISTIC)
         self.assertIsNone(out_skip.bug_status)
 
-        # Same query executed by YAAP must still report BUG_INTERNAL_ERROR
-        h_yaap = self._make_mock_harness(
+        # Known vanilla PG C user-input elog(ERROR) XX000 (acldefault / interval_scale)
+        # invoked via YAAP host adapter on non-repeatable TABLESAMPLE is also skipped,
+        # while any unrecognized XX000 on YAAP still reports BUG_INTERNAL_ERROR.
+        h_yaap_pg_builtin = self._make_mock_harness(
             pg_res=SessionResult(ok=True, rows=[]),
-            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="unrecognized object type abbreviation:"),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="unrecognized object type abbreviation: a"),
             explain_res=exp_yaap,
         )
-        out_yaap = h_yaap.evaluate_statement(sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False)
-        self.assertEqual(out_yaap.category, BUG_INTERNAL_ERROR)
-        self.assertEqual(out_yaap.bug_status, BUG_INTERNAL_ERROR)
+        out_yaap_pg_builtin = h_yaap_pg_builtin.evaluate_statement(
+            sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False
+        )
+        self.assertEqual(out_yaap_pg_builtin.category, STATUS_SKIP_NON_DETERMINISTIC)
+        self.assertIsNone(out_yaap_pg_builtin.bug_status)
+
+        h_yaap_unknown_xx = self._make_mock_harness(
+            pg_res=SessionResult(ok=True, rows=[]),
+            yaap_res=SessionResult(ok=False, sqlstate="XX000", error_msg="unexpected executor invariant failure"),
+            explain_res=exp_yaap,
+        )
+        out_yaap_unknown_xx = h_yaap_unknown_xx.evaluate_statement(
+            sql_ts, analyze_sql_determinism(sql_ts), recover_on_crash=False
+        )
+        self.assertEqual(out_yaap_unknown_xx.category, BUG_INTERNAL_ERROR)
+        self.assertEqual(out_yaap_unknown_xx.bug_status, BUG_INTERNAL_ERROR)
 
         # pg_fallback with pg_yaap-originated XX000 must still report BUG_INTERNAL_ERROR
         h_hook = self._make_mock_harness(
@@ -871,6 +886,16 @@ class TestNonUtf8AndBoundedLogTail(unittest.TestCase):
         k1 = _canonical_sort_key(("{[1.0000000,2.5000000),[10.00000,20.000]}",), (NUMMULTIRANGEOID,))
         k2 = _canonical_sort_key(("{[1.0,2.5),[10,20]}",), (NUMMULTIRANGEOID,))
         self.assertEqual(k1, k2)
+
+
+
+
+class TestSqlsmithRun50097And50099Fixes(unittest.TestCase):
+    def test_raw_memcmp_comparators_marked_volatile(self):
+        from tests.release_qualification.sqlsmith_diff import analyze_sql_determinism
+        for fn in ("gin_compare_jsonb", "bttextcmp", "bpcharcmp", "byteacmp"):
+            props = analyze_sql_determinism(f"SELECT pg_catalog.{fn}(NULL, NULL)")
+            self.assertTrue(props.has_volatile_hint, fn)
 
 
 if __name__ == "__main__":

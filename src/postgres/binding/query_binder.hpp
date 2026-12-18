@@ -72,6 +72,7 @@ private:
 	std::unique_ptr<yaap::LogicalOperator> BindFromNode(::Node *pg_node);
 	std::unique_ptr<yaap::LogicalOperator> BindSetOperation(::Query *pg_query, ::Node *setop_node);
 	std::unique_ptr<yaap::Expression> BindExpression(::Node *pg_expr);
+	std::unique_ptr<yaap::Expression> BindFilterExpression(::Node *pg_expr);
 	void VerifyImmutableConstNumericFits128Bit(
 		::Node *pg_expr,
 		uint32_t func_oid,
@@ -126,6 +127,7 @@ private:
 	std::set<int> nullable_rtis_;
 	std::map<std::pair<int, int>, ::Const *> pulled_up_rte_consts_;
 	bool substituting_pulled_up_consts_ = false;
+	bool in_filter_truth_context_ = false;
 	bool has_grouping_sets_ = false;
 	std::set<const ::Node *> verified_const_numeric_nodes_;
 	std::vector<uint32_t> owned_referenced_relids_;

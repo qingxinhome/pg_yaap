@@ -118,6 +118,25 @@ WindowExprMayThrow(const WindowExprNode &we) noexcept
 }
 
 bool
+LogicalWindowTargetlistMayThrow(const LogicalProjection &proj,
+								const LogicalWindow &win) noexcept
+{
+	for (const auto &pe : proj.expressions)
+	{
+		if (ExprMayThrow(pe.get()))
+			return true;
+	}
+	if (WindowClausesMayThrow(win))
+		return true;
+	for (const auto &we : win.window_exprs)
+	{
+		if (WindowExprMayThrow(we))
+			return true;
+	}
+	return false;
+}
+
+bool
 ProjectionExprRefsThrowingWindow(const Expression *expr, const LogicalOperator *child)
 {
 	if (!expr || !child)

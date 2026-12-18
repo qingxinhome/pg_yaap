@@ -801,15 +801,100 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		nullptr,
 		HashJoinMatchMode::INNER,
 		false);
+	const uint16_t probe_logical_count = in.logical_count();
+	const uint16_t *probe_sel = in.has_selection ? in.sel_rows() : nullptr;
+	struct SegmentReadLeaseGuard {
+		dsa_area *dsa = nullptr;
+		dsa_pointer arena_dp = InvalidDsaPointer;
+		buffer::YaapSharedSegmentReadLease lease{};
+		bool active = false;
+		~SegmentReadLeaseGuard()
+		{
+			Release();
+		}
+		void Release() noexcept
+		{
+			if (active)
+			{
+				buffer::YaapSharedSegmentReleaseRead(dsa, arena_dp, &lease);
+				active = false;
+			}
+		}
+	};
+
 	if (payload->segment_backed)
 	{
 		out.reset();
-		while (op_state.probe_row_idx < in.count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+		if (DsaPointerIsValid(payload->segment_first_desc_dp))
+		{
+			auto *first_seg = static_cast<buffer::YaapSharedSegmentDesc *>(
+				dsa_get_address(ctx.dsa, payload->segment_first_desc_dp));
+			if (first_seg != nullptr && !DsaPointerIsValid(first_seg->chain_next_dp))
+			{
+				SegmentReadLeaseGuard lease_guard{ctx.dsa, payload->segment_arena_dp, {}, false};
+				AcquireCrossProductSegmentRead(ctx, payload, first_seg, &lease_guard.lease);
+				lease_guard.active = true;
+				auto *segment_tdc = const_cast<TupleDataCollection *>(
+					static_cast<const TupleDataCollection *>(lease_guard.lease.data));
+				const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
+				uint16_t batch_count = 0;
+				uint16_t matched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const uint8_t *matched_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
+				const TupleDataCollection *matched_build_row_tdcs[PIPELINE_DEFAULT_CHUNK_SIZE];
+				if (row_count == 0)
+				{
+					op_state.probe_row_idx = probe_logical_count;
+					op_state.segment_row_idx = 0;
+				}
+				while (op_state.probe_row_idx < probe_logical_count &&
+					   batch_count < PIPELINE_DEFAULT_CHUNK_SIZE)
+				{
+					if (PipelineCancelRequestedEvery(ctx, op_state.probe_row_idx))
+						break;
+					const uint16_t phys_probe_row =
+						(probe_sel != nullptr) ? probe_sel[op_state.probe_row_idx] : op_state.probe_row_idx;
+					while (op_state.segment_row_idx < row_count &&
+						   batch_count < PIPELINE_DEFAULT_CHUNK_SIZE)
+					{
+						matched_probe_rows[batch_count] = phys_probe_row;
+						matched_build_rows[batch_count] =
+							TupleDataCollectionGetRowConst(segment_tdc, op_state.segment_row_idx++);
+						matched_build_row_tdcs[batch_count] = segment_tdc;
+						++batch_count;
+					}
+					if (op_state.segment_row_idx >= row_count)
+					{
+						op_state.segment_row_idx = 0;
+						++op_state.probe_row_idx;
+					}
+				}
+				if (batch_count > 0)
+				{
+					CopyRowsByResolvedMappingBatch(in, matched_probe_rows, matched_build_row_tdcs,
+						matched_build_rows, op_state.output_state.resolved_output_columns.data(),
+						op_state.output_state.output_column_count, out, 0, batch_count);
+					out.count = batch_count;
+				}
+				lease_guard.Release();
+				if (op_state.probe_row_idx >= probe_logical_count)
+				{
+					op_state.probe_row_idx = 0;
+					op_state.segment_desc_dp = InvalidDsaPointer;
+					op_state.segment_row_idx = 0;
+					op_state.current_input_drained = out.count > 0;
+				}
+				return out.count > 0 ? OperatorResultType::HAVE_MORE_OUTPUT
+									 : OperatorResultType::NEED_MORE_INPUT;
+			}
+		}
+		while (op_state.probe_row_idx < probe_logical_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 		{
 			if (PipelineCancelRequestedEvery(ctx, op_state.probe_row_idx))
 				break;
 			if (!DsaPointerIsValid(op_state.segment_desc_dp))
 				op_state.segment_desc_dp = payload->segment_first_desc_dp;
+			const uint16_t phys_probe_row =
+				(probe_sel != nullptr) ? probe_sel[op_state.probe_row_idx] : op_state.probe_row_idx;
 			while (DsaPointerIsValid(op_state.segment_desc_dp) &&
 				   out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 			{
@@ -817,14 +902,15 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 					dsa_get_address(ctx.dsa, op_state.segment_desc_dp));
 				if (segment == nullptr)
 					YAAP_ERROR("pg_yaap: cross product probe segment missing");
-				buffer::YaapSharedSegmentReadLease lease{};
-				AcquireCrossProductSegmentRead(ctx, payload, segment, &lease);
+				SegmentReadLeaseGuard lease_guard{ctx.dsa, payload->segment_arena_dp, {}, false};
+				AcquireCrossProductSegmentRead(ctx, payload, segment, &lease_guard.lease);
+				lease_guard.active = true;
 				auto *segment_tdc = const_cast<TupleDataCollection *>(
-					static_cast<const TupleDataCollection *>(lease.data));
+					static_cast<const TupleDataCollection *>(lease_guard.lease.data));
 				const uint32_t row_count = pg_atomic_read_u32(&segment_tdc->row_count);
 				if (op_state.segment_row_idx >= row_count)
 				{
-					buffer::YaapSharedSegmentReleaseRead(ctx.dsa, payload->segment_arena_dp, &lease);
+					lease_guard.Release();
 					op_state.segment_desc_dp = segment->chain_next_dp;
 					op_state.segment_row_idx = 0;
 					continue;
@@ -836,7 +922,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				while (op_state.segment_row_idx < row_count &&
 					   out.count + batch_count < PIPELINE_DEFAULT_CHUNK_SIZE)
 				{
-					matched_probe_rows[batch_count] = op_state.probe_row_idx;
+					matched_probe_rows[batch_count] = phys_probe_row;
 					matched_build_rows[batch_count] =
 						TupleDataCollectionGetRowConst(segment_tdc, op_state.segment_row_idx++);
 					matched_build_row_tdcs[batch_count] = segment_tdc;
@@ -849,7 +935,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 						op_state.output_state.output_column_count, out, out.count, batch_count);
 					out.count += batch_count;
 				}
-				buffer::YaapSharedSegmentReleaseRead(ctx.dsa, payload->segment_arena_dp, &lease);
+				lease_guard.Release();
 				if (op_state.segment_row_idx >= row_count)
 				{
 					op_state.segment_desc_dp = segment->chain_next_dp;
@@ -862,7 +948,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 				op_state.segment_row_idx = 0;
 			}
 		}
-		if (op_state.probe_row_idx >= in.count)
+		if (op_state.probe_row_idx >= probe_logical_count)
 		{
 			op_state.probe_row_idx = 0;
 			op_state.segment_desc_dp = InvalidDsaPointer;
@@ -874,10 +960,12 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 
 	out.reset();
 	const uint32_t build_row_count = pg_atomic_read_u32(&build_rows->row_count);
-	while (op_state.probe_row_idx < in.count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
+	while (op_state.probe_row_idx < probe_logical_count && out.count < PIPELINE_DEFAULT_CHUNK_SIZE)
 	{
 		if (PipelineCancelRequestedEvery(ctx, op_state.probe_row_idx))
 			break;
+		const uint16_t phys_probe_row =
+			(probe_sel != nullptr) ? probe_sel[op_state.probe_row_idx] : op_state.probe_row_idx;
 		uint16_t batch_count = 0;
 		uint16_t matched_probe_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
 		const uint8_t *matched_build_rows[PIPELINE_DEFAULT_CHUNK_SIZE];
@@ -885,7 +973,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		while (op_state.build_row_idx < build_row_count &&
 			   out.count + batch_count < PIPELINE_DEFAULT_CHUNK_SIZE)
 		{
-			matched_probe_rows[batch_count] = op_state.probe_row_idx;
+			matched_probe_rows[batch_count] = phys_probe_row;
 			matched_build_rows[batch_count] = TupleDataCollectionGetRowConst(build_rows, op_state.build_row_idx);
 			matched_build_row_tdcs[batch_count] = build_rows;
 			++batch_count;
@@ -911,7 +999,7 @@ ExecCrossProduct::Execute(ExecCtx &ctx, PipelineChunk &in, PipelineChunk &out, O
 		}
 	}
 
-	if (op_state.probe_row_idx >= in.count)
+	if (op_state.probe_row_idx >= probe_logical_count)
 	{
 		op_state.probe_row_idx = 0;
 		op_state.build_row_idx = 0;

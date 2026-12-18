@@ -1496,11 +1496,17 @@ CompileHashJoinNode(const PhysicalHashJoin &join,
 		build_source_op != nullptr && IsPhysicalDummyRootedGate(*build_source_op);
 	const bool hj_probe_non_throwing =
 		probe_source_op != nullptr && IsPhysicalSubtreeNonThrowing(*probe_source_op);
+	const bool hj_uncorrelated_zero_key_gate =
+		!swap_sides &&
+		join.conditions.empty() &&
+		probe_keys.empty() &&
+		build_keys.empty() &&
+		deferred_post_join_filters.empty();
 	if (!has_delim_correlation &&
 		(join_mode == pg_yaap::pipeline::HashJoinMatchMode::INNER ||
 		 join_mode == pg_yaap::pipeline::HashJoinMatchMode::SEMI) &&
 		probe_source_op != nullptr &&
-		(swap_sides || hj_build_is_gate || hj_probe_non_throwing))
+		(swap_sides || hj_build_is_gate || hj_probe_non_throwing || hj_uncorrelated_zero_key_gate))
 	{
 		/* Always gate the probe MetaPipeline members: they already depend on
 		 * `build_pid` via `AddDependency(probe_pid, build_pid)` above, so
@@ -1581,6 +1587,89 @@ IsPhysicalExplicitOnetimeGate(const PhysicalOperator &op) noexcept
 }
 
 static bool
+PhysicalExprListHasPlanTimeFalseOrNull(const std::vector<Expression *> &exprs) noexcept
+{
+	for (const Expression *e : exprs)
+	{
+		if (e == nullptr || e->type != ExpressionType::BOUND_CONSTANT)
+			continue;
+		const auto *c = static_cast<const BoundConstantExpression *>(e);
+		if (c->IsFromRuntimeContradiction() || (c->IsRuntimeDerived() && !c->IsFromNotNullTest()))
+			continue;
+		if (c->IsNull())
+			return true;
+		if (c->return_type.id == yaap::core::LogicalTypeId::BOOLEAN &&
+			((c->val.HasInt64() && c->val.GetInt64() == 0) ||
+			 c->Text() == "false" || c->Text() == "FALSE" || c->Text() == "f" || c->Text() == "0"))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+IsPhysicalPlanTimePullUpEmpty(const PhysicalOperator &op) noexcept
+{
+	switch (op.type)
+	{
+		case yaap::PhysicalOperatorType::LIMIT:
+		case yaap::PhysicalOperatorType::WINDOW:
+		case yaap::PhysicalOperatorType::DISTINCT:
+		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
+		case yaap::PhysicalOperatorType::SET_OPERATION:
+		case yaap::PhysicalOperatorType::MATERIALIZED_CTE:
+		case yaap::PhysicalOperatorType::RECURSIVE_CTE:
+			return false;
+		case yaap::PhysicalOperatorType::VALUES_SCAN:
+			return static_cast<const PhysicalValuesScan &>(op).rows.empty();
+		case yaap::PhysicalOperatorType::TABLE_SCAN:
+			return PhysicalExprListHasPlanTimeFalseOrNull(
+				static_cast<const PhysicalTableScan &>(op).filters);
+		case yaap::PhysicalOperatorType::FILTER:
+		{
+			const auto &flt = static_cast<const PhysicalFilter &>(op);
+			if (PhysicalExprListHasPlanTimeFalseOrNull(flt.expressions))
+				return true;
+			return flt.children.size() == 1 && flt.children[0] != nullptr &&
+				   IsPhysicalPlanTimePullUpEmpty(*flt.children[0]);
+		}
+		case yaap::PhysicalOperatorType::PROJECTION:
+		case yaap::PhysicalOperatorType::ORDER_BY:
+		case yaap::PhysicalOperatorType::EXPAND_ROWS:
+			return op.children.size() == 1 && op.children[0] != nullptr &&
+				   IsPhysicalPlanTimePullUpEmpty(*op.children[0]);
+		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
+			return op.children.size() == 2 && op.children[0] != nullptr && op.children[1] != nullptr &&
+				   (IsPhysicalPlanTimePullUpEmpty(*op.children[0]) ||
+					IsPhysicalPlanTimePullUpEmpty(*op.children[1]));
+		case yaap::PhysicalOperatorType::HASH_JOIN:
+		{
+			const auto &hj = static_cast<const PhysicalHashJoin &>(op);
+			if (op.children.size() != 2 || op.children[0] == nullptr || op.children[1] == nullptr)
+				return false;
+			if (hj.join_type == yaap::JOIN_INNER &&
+				PhysicalExprListHasPlanTimeFalseOrNull(hj.conditions))
+				return true;
+			const bool l_empty = IsPhysicalPlanTimePullUpEmpty(*op.children[0]);
+			const bool r_empty = IsPhysicalPlanTimePullUpEmpty(*op.children[1]);
+			if (hj.join_type == yaap::JOIN_INNER || hj.join_type == yaap::JOIN_SEMI)
+				return l_empty || r_empty;
+			if (hj.join_type == yaap::JOIN_LEFT || hj.join_type == yaap::JOIN_ANTI ||
+				hj.join_type == yaap::JOIN_MARK || hj.join_type == yaap::JOIN_SINGLE)
+				return l_empty;
+			if (hj.join_type == yaap::JOIN_RIGHT)
+				return r_empty;
+			if (hj.join_type == yaap::JOIN_FULL)
+				return l_empty && r_empty;
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
+static bool
 IsPhysicalDummyRootedGate(const PhysicalOperator &op)
 {
 	if (IsPhysicalExplicitOnetimeGate(op))
@@ -1598,15 +1687,30 @@ IsPhysicalDummyRootedGate(const PhysicalOperator &op)
 					return false;
 				cur = cur->children[0].get();
 				continue;
+			case yaap::PhysicalOperatorType::CROSS_PRODUCT:
+				return cur->children.size() == 2 &&
+					   cur->children[0] != nullptr &&
+					   cur->children[1] != nullptr &&
+					   (IsPhysicalDummyRootedGate(*cur->children[0]) ||
+						IsPhysicalDummyRootedGate(*cur->children[1]));
 			case yaap::PhysicalOperatorType::HASH_JOIN:
 			{
 				const auto &hj = static_cast<const PhysicalHashJoin &>(*cur);
-				if ((hj.join_type == yaap::JOIN_SINGLE || hj.join_type == yaap::JOIN_SEMI ||
-				     hj.join_type == yaap::JOIN_ANTI || hj.join_type == yaap::JOIN_MARK) &&
-				    cur->children.size() == 2 && cur->children[0] != nullptr)
+				if (cur->children.size() == 2 && cur->children[0] != nullptr)
 				{
-					cur = cur->children[0].get();
-					continue;
+					if (hj.join_type == yaap::JOIN_INNER || hj.join_type == yaap::JOIN_SEMI)
+					{
+						return IsPhysicalDummyRootedGate(*cur->children[0]) ||
+							   (cur->children[1] != nullptr &&
+								IsPhysicalDummyRootedGate(*cur->children[1]));
+					}
+					if (hj.join_type == yaap::JOIN_SINGLE ||
+						hj.join_type == yaap::JOIN_ANTI ||
+						hj.join_type == yaap::JOIN_MARK)
+					{
+						cur = cur->children[0].get();
+						continue;
+					}
 				}
 				return false;
 			}
@@ -1671,6 +1775,63 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 	return true;
 }
 
+static bool
+PhysicalSubtreeHasPullupBarrier(const PhysicalOperator &op) noexcept
+{
+	const PhysicalOperator *cur = &op;
+	while (cur != nullptr)
+	{
+		switch (cur->type)
+		{
+			case yaap::PhysicalOperatorType::LIMIT:
+			case yaap::PhysicalOperatorType::WINDOW:
+			case yaap::PhysicalOperatorType::DISTINCT:
+			case yaap::PhysicalOperatorType::HASH_GROUP_BY:
+			case yaap::PhysicalOperatorType::SET_OPERATION:
+			case yaap::PhysicalOperatorType::VALUES_SCAN:
+			case yaap::PhysicalOperatorType::EXPAND_ROWS:
+			case yaap::PhysicalOperatorType::MATERIALIZED_CTE:
+			case yaap::PhysicalOperatorType::RECURSIVE_CTE:
+			case yaap::PhysicalOperatorType::DUMMY_SCAN:
+				return true;
+			case yaap::PhysicalOperatorType::PROJECTION:
+				if (IsPhysicalExplicitOnetimeGate(*cur) ||
+					cur->children.size() != 1 || cur->children[0] == nullptr)
+					return true;
+				cur = cur->children[0].get();
+				continue;
+			case yaap::PhysicalOperatorType::FILTER:
+			case yaap::PhysicalOperatorType::ORDER_BY:
+				if (cur->children.size() != 1 || cur->children[0] == nullptr)
+					return false;
+				cur = cur->children[0].get();
+				continue;
+			default:
+				return false;
+		}
+	}
+	return false;
+}
+
+static bool
+IsPhysicalPreJoinSubtreeNonThrowing(const PhysicalOperator &op)
+{
+	if (PhysicalSubtreeHasPullupBarrier(op))
+		return false;
+	const PhysicalOperator *cur = &op;
+	bool unwrapped_proj = false;
+	while (cur != nullptr &&
+		   cur->type == yaap::PhysicalOperatorType::PROJECTION &&
+		   !IsPhysicalExplicitOnetimeGate(*cur) &&
+		   cur->children.size() == 1 &&
+		   cur->children[0] != nullptr)
+	{
+		unwrapped_proj = true;
+		cur = cur->children[0].get();
+	}
+	return unwrapped_proj && cur != nullptr && IsPhysicalSubtreeNonThrowing(*cur);
+}
+
 bool
 CompileCrossProductNode(const PhysicalCrossProduct &join,
 						LoweringContext &lctx,
@@ -1686,15 +1847,33 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 
 	const bool left_is_onetime = IsPhysicalExplicitOnetimeGate(*join.children[0]);
 	const bool right_is_onetime = IsPhysicalExplicitOnetimeGate(*join.children[1]);
-	const bool left_is_gate = left_is_onetime || IsPhysicalDummyRootedGate(*join.children[0]);
-	const bool right_is_gate = right_is_onetime || IsPhysicalDummyRootedGate(*join.children[1]);
 	const bool left_non_throwing = IsPhysicalSubtreeNonThrowing(*join.children[0]);
 	const bool right_non_throwing = IsPhysicalSubtreeNonThrowing(*join.children[1]);
+	const bool left_pullup_empty =
+		left_non_throwing && IsPhysicalPlanTimePullUpEmpty(*join.children[0]);
+	const bool right_pullup_empty =
+		right_non_throwing && IsPhysicalPlanTimePullUpEmpty(*join.children[1]);
+	const bool left_is_gate =
+		left_is_onetime || left_pullup_empty || IsPhysicalDummyRootedGate(*join.children[0]);
+	const bool right_is_gate =
+		right_is_onetime || right_pullup_empty || IsPhysicalDummyRootedGate(*join.children[1]);
+	const bool left_prejoin_safe =
+		left_non_throwing || IsPhysicalPreJoinSubtreeNonThrowing(*join.children[0]);
+	const bool right_prejoin_safe =
+		right_non_throwing || IsPhysicalPreJoinSubtreeNonThrowing(*join.children[1]);
 	const size_t left_est = join.children[0]->estimated_cardinality;
 	const size_t right_est = join.children[1]->estimated_cardinality;
 
 	bool swap_sides = false;
-	if (right_is_onetime && !left_is_onetime)
+	if (right_pullup_empty && !left_pullup_empty)
+	{
+		swap_sides = false;
+	}
+	else if (left_pullup_empty && !right_pullup_empty)
+	{
+		swap_sides = true;
+	}
+	else if (right_is_onetime && !left_is_onetime)
 	{
 		swap_sides = false;
 	}
@@ -1710,15 +1889,15 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	{
 		swap_sides = true;
 	}
-	else if (!left_non_throwing || !right_non_throwing)
+	else if (!left_prejoin_safe || !right_prejoin_safe)
 	{
-		if (left_non_throwing && !right_non_throwing)
+		if (left_prejoin_safe && !right_prejoin_safe)
 		{
 			/* A runtime-empty safe `left` branch must gate a throwing `right`
 			 * branch regardless of `left_est`. */
 			swap_sides = true;
 		}
-		else if (!left_non_throwing && right_non_throwing)
+		else if (!left_prejoin_safe && right_prejoin_safe)
 		{
 			/* When `right` is non-throwing and smaller than `left`, building on
 			 * `right` (`swap_sides = false`) avoids materializing a huge `left`
@@ -1821,7 +2000,7 @@ CompileCrossProductNode(const PhysicalCrossProduct &join,
 	cp_desc.shared_channel_id = cp_ch_id;
 	cp_desc.secondary_channel_id = pipeline::kInvalidRuntimeId;
 	const bool build_is_gate = swap_sides ? left_is_gate : right_is_gate;
-	const bool probe_non_throwing = swap_sides ? right_non_throwing : left_non_throwing;
+	const bool probe_non_throwing = swap_sides ? right_prejoin_safe : left_prejoin_safe;
 	lctx.builder->SetSinkPrebuilt(build_child.pipeline_id, cp_desc);
 	lctx.builder->AddDependency(probe_child.pipeline_id, build_child.pipeline_id);
 	for (uint32_t pid = probe_first_pid; pid < probe_end_pid; ++pid)

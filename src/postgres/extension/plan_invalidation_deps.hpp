@@ -8,6 +8,6 @@
 namespace pg_yaap {
 
 void AppendUniquePlanOid(std::vector<uint32_t> &dst, uint32_t oid);
-void CollectOptimizerPlanDeps(const yaap::PhysicalOperator *root, OptimizerPlanBundle &bundle);
+void CollectOptimizerPlanDeps(yaap::PhysicalOperator *root, OptimizerPlanBundle &bundle);
 
 }  // namespace pg_yaap

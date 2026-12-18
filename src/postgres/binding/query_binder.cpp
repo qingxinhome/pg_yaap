@@ -858,14 +858,14 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 		std::vector<std::unique_ptr<yaap::Expression>> where_parts;
 		if (pg_query->jointree->quals != nullptr)
 		{
-			auto filter_expr = BindExpression(pg_query->jointree->quals);
+			auto filter_expr = BindFilterExpression(pg_query->jointree->quals);
 			if (!filter_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind WHERE condition");
 			where_parts.push_back(std::move(filter_expr));
 		}
 		for (::Node *hw : having_where_nodes)
 		{
-			auto hw_expr = BindExpression(hw);
+			auto hw_expr = BindFilterExpression(hw);
 			if (!hw_expr)
 				throw yaap::UnsupportedQueryException("Failed to bind transferred HAVING condition");
 			where_parts.push_back(std::move(hw_expr));
@@ -895,7 +895,7 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 		std::unique_ptr<yaap::Expression> rem_having;
 		if (having_keep_nodes.size() == 1)
 		{
-			rem_having = BindExpression(having_keep_nodes[0]);
+			rem_having = BindFilterExpression(having_keep_nodes[0]);
 			if (!rem_having)
 				throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
 		}
@@ -905,7 +905,7 @@ QueryBinder::BindQuery(::Query *pg_query, bool preserve_targetlist_throwing_expr
 			conj->return_type = LogicalType::Boolean();
 			for (::Node *hk : having_keep_nodes)
 			{
-				auto hk_expr = BindExpression(hk);
+				auto hk_expr = BindFilterExpression(hk);
 				if (!hk_expr)
 					throw yaap::UnsupportedQueryException("Failed to bind HAVING condition");
 				conj->children.push_back(std::move(hk_expr));
