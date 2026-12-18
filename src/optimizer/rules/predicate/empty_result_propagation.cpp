@@ -12,9 +12,11 @@ namespace {
 std::unique_ptr<BoundConstantExpression>
 MakeFalseConstant(bool from_runtime_contradiction)
 {
-	auto c = std::make_unique<BoundConstantExpression>(core::Value::Boolean(false));
-	c->from_runtime_contradiction = from_runtime_contradiction;
-	return c;
+	return std::make_unique<BoundConstantExpression>(
+		core::Value::Boolean(false),
+		from_runtime_contradiction
+			? ConstProvenance::RUNTIME_CONTRADICTION
+			: ConstProvenance::LITERAL);
 }
 
 }  // namespace

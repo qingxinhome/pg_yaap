@@ -19,19 +19,21 @@ extern "C" {
 #include <unordered_map>
 #include <unordered_set>
 
-#include "postgres/binding/optimizer_plan_bundle.hpp"
-#include "postgres/binding/plan_capability_validator.hpp"
-#include "postgres/binding/query_binder.hpp"
-#include "postgres/catalog/partition_pruner.hpp"
-#include "postgres/catalog/pg_access_path.hpp"
-#include "postgres/catalog/pg_stats_provider.hpp"
-#include "postgres/functions/function_binder.hpp"
-#include "postgres/compat/pg_cpp_guard.hpp"
+#include "compiler/optimizer_plan_bundle.hpp"
+#include "compiler/pipeline_compiler.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/physical/physical_planner.hpp"
 #include "optimizer/planner/logical_planner.hpp"
 #include "optimizer/rules/logical_optimizer.hpp"
-#include "compiler/pipeline_compiler.hpp"
+#include "plan_invalidation_deps.hpp"
+#include "postgres/binding/plan_capability_validator.hpp"
+#include "postgres/binding/plan_time_validator.h"
+#include "postgres/binding/query_binder.hpp"
+#include "postgres/catalog/partition_pruner.hpp"
+#include "postgres/catalog/pg_access_path.hpp"
+#include "postgres/catalog/pg_stats_provider.hpp"
+#include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/functions/function_binder.hpp"
 
 #include "optimizer_registry.hpp"
 
@@ -92,9 +94,8 @@ TryBuildOptimizerPlanCpp(Query *parse,
 	try
 	{
 		auto bundle = std::make_unique<OptimizerPlanBundle>();
+		bundle->runtime_partition_prune_fn = &yaap::postgres::PrunePartitionedTableScan;
 
-		const uint64_t host_bind_epoch_before =
-			yaap::postgres::FunctionBinder::HostAdapterBindEpoch();
 		yaap::postgres::QueryBinder binder(bundle->type_registry, nullptr, bound_params);
 		auto logical_plan = binder.BindQuery(parse);
 		if (!logical_plan)
@@ -103,7 +104,7 @@ TryBuildOptimizerPlanCpp(Query *parse,
 						  "pg_yaap: host query binding returned null");
 			return BuildPlanOutcome::FATAL_ERROR;
 		}
-		if (yaap::postgres::FunctionBinder::HostAdapterBindEpoch() != host_bind_epoch_before ||
+		if (binder.SawHostAdapterBound() ||
 			yaap::SubtreeUsesHostAdapterFunction(logical_plan.get()))
 		{
 			ErrorData *const_rethrow = nullptr;

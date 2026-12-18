@@ -239,7 +239,8 @@ CompileBranchPlan(const yaap::PhysicalOperator &branch_op,
 		sess.bundle.precompiled_cache.get(),
 		&sess.compile_error,
 		pg_yaap_parallel_max_workers > 1,
-		pg_yaap_hash_join_partition_probe};
+		pg_yaap_hash_join_partition_probe,
+		sess.bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(branch_op, lctx, br) || !br.valid())
 		return yaap::core::FrozenCompiledPlan{};
 	if (!sess.params_published || param_collector.specs.size() != sess.published_param_count)
@@ -311,7 +312,8 @@ MaterializeExternalMaterializedCte(const PhysicalMaterializedCTE &cte,
 		sess.bundle.precompiled_cache.get(),
 		&sess.compile_error,
 		pg_yaap_parallel_max_workers > 1,
-		pg_yaap_hash_join_partition_probe};
+		pg_yaap_hash_join_partition_probe,
+		sess.bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(*cte.children[0], lctx, producer_out) || !producer_out.valid())
 		return false;
 	if (!sess.params_published || param_collector.specs.size() != sess.published_param_count)

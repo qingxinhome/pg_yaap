@@ -48,8 +48,8 @@ SerializeExpression(const Expression *expression)
 		}
 		case ExpressionType::BOUND_PARAM: {
 			const auto *p = static_cast<const BoundParamExpression *>(expression);
-			ss << "param(" << p->param_id << ":" << p->type_tag << ":" << p->typmod << ":"
-			   << p->collation_tag << ")";
+			ss << "param(" << static_cast<unsigned>(p->param_kind) << ":" << p->param_id << ":"
+			   << p->type_tag << ":" << p->typmod << ":" << p->collation_tag << ")";
 			break;
 		}
 		case ExpressionType::BOUND_FUNCTION: {
@@ -178,8 +178,8 @@ CanonicalizeExpr(const Expression *expr,
 		}
 		case ExpressionType::BOUND_PARAM: {
 			const auto *p = static_cast<const BoundParamExpression *>(expr);
-			ss << "P:" << p->param_id << ":" << p->type_tag << ":" << p->typmod << ":"
-			   << p->collation_tag << ":" << p->Hash();
+			ss << "P:" << static_cast<unsigned>(p->param_kind) << ":" << p->param_id << ":"
+			   << p->type_tag << ":" << p->typmod << ":" << p->collation_tag << ":" << p->Hash();
 			break;
 		}
 		case ExpressionType::BOUND_FUNCTION: {

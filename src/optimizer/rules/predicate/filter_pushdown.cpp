@@ -29,9 +29,11 @@ namespace {
 std::unique_ptr<BoundConstantExpression>
 MakeFalseConstant(bool from_runtime_contradiction)
 {
-	auto c = std::make_unique<BoundConstantExpression>(core::Value::Boolean(false));
-	c->from_runtime_contradiction = from_runtime_contradiction;
-	return c;
+	return std::make_unique<BoundConstantExpression>(
+		core::Value::Boolean(false),
+		from_runtime_contradiction
+			? ConstProvenance::RUNTIME_CONTRADICTION
+			: ConstProvenance::LITERAL);
 }
 
 const LogicalOperator *
@@ -1277,7 +1279,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 							col = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
 							con = UnwrapConstantExpr(fn->children[0].get());
 						}
-						if (col && con && !con->IsNull() && !IsParamConstant(con))
+						if (col && con && !con->IsNull())
 							left_const_eqs[ToBindingKey(col->binding)] = con;
 					}
 					if (!left_const_eqs.empty())
@@ -1933,7 +1935,7 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 					return e;
 				};
 				auto parse_pos_int = [](const BoundConstantExpression *c, int64_t &out) -> bool {
-					if (!c || c->IsNull() || IsParamConstant(c))
+					if (!c || c->IsNull())
 						return false;
 					if (c->val.HasInt64())
 					{

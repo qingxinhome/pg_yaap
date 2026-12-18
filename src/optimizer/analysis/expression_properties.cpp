@@ -99,19 +99,11 @@ IsAlwaysNonNullState(NullEvalState s) noexcept
 }  // namespace
 
 bool
-IsParamConstant(const BoundConstantExpression *c) noexcept
-{
-	return c != nullptr && !c->IsNull() && c->Text().size() >= 6 &&
-		   c->Text().compare(0, 6, "param$") == 0;
-}
-
-bool
 IsNullConstantExpr(const Expression *expr) noexcept
 {
 	if (expr == nullptr || expr->type != ExpressionType::BOUND_CONSTANT)
 		return false;
-	const auto *c = static_cast<const BoundConstantExpression *>(expr);
-	return c->IsNull() && !IsParamConstant(c);
+	return static_cast<const BoundConstantExpression *>(expr)->IsNull();
 }
 
 bool
@@ -127,7 +119,7 @@ TryGetBoolConstantValue(const Expression *expr, bool &out) noexcept
 	if (expr == nullptr || expr->type != ExpressionType::BOUND_CONSTANT)
 		return false;
 	const auto *c = static_cast<const BoundConstantExpression *>(expr);
-	if (c->IsNull() || IsParamConstant(c) || c->return_type.id != core::LogicalTypeId::BOOLEAN)
+	if (c->IsNull() || c->return_type.id != core::LogicalTypeId::BOOLEAN)
 		return false;
 	if (c->val.HasInt64())
 	{
@@ -180,7 +172,7 @@ TryExtractConstNonNegInt64(const Expression *expr, int64_t &out) noexcept
 	if (expr == nullptr || expr->type != ExpressionType::BOUND_CONSTANT)
 		return false;
 	const auto *c = static_cast<const BoundConstantExpression *>(expr);
-	if (c->IsNull() || IsParamConstant(c))
+	if (c->IsNull())
 		return false;
 	if (c->val.HasInt64())
 	{
@@ -212,8 +204,6 @@ IsZeroOrNullOffsetExpr(const Expression *expr) noexcept
 	if (expr->type != ExpressionType::BOUND_CONSTANT)
 		return false;
 	const auto *c = static_cast<const BoundConstantExpression *>(expr);
-	if (IsParamConstant(c))
-		return false;
 	if (c->IsNull())
 		return true;
 	int64_t v = -1;
@@ -226,8 +216,6 @@ IsConstFalseOrNullFilterExpr(const Expression *expr) noexcept
 	if (expr == nullptr || expr->type != ExpressionType::BOUND_CONSTANT)
 		return false;
 	const auto *c = static_cast<const BoundConstantExpression *>(expr);
-	if (IsParamConstant(c))
-		return false;
 	if (c->IsNull())
 		return true;
 	if (c->return_type.id == core::LogicalTypeId::BOOLEAN)
@@ -245,8 +233,7 @@ IsPlanTimeConstFalseOrNullFilterExpr(const Expression *expr) noexcept
 {
 	if (!IsConstFalseOrNullFilterExpr(expr))
 		return false;
-	const auto *c = static_cast<const BoundConstantExpression *>(expr);
-	return !c->runtime_derived && !c->from_runtime_contradiction;
+	return static_cast<const BoundConstantExpression *>(expr)->IsPlanTimeLiteral();
 }
 
 bool
@@ -255,9 +242,9 @@ IsRestrictionAlwaysFalseFilterExpr(const Expression *expr) noexcept
 	if (!IsConstFalseOrNullFilterExpr(expr))
 		return false;
 	const auto *c = static_cast<const BoundConstantExpression *>(expr);
-	if (c->from_runtime_contradiction)
+	if (c->IsFromRuntimeContradiction())
 		return false;
-	if (c->runtime_derived && !c->from_not_null_test)
+	if (c->IsRuntimeDerived() && !c->IsFromNotNullTest())
 		return false;
 	return true;
 }
@@ -352,7 +339,6 @@ IsExpressionStaticallyTrue(const Expression *expr)
 	const auto *c0 = UnwrapConstantExpr(fn->children[0].get());
 	const auto *c1 = UnwrapConstantExpr(fn->children[1].get());
 	if (!c0 || !c1 || c0->IsNull() || c1->IsNull() ||
-		IsParamConstant(c0) || IsParamConstant(c1) ||
 		IsNanConstant(c0) || IsNanConstant(c1))
 	{
 		return false;
@@ -371,7 +357,7 @@ IsExpressionStaticallyFalse(const Expression *expr)
 	if (expr->type == ExpressionType::BOUND_CONSTANT)
 	{
 		const auto *c = static_cast<const BoundConstantExpression *>(expr);
-		if (IsParamConstant(c) || (c->runtime_derived && !c->from_not_null_test))
+		if (c->IsRuntimeDerived() && !c->IsFromNotNullTest())
 			return false;
 		return IsConstFalseOrNullFilterExpr(expr);
 	}
@@ -433,7 +419,6 @@ IsExpressionStaticallyFalse(const Expression *expr)
 	const auto *c0 = UnwrapConstantExpr(fn->children[0].get());
 	const auto *c1 = UnwrapConstantExpr(fn->children[1].get());
 	if (!c0 || !c1 || c0->IsNull() || c1->IsNull() ||
-		IsParamConstant(c0) || IsParamConstant(c1) ||
 		IsNanConstant(c0) || IsNanConstant(c1))
 	{
 		return false;
@@ -517,7 +502,7 @@ HasContradictoryConjuncts(const std::vector<std::unique_ptr<Expression>> &exprs)
 			else if (op == ">") op = "<";
 			else if (op == ">=") op = "<=";
 		}
-		if (!col || !con || IsParamConstant(con) || IsNanConstant(con))
+		if (!col || !con || IsNanConstant(con))
 			return false;
 		const bool is_cross_width_int_cmp =
 			col->return_type.IsIntegral() && con->return_type.IsIntegral() &&
@@ -878,7 +863,7 @@ ExprHasRuntimeDerivedConst(const Expression *expr) noexcept
 	switch (expr->type)
 	{
 		case ExpressionType::BOUND_CONSTANT:
-			return static_cast<const BoundConstantExpression *>(expr)->runtime_derived;
+			return static_cast<const BoundConstantExpression *>(expr)->IsRuntimeDerived();
 		case ExpressionType::BOUND_CAST:
 			return ExprHasRuntimeDerivedConst(
 				static_cast<const BoundCastExpression *>(expr)->child.get());
@@ -939,8 +924,6 @@ EvaluateExprUnderNullTables(const Expression *expr, const std::set<size_t> &null
 		}
 		case ExpressionType::BOUND_CONSTANT: {
 			const auto *c = static_cast<const BoundConstantExpression *>(expr);
-			if (IsParamConstant(c))
-				return NullEvalState::UNKNOWN;
 			if (c->IsNull())
 				return NullEvalState::ALWAYS_NULL;
 			bool bval = false;

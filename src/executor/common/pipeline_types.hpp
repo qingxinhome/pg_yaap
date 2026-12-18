@@ -17,7 +17,7 @@
 
 #include <cstdint>
 
-#include "expression/eval_batch.hpp"
+#include "eval/eval_batch.hpp"
 
 extern "C" {
 #include "postgres.h"

@@ -3,7 +3,7 @@
 #include "postgres/types/pg_edge_codec.hpp"
 #include "expression/expression.hpp"
 #include "functions/function_signature.hpp"
-#include "optimizer/logical_operator.hpp"
+#include "functions/window_function.hpp"
 #include "types/external_type.hpp"
 
 #include <cstdint>
@@ -149,8 +149,6 @@ public:
 	static yaap::WindowFunctionKind ClassifyWindow(
 		const std::string &win_name) noexcept;
 
-	static uint64_t HostAdapterBindEpoch() noexcept;
-	static void NoteHostAdapterBound() noexcept;
 };
 
 }  // namespace yaap::postgres

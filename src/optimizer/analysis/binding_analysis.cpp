@@ -387,4 +387,98 @@ IsSubset(const std::set<size_t> &candidate, const std::set<size_t> &container)
 	return true;
 }
 
+
+void
+CollectUniqueSubtreeColumnRefs(const LogicalOperator *op,
+							   const std::set<size_t> &allowed_tables,
+							   std::vector<ColumnBinding> &out)
+{
+	std::set<BindingKey> seen;
+	for (const auto &existing : out)
+		seen.insert(ToBindingKey(existing));
+
+	auto append_expr = [&](const Expression *expr) {
+		if (!expr)
+			return;
+		std::vector<ColumnBinding> refs;
+		CollectExpressionColumnRefs(expr, refs);
+		for (const auto &b : refs)
+		{
+			if (!allowed_tables.empty() && allowed_tables.count(b.table_index.index) == 0)
+				continue;
+			if (seen.insert(ToBindingKey(b)).second)
+				out.push_back(b);
+		}
+	};
+
+	auto walk = [&](auto &&self, const LogicalOperator *node) -> void {
+		if (!node)
+			return;
+		auto append_list = [&](const std::vector<std::unique_ptr<Expression>> &list) {
+			for (const auto &e : list)
+				append_expr(e.get());
+		};
+		switch (node->type)
+		{
+			case LogicalOperatorType::LOGICAL_GET:
+				append_list(static_cast<const LogicalGet *>(node)->filters);
+				break;
+			case LogicalOperatorType::LOGICAL_FILTER:
+				append_list(static_cast<const LogicalFilter *>(node)->expressions);
+				break;
+			case LogicalOperatorType::LOGICAL_PROJECTION:
+				append_list(static_cast<const LogicalProjection *>(node)->expressions);
+				break;
+			case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+				const auto *agg = static_cast<const LogicalAggregate *>(node);
+				append_list(agg->groups);
+				append_list(agg->expressions);
+				break;
+			}
+			case LogicalOperatorType::LOGICAL_DISTINCT:
+				append_list(static_cast<const LogicalDistinct *>(node)->expressions);
+				break;
+			case LogicalOperatorType::LOGICAL_ORDER:
+				for (const auto &o : static_cast<const LogicalOrder *>(node)->orders)
+					append_expr(o.expression.get());
+				break;
+			case LogicalOperatorType::LOGICAL_WINDOW: {
+				const auto *w = static_cast<const LogicalWindow *>(node);
+				append_list(w->partitions);
+				for (const auto &o : w->orders)
+					append_expr(o.expression.get());
+				for (const auto &we : w->window_exprs)
+				{
+					append_list(we.args);
+					append_expr(we.filter_expr.get());
+				}
+				break;
+			}
+			case LogicalOperatorType::LOGICAL_LIMIT: {
+				const auto *lim = static_cast<const LogicalLimit *>(node);
+				append_expr(lim->limit_count.get());
+				append_expr(lim->limit_offset.get());
+				break;
+			}
+			case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+				append_expr(static_cast<const LogicalExpandRows *>(node)->repeat_count.get());
+				break;
+			case LogicalOperatorType::LOGICAL_VALUES:
+				for (const auto &row : static_cast<const LogicalValues *>(node)->rows)
+					append_list(row);
+				break;
+			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+			case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+			case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+				append_list(static_cast<const LogicalComparisonJoin *>(node)->conditions);
+				break;
+			default:
+				break;
+		}
+		for (const auto &ch : node->children)
+			self(self, ch.get());
+	};
+	walk(walk, op);
+}
+
 }  // namespace yaap

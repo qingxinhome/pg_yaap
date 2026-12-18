@@ -4,7 +4,6 @@ extern "C" {
 #include "postgres.h"
 #include "access/heapam.h"
 #include "access/relscan.h"
-#include "catalog/pg_type_d.h"
 #include "executor/execdesc.h"
 #include "storage/block.h"
 #include "storage/read_stream.h"

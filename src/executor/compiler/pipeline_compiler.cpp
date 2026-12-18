@@ -64,7 +64,8 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 			nullptr,
 			&compile_reason,
 			multi_worker,
-			partition_probe};
+			partition_probe,
+			bundle.runtime_partition_prune_fn};
 		if (compiler_detail::CompileOptimizerNode(*bundle.physical_plan, lctx, root_stream) &&
 		    root_stream.valid() &&
 		    compiler_detail::AttachOutputSink(root_stream, lctx))
@@ -174,7 +175,8 @@ CompileOptimizerPlanWithExternalCtes(
 		bundle.precompiled_cache.get(),
 		reason_sink,
 		multi_worker,
-		partition_probe};
+		partition_probe,
+		bundle.runtime_partition_prune_fn};
 	if (!CompileOptimizerNode(*bundle.physical_plan, lctx, node) || !node.valid())
 	{
 		lctx.Fail("root physical operator lowering produced invalid pipeline stream");

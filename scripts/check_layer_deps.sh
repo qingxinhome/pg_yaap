@@ -128,6 +128,36 @@ check_zero_matches \
   --glob '*.{h,hpp,c,cpp}' src/core/
 
 check_zero_matches \
+  "src/core/ lower sublayers (util, types, vector, eval, functions) must not depend on expression/ or plan/" \
+  '#include\s+"(core/)?(expression|plan)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/util/ src/core/types/ src/core/vector/ src/core/eval/ src/core/functions/
+
+check_zero_matches \
+  "src/core/ lower sublayers (util, types, vector, eval) must not depend on functions/" \
+  '#include\s+"(core/)?functions/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/util/ src/core/types/ src/core/vector/ src/core/eval/
+
+check_zero_matches \
+  "src/core/ base sublayers (util, types) must not depend on vector/ or eval/" \
+  '#include\s+"(core/)?(vector|eval)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/util/ src/core/types/
+
+check_zero_matches \
+  "src/core/expression/ must not depend on plan/" \
+  '#include\s+"(core/)?plan/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/core/expression/
+
+check_zero_matches \
+  "Legacy \"param\$\" pseudo-constant string workarounds are forbidden across src/ and tests/" \
+  '"param\$' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/ tests/
+
+check_zero_matches \
   "PG_VERSION_NUM and fmgroids.h are restricted to lower src/postgres/ (excluding extension/)" \
   "(PG_VERSION_NUM|fmgroids\.h)" \
   --glob '*.{h,hpp,c,cpp}' \
@@ -229,6 +259,12 @@ check_zero_matches \
   src/executor/buffer_manager/
 
 check_zero_matches \
+  "src/executor/ must not depend on postgres/{binding,catalog,functions,routing,extension}/ or type_binder.hpp" \
+  '#include\s+"(postgres/(binding|catalog|functions|routing|extension)/|postgres/types/type_binder\.hpp)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/executor/
+
+check_zero_matches \
   "Lower src/postgres/ modules must not depend on src/executor/" \
   '#include\s+"(executor|common|vector|buffer_manager|row_store|runtime|compiler|operators)/' \
   --glob '*.{h,hpp,c,cpp}' \
@@ -237,10 +273,51 @@ check_zero_matches \
 
 check_zero_matches \
   "src/core/, src/executor/, and lower src/postgres/ must not depend on src/postgres/extension/" \
-  '(postgres/extension/|#include\s+"(optimizer_registry\.hpp|optimizer_registry\.h|execute\.h|state\.h)")' \
+  '(postgres/extension/|#include\s+"(optimizer_registry\.hpp|optimizer_registry\.h|custom_scan\.h|host_adapter_init\.h|plan_invalidation_deps\.hpp|execute\.h|state\.h)")' \
   --glob '*.{h,hpp,c,cpp}' \
   --glob '!src/postgres/extension/**' \
   src/
+
+check_zero_matches \
+  "src/postgres/compat/ and src/postgres/types/ must not depend on higher postgres sublayers or YAAP optimizer" \
+  '#include\s+"(postgres/(functions|catalog|binding|routing|extension)/|optimizer/.*\.hpp)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/compat/ src/postgres/types/
+
+check_zero_matches \
+  "src/postgres/compat/ must not depend on src/postgres/types/" \
+  '#include\s+"postgres/types/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/compat/
+
+check_zero_matches \
+  "src/postgres/functions/ must not depend on catalog/, binding/, routing/, extension/, or YAAP optimizer" \
+  '#include\s+"(postgres/(catalog|binding|routing|extension)/|optimizer/)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/functions/
+
+check_zero_matches \
+  "src/postgres/catalog/ must not depend on binding/, routing/, or extension/" \
+  '#include\s+"postgres/(binding|routing|extension)/' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/catalog/
+
+check_zero_matches \
+  "src/postgres/binding/ must not depend on routing/, extension/, or direct heap/buffer/prosupport internals" \
+  '(#include\s+"postgres/(routing|extension)/|access/heapam\.h|access/tableam\.h|storage/bufmgr\.h|nodes/supportnodes\.h)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/binding/
+
+check_zero_matches \
+  "src/postgres/routing/ must remain an isolated outer query-routing layer (only compat/ and PG parse/planner headers)" \
+  '#include\s+"(postgres/(types|functions|catalog|binding|extension)/|optimizer/.*\.hpp)' \
+  --glob '*.{h,hpp,c,cpp}' \
+  src/postgres/routing/
+
+check_zero_matches \
+  "src/postgres/extension/pg_yaap.c must stay a thin hook dispatcher without catalog, clause-walker, or tuplestore internals" \
+  '#include\s+"(access/table\.h|access/relation\.h|catalog/pg_index\.h|optimizer/clauses\.h|utils/syscache\.h|utils/lsyscache\.h|utils/tuplestore\.h)"' \
+  src/postgres/extension/pg_yaap.c
 
 check_zero_matches \
   "Removed src/optimizer/logical/ directory must not be included anywhere" \

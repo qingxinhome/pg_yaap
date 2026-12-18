@@ -53,6 +53,10 @@ extern "C" {
 }
 
 #include "postgres/binding/query_binder.hpp"
+#include "optimizer/analysis/output_schema.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
+#include "optimizer/analysis/binding_analysis.hpp"
+#include "optimizer/analysis/expression_properties.hpp"
 #include "postgres/compat/pg_compat.h"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/functions/function_binder.hpp"

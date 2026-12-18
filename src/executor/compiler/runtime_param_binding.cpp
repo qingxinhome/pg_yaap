@@ -134,6 +134,8 @@ EvalBoundParam(const yaap::BoundParamExpression *p,
 			   const yaap::core::TypeRegistry &reg,
 			   yaap::core::Value &out_val)
 {
+	if (p != nullptr && !p->IsExtern())
+		return false;
 	if (p == nullptr)
 		return false;
 	return EvalBoundParamSpec(p->param_id, p->type_tag, p->typmod, p->collation_tag, p->return_type, params, reg, out_val);
@@ -401,6 +403,8 @@ RuntimeParamCollector::Bind(const yaap::Expression &expr,
 	if (expr.type == yaap::ExpressionType::BOUND_PARAM)
 	{
 		const auto *p = static_cast<const yaap::BoundParamExpression *>(&expr);
+		if (!p->IsExtern())
+			return false;
 		spec.kind = yaap::core::RuntimeParamSourceKind::PARAM_EXTERN;
 		spec.param_id_or_op = p->param_id;
 		spec.pg_type_tag = p->type_tag;

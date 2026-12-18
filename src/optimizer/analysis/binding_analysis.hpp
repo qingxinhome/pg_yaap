@@ -60,6 +60,10 @@ void CollectUniqueExpressionColumnRefs(const Expression *expression, std::vector
 void CollectReferencedTables(const Expression *expression, std::set<size_t> &table_indexes);
 
 void CollectSubtreeBindings(const LogicalOperator *op, std::set<BindingKey> &out);
+void CollectUniqueSubtreeColumnRefs(
+	const LogicalOperator *op,
+	const std::set<size_t> &allowed_tables,
+	std::vector<ColumnBinding> &out);
 void CollectReferencedBindingsOutside(const LogicalOperator *op,
 									  const std::set<const LogicalOperator *> &skip_nodes,
 									  std::set<BindingKey> &out);

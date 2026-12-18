@@ -16,7 +16,6 @@ namespace yaap {
  * rejection, and exception property analyzers over Expression ASTs.
  */
 
-bool IsParamConstant(const BoundConstantExpression *c) noexcept;
 bool IsNullConstantExpr(const Expression *expr) noexcept;
 bool IsNanConstant(const BoundConstantExpression *c) noexcept;
 

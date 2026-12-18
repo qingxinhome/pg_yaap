@@ -16,7 +16,7 @@ extern "C" {
 
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
-#include "expression/eval_batch.hpp"
+#include "eval/eval_batch.hpp"
 
 namespace pg_yaap
 {

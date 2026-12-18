@@ -6,12 +6,8 @@ using namespace binder_detail;
 
 namespace {
 
-std::vector<yaap::ColumnBinding> CollectColumnBindings(yaap::Expression *expression,
+std::vector<yaap::ColumnBinding> CollectColumnBindings(const yaap::Expression *expression,
 													   const std::set<size_t> &allowed_tables);
-void CollectColumnBindingsInternal(yaap::Expression *expression,
-								   const std::set<size_t> &allowed_tables,
-								   std::vector<yaap::ColumnBinding> &bindings,
-								   std::set<std::pair<size_t, size_t>> &seen);
 
 std::string
 DerivedTableName(yaap::Expression *expression, const std::string &fallback)
@@ -49,178 +45,21 @@ MakeProducedOutput(yaap::ColumnBinding binding,
 	return output;
 }
 
-void
-CollectColumnBindingsInternal(yaap::Expression *expression,
-							  const std::set<size_t> &allowed_tables,
-							  std::vector<yaap::ColumnBinding> &bindings,
-							  std::set<std::pair<size_t, size_t>> &seen)
-{
-	if (!expression)
-		return;
-	switch (expression->type)
-	{
-		case yaap::ExpressionType::BOUND_COLUMN_REF:
-		{
-			auto *column = static_cast<yaap::BoundColumnRefExpression *>(expression);
-			if (allowed_tables.empty() ||
-				allowed_tables.find(column->binding.table_index.index) != allowed_tables.end())
-			{
-				auto key = std::make_pair(column->binding.table_index.index,
-										  column->binding.column_index.index);
-				if (seen.insert(key).second)
-					bindings.push_back(column->binding);
-			}
-			break;
-		}
-		case yaap::ExpressionType::BOUND_FUNCTION:
-		{
-			auto *fn = static_cast<yaap::BoundFunctionExpression *>(expression);
-			for (auto &ch : fn->children)
-				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
-			if (fn->filter_expr)
-				CollectColumnBindingsInternal(fn->filter_expr.get(), allowed_tables, bindings, seen);
-			break;
-		}
-		case yaap::ExpressionType::BOUND_AGGREGATE:
-		{
-			auto *agg = static_cast<yaap::BoundAggregateExpression *>(expression);
-			for (auto &ch : agg->children)
-				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
-			if (agg->filter_expr)
-				CollectColumnBindingsInternal(agg->filter_expr.get(), allowed_tables, bindings, seen);
-			for (auto &ok : agg->order_by)
-				CollectColumnBindingsInternal(ok.expr.get(), allowed_tables, bindings, seen);
-			for (auto &da : agg->direct_args)
-				CollectColumnBindingsInternal(da.get(), allowed_tables, bindings, seen);
-			break;
-		}
-		case yaap::ExpressionType::BOUND_CONJUNCTION:
-			for (auto &ch : static_cast<yaap::BoundConjunctionExpression *>(expression)->children)
-				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
-			break;
-		case yaap::ExpressionType::BOUND_SUBQUERY:
-			for (auto &ch : static_cast<yaap::BoundSubqueryExpression *>(expression)->children)
-				CollectColumnBindingsInternal(ch.get(), allowed_tables, bindings, seen);
-			break;
-		case yaap::ExpressionType::BOUND_CASE:
-		{
-			auto *c = static_cast<yaap::BoundCaseExpression *>(expression);
-			for (auto &chk : c->case_checks)
-			{
-				CollectColumnBindingsInternal(chk.when_expr.get(), allowed_tables, bindings, seen);
-				CollectColumnBindingsInternal(chk.then_expr.get(), allowed_tables, bindings, seen);
-			}
-			CollectColumnBindingsInternal(c->else_expr.get(), allowed_tables, bindings, seen);
-			break;
-		}
-		case yaap::ExpressionType::BOUND_CAST:
-			CollectColumnBindingsInternal(
-				static_cast<yaap::BoundCastExpression *>(expression)->child.get(),
-				allowed_tables, bindings, seen);
-			break;
-		default:
-			break;
-	}
-}
-
 std::vector<yaap::ColumnBinding>
-CollectColumnBindings(yaap::Expression *expression, const std::set<size_t> &allowed_tables)
+CollectColumnBindings(const yaap::Expression *expression, const std::set<size_t> &allowed_tables)
 {
-	std::vector<yaap::ColumnBinding> bindings;
-	std::set<std::pair<size_t, size_t>> seen;
-	CollectColumnBindingsInternal(expression, allowed_tables, bindings, seen);
-	return bindings;
-}
-
-void
-CollectCorrelatedColumnsFromPlanImpl(yaap::LogicalOperator *op,
-								 const std::set<size_t> &allowed_tables,
-								 std::vector<yaap::ColumnBinding> &bindings,
-								 std::set<std::pair<size_t, size_t>> &seen)
-{
-	if (!op)
-		return;
-	auto collect_list = [&](std::vector<std::unique_ptr<yaap::Expression>> &exprs) {
-		for (auto &e : exprs)
-		{
-			for (const auto &b : CollectColumnBindings(e.get(), allowed_tables))
-			{
-				if (seen.insert({b.table_index.index, b.column_index.index}).second)
-					bindings.push_back(b);
-			}
-		}
-	};
-	switch (op->type)
+	std::vector<yaap::ColumnBinding> all_refs;
+	yaap::CollectUniqueExpressionColumnRefs(expression, all_refs);
+	if (allowed_tables.empty())
+		return all_refs;
+	std::vector<yaap::ColumnBinding> filtered;
+	filtered.reserve(all_refs.size());
+	for (const auto &b : all_refs)
 	{
-		case yaap::LogicalOperatorType::LOGICAL_GET:
-			collect_list(static_cast<yaap::LogicalGet *>(op)->filters);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_FILTER:
-			collect_list(static_cast<yaap::LogicalFilter *>(op)->expressions);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
-			collect_list(static_cast<yaap::LogicalProjection *>(op)->expressions);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-		{
-			auto *agg = static_cast<yaap::LogicalAggregate *>(op);
-			collect_list(agg->groups);
-			collect_list(agg->expressions);
-			break;
-		}
-		case yaap::LogicalOperatorType::LOGICAL_DISTINCT:
-			collect_list(static_cast<yaap::LogicalDistinct *>(op)->expressions);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_ORDER:
-			for (auto &o : static_cast<yaap::LogicalOrder *>(op)->orders)
-				CollectColumnBindingsInternal(o.expression.get(), allowed_tables, bindings, seen);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
-		{
-			auto *w = static_cast<yaap::LogicalWindow *>(op);
-			collect_list(w->partitions);
-			for (auto &o : w->orders)
-				CollectColumnBindingsInternal(o.expression.get(), allowed_tables, bindings, seen);
-			for (auto &we : w->window_exprs)
-			{
-				collect_list(we.args);
-				if (we.filter_expr)
-				{
-					for (const auto &b : CollectColumnBindings(we.filter_expr.get(), allowed_tables))
-					{
-						if (seen.insert({b.table_index.index, b.column_index.index}).second)
-							bindings.push_back(b);
-					}
-				}
-			}
-			break;
-		}
-		case yaap::LogicalOperatorType::LOGICAL_LIMIT:
-		{
-			auto *lim = static_cast<yaap::LogicalLimit *>(op);
-			CollectColumnBindingsInternal(lim->limit_count.get(), allowed_tables, bindings, seen);
-			CollectColumnBindingsInternal(lim->limit_offset.get(), allowed_tables, bindings, seen);
-			break;
-		}
-		case yaap::LogicalOperatorType::LOGICAL_EXPAND_ROWS:
-			CollectColumnBindingsInternal(
-				static_cast<yaap::LogicalExpandRows *>(op)->repeat_count.get(),
-				allowed_tables, bindings, seen);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_VALUES:
-			for (auto &row : static_cast<yaap::LogicalValues *>(op)->rows)
-				collect_list(row);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
-			collect_list(static_cast<yaap::LogicalComparisonJoin *>(op)->conditions);
-			break;
-		default:
-			break;
+		if (allowed_tables.count(b.table_index.index) != 0)
+			filtered.push_back(b);
 	}
-	for (auto &ch : op->children)
-		CollectCorrelatedColumnsFromPlanImpl(ch.get(), allowed_tables, bindings, seen);
+	return filtered;
 }
 
 bool
@@ -324,26 +163,22 @@ RewriteSubqueryParams(std::unique_ptr<yaap::Expression> expression,
 			cast->child = RewriteSubqueryParams(std::move(cast->child), outputs, matched_outputs, had_invalid_param);
 			return expression;
 		}
-		case yaap::ExpressionType::BOUND_CONSTANT:
+		case yaap::ExpressionType::BOUND_PARAM:
 		{
-			auto *c = static_cast<yaap::BoundConstantExpression *>(expression.get());
-			if (!c->IsNull() && c->Text().rfind("param$", 0) == 0)
+			auto *p = static_cast<yaap::BoundParamExpression *>(expression.get());
+			if (p->IsSublink())
 			{
-				const char *num_str = c->Text().c_str() + 6;
-				char *end = nullptr;
-				const unsigned long long col_num = std::strtoull(num_str, &end, 10);
-				if (end == num_str || (end != nullptr && *end != '\0') ||
-					col_num < 1 || col_num > outputs.size())
+				if (p->param_id < 1 || static_cast<size_t>(p->param_id) > outputs.size())
 				{
 					had_invalid_param = true;
 					return expression;
 				}
-				const size_t out_idx = static_cast<size_t>(col_num - 1);
+				const size_t out_idx = static_cast<size_t>(p->param_id - 1);
 				matched_outputs.insert(out_idx);
 				const auto &output = outputs[out_idx];
 				const LogicalType rt = output.logical_type.IsValid()
 					? output.logical_type
-					: c->return_type;
+					: p->return_type;
 				return std::make_unique<yaap::BoundColumnRefExpression>(
 					output.binding, "subquery", output.name, rt);
 			}
@@ -881,62 +716,14 @@ std::vector<yaap::ColumnBinding>
 CollectCorrelatedColumnsFromPlan(yaap::LogicalOperator *op, const std::set<size_t> &allowed_tables)
 {
 	std::vector<yaap::ColumnBinding> bindings;
-	std::set<std::pair<size_t, size_t>> seen;
-	CollectCorrelatedColumnsFromPlanImpl(op, allowed_tables, bindings, seen);
+	yaap::CollectUniqueSubtreeColumnRefs(op, allowed_tables, bindings);
 	return bindings;
 }
 
 void
 CollectOutputTables(yaap::LogicalOperator *op, std::set<size_t> &table_indexes)
 {
-	if (!op)
-		return;
-	switch (op->type)
-	{
-		case yaap::LogicalOperatorType::LOGICAL_GET:
-			table_indexes.insert(static_cast<yaap::LogicalGet *>(op)->table_index.index);
-			return;
-		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
-			table_indexes.insert(static_cast<yaap::LogicalProjection *>(op)->table_index.index);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-		{
-			auto *agg = static_cast<yaap::LogicalAggregate *>(op);
-			table_indexes.insert(agg->group_index.index);
-			table_indexes.insert(agg->aggregate_index.index);
-			break;
-		}
-		case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
-			table_indexes.insert(static_cast<yaap::LogicalSetOperation *>(op)->table_index.index);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
-			table_indexes.insert(static_cast<yaap::LogicalWindow *>(op)->table_index.index);
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_DELIM_GET:
-			table_indexes.insert(static_cast<yaap::LogicalDelimGet *>(op)->table_index.index);
-			return;
-		case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
-			if (op->children.size() == 2)
-				CollectOutputTables(op->children[1].get(), table_indexes);
-			return;
-		case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
-			if (op->children.size() == 3)
-				CollectOutputTables(op->children[2].get(), table_indexes);
-			return;
-		case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
-			table_indexes.insert(static_cast<yaap::LogicalCTERef *>(op)->table_index.index);
-			return;
-		case yaap::LogicalOperatorType::LOGICAL_DUMMY:
-			table_indexes.insert(static_cast<yaap::LogicalDummyScan *>(op)->table_index.index);
-			return;
-		case yaap::LogicalOperatorType::LOGICAL_VALUES:
-			table_indexes.insert(static_cast<yaap::LogicalValues *>(op)->table_index.index);
-			return;
-		default:
-			break;
-	}
-	for (auto &ch : op->children)
-		CollectOutputTables(ch.get(), table_indexes);
+	yaap::CollectOutputTables(op, table_indexes);
 }
 
 std::string
@@ -971,7 +758,7 @@ ExpressionSemanticKey(yaap::Expression *expression)
 		case yaap::ExpressionType::BOUND_PARAM:
 		{
 			auto *p = static_cast<yaap::BoundParamExpression *>(expression);
-			ss << "param:" << p->param_id;
+			ss << (p->IsSublink() ? "sublink_param:" : "param:") << p->param_id;
 			break;
 		}
 		case yaap::ExpressionType::BOUND_FUNCTION:
@@ -1136,65 +923,7 @@ ConjoinGuardExprs(const yaap::Expression *lhs, std::unique_ptr<yaap::Expression>
 bool
 IsSubqueryProvablyAtMostOneRow(const yaap::LogicalOperator *op)
 {
-	while (op != nullptr)
-	{
-		switch (op->type)
-		{
-			case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
-			case yaap::LogicalOperatorType::LOGICAL_FILTER:
-			case yaap::LogicalOperatorType::LOGICAL_ORDER:
-				if (op->children.size() != 1 || op->children[0] == nullptr)
-					return false;
-				op = op->children[0].get();
-				continue;
-			case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
-				if (op->children.size() != 2 || op->children[1] == nullptr)
-					return false;
-				op = op->children[1].get();
-				continue;
-			case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
-				if (op->children.size() != 3 || op->children[2] == nullptr)
-					return false;
-				op = op->children[2].get();
-				continue;
-			case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-			{
-				const auto *agg = static_cast<const yaap::LogicalAggregate *>(op);
-				return agg->groups.empty();
-			}
-			case yaap::LogicalOperatorType::LOGICAL_DUMMY:
-				return true;
-			case yaap::LogicalOperatorType::LOGICAL_VALUES:
-				return static_cast<const yaap::LogicalValues *>(op)->rows.size() <= 1;
-			case yaap::LogicalOperatorType::LOGICAL_LIMIT:
-			{
-				const auto *lim = static_cast<const yaap::LogicalLimit *>(op);
-				if (lim->limit_with_ties || !lim->limit_count)
-					return false;
-				const yaap::Expression *lc_expr = lim->limit_count.get();
-				while (lc_expr != nullptr && lc_expr->type == yaap::ExpressionType::BOUND_CAST &&
-					   lc_expr->return_type.IsIntegral())
-				{
-					lc_expr = static_cast<const yaap::BoundCastExpression *>(lc_expr)->child.get();
-				}
-				if (lc_expr == nullptr || lc_expr->type != yaap::ExpressionType::BOUND_CONSTANT)
-					return false;
-				const auto *c = static_cast<const yaap::BoundConstantExpression *>(lc_expr);
-				if (c->IsNull() || (c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0))
-					return false;
-				if (c->val.HasInt64())
-					return c->val.GetInt64() >= 0 && c->val.GetInt64() <= 1;
-				char *endp = nullptr;
-				errno = 0;
-				const long long parsed = std::strtoll(c->Text().c_str(), &endp, 10);
-				return errno == 0 && endp != c->Text().c_str() && *endp == '\0' &&
-					parsed >= 0 && parsed <= 1;
-			}
-			default:
-				return false;
-		}
-	}
-	return false;
+	return yaap::IsSubplanProvablyAtMostOneRow(op);
 }
 
 static bool
@@ -1207,96 +936,10 @@ IsGuaranteedNonThrowingExpr(const yaap::Expression *expr) noexcept
 bool
 IsGuaranteedNonThrowingSubplan(const yaap::LogicalOperator *op) noexcept
 {
-	if (!op)
-		return true;
-	auto all_safe = [](const std::vector<std::unique_ptr<yaap::Expression>> &exprs) noexcept {
-		for (const auto &e : exprs)
-			if (!IsGuaranteedNonThrowingExpr(e.get()))
-				return false;
-		return true;
-	};
-	switch (op->type)
-	{
-		case yaap::LogicalOperatorType::LOGICAL_GET:
-			if (!all_safe(static_cast<const yaap::LogicalGet *>(op)->filters))
-				return false;
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_FILTER:
-			if (!all_safe(static_cast<const yaap::LogicalFilter *>(op)->expressions))
-				return false;
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_PROJECTION:
-			if (!all_safe(static_cast<const yaap::LogicalProjection *>(op)->expressions))
-				return false;
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
-		{
-			const auto *agg = static_cast<const yaap::LogicalAggregate *>(op);
-			if (!all_safe(agg->groups) || !all_safe(agg->expressions))
-				return false;
-			break;
-		}
-		case yaap::LogicalOperatorType::LOGICAL_DISTINCT:
-			if (!all_safe(static_cast<const yaap::LogicalDistinct *>(op)->expressions))
-				return false;
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_ORDER:
-			for (const auto &o : static_cast<const yaap::LogicalOrder *>(op)->orders)
-				if (!IsGuaranteedNonThrowingExpr(o.expression.get()))
-					return false;
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_WINDOW:
-		{
-			const auto *w = static_cast<const yaap::LogicalWindow *>(op);
-			if (!all_safe(w->partitions))
-				return false;
-			for (const auto &o : w->orders)
-				if (!IsGuaranteedNonThrowingExpr(o.expression.get()))
-					return false;
-			for (const auto &we : w->window_exprs)
-			{
-				if (!all_safe(we.args) || !IsGuaranteedNonThrowingExpr(we.filter_expr.get()))
-					return false;
-			}
-			break;
-		}
-		case yaap::LogicalOperatorType::LOGICAL_LIMIT:
-		{
-			const auto *lim = static_cast<const yaap::LogicalLimit *>(op);
-			if (!IsGuaranteedNonThrowingExpr(lim->limit_count.get()) ||
-				!IsGuaranteedNonThrowingExpr(lim->limit_offset.get()))
-				return false;
-			break;
-		}
-		case yaap::LogicalOperatorType::LOGICAL_VALUES:
-			for (const auto &row : static_cast<const yaap::LogicalValues *>(op)->rows)
-				if (!all_safe(row))
-					return false;
-			break;
-		case yaap::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case yaap::LogicalOperatorType::LOGICAL_DELIM_JOIN:
-		{
-			const auto *j = static_cast<const yaap::LogicalComparisonJoin *>(op);
-			if (j->join_type == yaap::JOIN_SINGLE || !all_safe(j->conditions))
-				return false;
-			break;
-		}
-		case yaap::LogicalOperatorType::LOGICAL_DUMMY:
-		case yaap::LogicalOperatorType::LOGICAL_DELIM_GET:
-		case yaap::LogicalOperatorType::LOGICAL_CTE_REF:
-		case yaap::LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-		case yaap::LogicalOperatorType::LOGICAL_SET_OPERATION:
-		case yaap::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
-		case yaap::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
-			break;
-		default:
-			return false;
-	}
-	for (const auto &ch : op->children)
-		if (!IsGuaranteedNonThrowingSubplan(ch.get()))
-			return false;
-	return true;
+	return yaap::IsSubplanGuaranteedNonThrowing(
+		op,
+		/*allow_single_join_if_at_most_one=*/false,
+		/*allow_setop_and_cte=*/true);
 }
 
 static bool
@@ -2016,9 +1659,7 @@ BindFilterWithSubqueries(QueryBinder &binder,
 		if (!e || e->type != yaap::ExpressionType::BOUND_CONSTANT)
 			return false;
 		const auto *c = static_cast<const yaap::BoundConstantExpression *>(e);
-		if (!c->IsNull() && c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
-			return false;
-		if (c->runtime_derived && !(allow_onetime_gate && c->from_not_null_test))
+		if (c->IsRuntimeDerived() && !(allow_onetime_gate && c->IsFromNotNullTest()))
 			return false;
 		if (c->IsNull())
 			return true;
@@ -2050,7 +1691,6 @@ BindFilterWithSubqueries(QueryBinder &binder,
 						{
 							const auto *cc = static_cast<const yaap::BoundConstantExpression *>(inner);
 							if (!cc->IsNull() &&
-								!(cc->Text().size() >= 6 && cc->Text().compare(0, 6, "param$") == 0) &&
 								(cc->return_type.IsIntegral() || cc->return_type.id == LogicalTypeId::BOOLEAN))
 								return true;
 						}

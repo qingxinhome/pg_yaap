@@ -25,7 +25,7 @@ IsNullNonParamLimitExpr(const Expression *expr) noexcept
 	if (expr == nullptr)
 		return true;
 	const auto *c = UnwrapLimitConstExpr(expr);
-	return c != nullptr && c->IsNull() && !IsParamConstant(c);
+	return c != nullptr && c->IsNull();
 }
 
 bool
@@ -34,7 +34,7 @@ TryParseNonParamLimitUInt64(const Expression *expr, uint64_t &out) noexcept
 	if (expr == nullptr)
 		return false;
 	const auto *c = UnwrapLimitConstExpr(expr);
-	if (c == nullptr || c->IsNull() || IsParamConstant(c))
+	if (c == nullptr || c->IsNull())
 		return false;
 	if (core::TryParseLimitConstantUInt64(expr, out))
 		return true;
@@ -731,7 +731,7 @@ CollectKnownOutputConstants(
 				col = static_cast<const BoundColumnRefExpression *>(fn->children[1].get());
 				con = UnwrapConstantExpr(fn->children[0].get());
 			}
-			if (col && con && !con->IsNull() && !IsParamConstant(con))
+			if (col && con && !con->IsNull())
 				out[ToBindingKey(col->binding)] = con;
 		};
 		for (const auto &expr : exprs)
@@ -762,7 +762,7 @@ CollectKnownOutputConstants(
 				if (pe->type == ExpressionType::BOUND_CONSTANT)
 				{
 					const auto *con = static_cast<const BoundConstantExpression *>(pe);
-					if (!con->IsNull() && !IsParamConstant(con))
+					if (!con->IsNull())
 						out[{proj->table_index.index, i}] = con;
 				}
 				else if (pe->type == ExpressionType::BOUND_COLUMN_REF)

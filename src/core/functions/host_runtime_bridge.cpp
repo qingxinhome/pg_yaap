@@ -1,5 +1,5 @@
-#include "expression/eval_batch.hpp"
-#include "expression/host_runtime_bridge.hpp"
+#include "eval/eval_batch.hpp"
+#include "functions/host_runtime_bridge.hpp"
 
 #include <algorithm>
 #include <cstring>

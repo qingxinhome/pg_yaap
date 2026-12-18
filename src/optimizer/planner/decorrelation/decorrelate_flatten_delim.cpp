@@ -1480,8 +1480,7 @@ bool DecorrelateDependentJoin::FlattenDependentJoinWithDelimGet(
                             if (c->val.HasInt64()) {
                                 lv = c->val.GetInt64();
                                 have_lv = true;
-                            } else if (!c->Text().empty() &&
-                                       !(c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)) {
+                            } else if (!c->Text().empty()) {
                                 char* endp = nullptr;
                                 errno = 0;
                                 const long long parsed = std::strtoll(c->Text().c_str(), &endp, 10);

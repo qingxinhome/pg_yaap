@@ -56,7 +56,7 @@ MayTriggerProsupportOnConstArg(const BoundFunctionExpression *fn)
 		const auto *c = unwrap_const(ch.get());
 		if (!c)
 			continue;
-		if (!IsParamConstant(c) && !c->IsNull() &&
+		if (!c->IsNull() &&
 			(c->return_type.IsIntegral() || c->return_type.id == core::LogicalTypeId::BOOLEAN))
 		{
 			return true;
@@ -270,35 +270,31 @@ CanAdoptFoldedReturnType(const core::LogicalType &src, const core::LogicalType &
 std::unique_ptr<BoundConstantExpression>
 MakeFoldedConst(core::Value v, bool runtime_derived = false, bool from_not_null_test = false)
 {
-	auto c = std::make_unique<BoundConstantExpression>(std::move(v));
-	c->runtime_derived = runtime_derived;
-	c->from_not_null_test = from_not_null_test;
-	return c;
+	const ConstProvenance prov = from_not_null_test
+		? ConstProvenance::NOT_NULL_DERIVED
+		: (runtime_derived ? ConstProvenance::RUNTIME_DERIVED : ConstProvenance::LITERAL);
+	return std::make_unique<BoundConstantExpression>(std::move(v), prov);
 }
 
 bool
 IsRuntimeDerivedConst(const Expression *e) noexcept
 {
 	return e && e->type == ExpressionType::BOUND_CONSTANT &&
-		   static_cast<const BoundConstantExpression *>(e)->runtime_derived;
+		   static_cast<const BoundConstantExpression *>(e)->IsRuntimeDerived();
 }
 
 bool
 IsFromNotNullTestConst(const Expression *e) noexcept
 {
 	return e && e->type == ExpressionType::BOUND_CONSTANT &&
-		   static_cast<const BoundConstantExpression *>(e)->from_not_null_test;
+		   static_cast<const BoundConstantExpression *>(e)->IsFromNotNullTest();
 }
 
 void
 MarkConstRuntimeDerived(Expression *e, bool runtime_derived) noexcept
 {
 	if (runtime_derived && e && e->type == ExpressionType::BOUND_CONSTANT)
-	{
-		auto *c = static_cast<BoundConstantExpression *>(e);
-		c->runtime_derived = true;
-		c->from_not_null_test = false;
-	}
+		static_cast<BoundConstantExpression *>(e)->provenance = ConstProvenance::RUNTIME_DERIVED;
 }
 
 void
@@ -589,7 +585,6 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 					}
 					const bool is_non_null_const =
 						ch && ch->type == ExpressionType::BOUND_CONSTANT &&
-						!IsParamConstant(static_cast<const BoundConstantExpression *>(ch.get())) &&
 						!IsRuntimeDerivedConst(ch.get());
 					kept.push_back(std::move(ch));
 					if (is_non_null_const)
@@ -636,9 +631,8 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				{
 					const auto *c =
 						static_cast<const BoundConstantExpression *>(fn->children[0].get());
-					if (!IsParamConstant(c))
 					{
-						const bool rd = c->runtime_derived;
+						const bool rd = c->IsRuntimeDerived();
 						if (fn->function_name == "is_null" || fn->function_name == "is_unknown")
 						{
 							expr = MakeFoldedConst(core::Value::Boolean(c->IsNull()), rd);
@@ -700,7 +694,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				const auto *c0 = static_cast<const BoundConstantExpression *>(fn->children[0].get());
 				const auto *c1 = static_cast<const BoundConstantExpression *>(fn->children[1].get());
 				auto is_param_or_nan = [](const BoundConstantExpression *c) noexcept -> bool {
-					return c->IsNull() || IsParamConstant(c) || IsNanConstant(c);
+					return c->IsNull() || IsNanConstant(c);
 				};
 				auto is_reflexive_native_scalar_type = [](const core::LogicalType &t) noexcept -> bool {
 					switch (t.id)
@@ -738,7 +732,7 @@ FoldConstantNullExprImpl(std::unique_ptr<Expression> &expr,
 				{
 					expr = MakeFoldedConst(
 						core::Value::Boolean(true),
-						c0->runtime_derived || c1->runtime_derived);
+						c0->IsRuntimeDerived() || c1->IsRuntimeDerived());
 					return;
 				}
 			}
@@ -1017,9 +1011,7 @@ PruneConstantOrderKeysInPlan(std::unique_ptr<LogicalOperator> &plan, bool under_
 		return;
 
 	auto is_pure_constant_order_expr = [](const Expression *e) -> bool {
-		if (!e || e->type != ExpressionType::BOUND_CONSTANT)
-			return false;
-		return !IsParamConstant(static_cast<const BoundConstantExpression *>(e));
+		return e != nullptr && e->type == ExpressionType::BOUND_CONSTANT;
 	};
 
 	auto try_extract_static_limit_count = [](const Expression *e,
@@ -1054,8 +1046,6 @@ PruneConstantOrderKeysInPlan(std::unique_ptr<LogicalOperator> &plan, bool under_
 		if (!e || e->type != ExpressionType::BOUND_CONSTANT)
 			return false;
 		const auto *c = static_cast<const BoundConstantExpression *>(e);
-		if (IsParamConstant(c))
-			return false;
 		if (c->IsNull())
 		{
 			out_unbounded = true;

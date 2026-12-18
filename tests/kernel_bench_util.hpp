@@ -5,7 +5,7 @@
  */
 #pragma once
 
-#include "expression/eval_batch.hpp"
+#include "eval/eval_batch.hpp"
 #include "expression/expression.hpp"
 #include "expression/expr_executor.hpp"
 #include "functions/function_registry.hpp"

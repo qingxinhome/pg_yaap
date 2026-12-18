@@ -12,15 +12,12 @@ extern "C" {
 #include "utils/memutils.h"
 }
 
-#include "postgres/compat/pg_chunk_allocator.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 
 #include "postgres/functions/pg_scalar_function.hpp"
-#include "postgres/host_adapter_init.h"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "expression/expr_executor.hpp"
-#include "optimizer/trace_logger.hpp"
 
 extern "C" {
 #include "utils/array.h"
@@ -247,19 +244,6 @@ InvokePgWithGuard(void *host_scratch_context, BodyFn &&body)
 		throw CoreEvalError(CoreErrorCode::INTERNAL, err_msg, err_sqlstate);
 	if (cpp_err)
 		throw CoreEvalError(static_cast<CoreErrorCode>(cpp_err_code), err_msg, err_sqlstate);
-}
-
-void
-HostTraceLog(const char *msg)
-{
-	if (pg_yaap_trace_hooks && msg != nullptr)
-		elog(LOG, "%s", msg);
-}
-
-bool
-HostTraceEnabled()
-{
-	return pg_yaap_trace_hooks;
 }
 
 inline void
@@ -1012,13 +996,3 @@ CheckHostFunctionExecuteAcls(const std::vector<uint32_t> &func_oids)
 
 }  // namespace yaap::postgres
 
-extern "C" void
-pg_yaap_init_host_adapter(void)
-{
-	static const yaap::postgres::PgHostRuntimeBridge bridge;
-	yaap::postgres::RegisterPgChunkAllocator();
-	yaap::core::RegisterHostRuntimeBridge(&bridge);
-	yaap::SetOptimizerTraceLogger(
-		yaap::postgres::HostTraceLog,
-		yaap::postgres::HostTraceEnabled);
-}

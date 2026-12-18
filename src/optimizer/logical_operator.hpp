@@ -1,6 +1,7 @@
 #pragma once
 
 #include "expression/expression.hpp"
+#include "functions/window_function.hpp"
 #include "types/decimal.hpp"
 #include "types/window_range_offset.hpp"
 
@@ -202,27 +203,6 @@ enum class WindowFrameExclude : uint8_t {
 	CURRENT_ROW = 1,
 	GROUP = 2,
 	TIES = 3,
-};
-
-enum class WindowFunctionKind : uint8_t {
-	UNKNOWN = 0,
-	ROW_NUMBER,
-	RANK,
-	DENSE_RANK,
-	SUM,
-	COUNT_STAR,
-	COUNT,
-	AVG,
-	MIN,
-	MAX,
-	LAG,
-	LEAD,
-	FIRST_VALUE,
-	LAST_VALUE,
-	NTH_VALUE,
-	NTILE,
-	PERCENT_RANK,
-	CUME_DIST,
 };
 
 using core::WindowRangeOffset;

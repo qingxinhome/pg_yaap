@@ -1651,8 +1651,6 @@ IsPhysicalSubtreeNonThrowing(const PhysicalOperator &op)
 			const auto *c = static_cast<const BoundConstantExpression *>(e);
 			if (c->IsNull())
 				return true;
-			if (c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
-				return false;
 			if (c->val.HasInt64())
 				return c->val.GetInt64() >= 0;
 			return false;

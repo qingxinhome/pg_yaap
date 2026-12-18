@@ -1,5 +1,5 @@
 pg_yaap_sources += files(
-  'optimizer_plan_bundle.cpp',
+  'plan_time_validator.cpp',
   'query_binder.cpp',
   'query_binder_from.cpp',
   'query_binder_subquery.cpp',

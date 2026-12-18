@@ -31,7 +31,7 @@
 #include <utility>
 #include <vector>
 
-#include "expression/eval_batch.hpp"
+#include "eval/eval_batch.hpp"
 #include "expression/expr_compiler.hpp"
 #include "expression/expr_executor.hpp"
 #include "expression/expression.hpp"
@@ -4784,7 +4784,7 @@ TestSqlsmithRun49517828515Remediation()
 		const auto *kept_fn = static_cast<const yaap::BoundFunctionExpression *>(e.get());
 		assert(kept_fn->children.size() == 2);
 		assert(kept_fn->children[1]->type == yaap::ExpressionType::BOUND_CONSTANT);
-		assert(static_cast<const yaap::BoundConstantExpression *>(kept_fn->children[1].get())->runtime_derived);
+		assert(static_cast<const yaap::BoundConstantExpression *>(kept_fn->children[1].get())->IsRuntimeDerived());
 
 		/* NULLIF equality (kFuncEnvDepNullIfEq) with plan-time NULL LHS and throwing RHS
 		 * must also preserve the throwing RHS. */
@@ -4914,7 +4914,7 @@ TestSqlsmithRun49517828515Remediation()
 		no_acl_fn.properties.env_deps = yaap::core::kFuncEnvDepNoExecAcl;
 
 		auto rd_false = std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false));
-		rd_false->runtime_derived = true;
+		rd_false->provenance = yaap::ConstProvenance::RUNTIME_DERIVED;
 		auto acl_call = std::make_unique<yaap::BoundFunctionExpression>("custom_acl_fn");
 		acl_call->return_type = LogicalType::Boolean();
 		acl_call->bound_fn = no_acl_fn;
@@ -4953,7 +4953,7 @@ TestSqlsmithRun49517828515Remediation()
 		agg_with_acl->order_by.push_back(std::move(ord_key));
 
 		auto rd_false2 = std::make_unique<yaap::BoundConstantExpression>(Value::Boolean(false));
-		rd_false2->runtime_derived = true;
+		rd_false2->provenance = yaap::ConstProvenance::RUNTIME_DERIVED;
 		auto agg_cmp = yaap::MakeBoundComparison(
 			">", std::move(agg_with_acl),
 			std::make_unique<yaap::BoundConstantExpression>(Value::Integer(0, "0")));
@@ -5001,7 +5001,7 @@ TestSqlsmithRun49589314924Remediation()
 		assert(cmp_fn->children.size() == 2);
 		assert(cmp_fn->children[1]->type == yaap::ExpressionType::BOUND_CONSTANT);
 		const auto *rhs_const = static_cast<const yaap::BoundConstantExpression *>(cmp_fn->children[1].get());
-		assert(rhs_const->IsNull() && rhs_const->runtime_derived);
+		assert(rhs_const->IsNull() && rhs_const->IsRuntimeDerived());
 	}
 
 	/* 2. Native self-inequality (c0 < c0) folds to Boolean(false) in filter truth context

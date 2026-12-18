@@ -35,13 +35,13 @@ extern "C" {
 #include "compiler/aggregate_lowering.hpp"
 #include "compiler/compiled_expr_cache.hpp"
 #include "compiler/compile_layout.hpp"
+#include "compiler/optimizer_plan_bundle.hpp"
 #include "compiler/pipeline_compiler.hpp"
 #include "compiler/pipeline_graph_builder.hpp"
 #include "compiler/runtime_param_binding.hpp"
 #include "expression/expr_compiler.hpp"
 #include "functions/function_registry.hpp"
 #include "optimizer/physical/physical_plan.hpp"
-#include "postgres/binding/optimizer_plan_bundle.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/types/pg_numeric_layout.h"
@@ -194,6 +194,7 @@ struct LoweringContext {
 	std::string *failure_reason = nullptr;
 	bool multi_worker = false;
 	bool partition_probe = false;
+	RuntimePartitionPruneFn runtime_partition_prune_fn = nullptr;
 
 	bool Fail(std::string msg) const
 	{

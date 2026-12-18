@@ -214,7 +214,8 @@ QueryBinder::QueryBinder(TypeRegistry &type_registry,
 	  parent_(parent),
 	  bound_params_(parent != nullptr ? parent->bound_params_ : bound_params),
 	  referenced_relids_(parent != nullptr ? parent->referenced_relids_ : &owned_referenced_relids_),
-	  uses_temp_table_(parent != nullptr ? parent->uses_temp_table_ : &owned_uses_temp_table_)
+	  uses_temp_table_(parent != nullptr ? parent->uses_temp_table_ : &owned_uses_temp_table_),
+	  saw_host_adapter_(parent != nullptr ? parent->saw_host_adapter_ : &owned_saw_host_adapter_)
 {
 	if (parent_ != nullptr)
 		active_recursive_ctes_ = parent_->active_recursive_ctes_;
@@ -226,6 +227,7 @@ QueryBinder::MakeUncorrelatedSubBinder()
 	QueryBinder sub(type_registry_, nullptr, bound_params_);
 	sub.referenced_relids_ = referenced_relids_;
 	sub.uses_temp_table_ = uses_temp_table_;
+	sub.saw_host_adapter_ = saw_host_adapter_;
 	sub.next_table_index_ = next_table_index_;
 	sub.cte_scopes_ = cte_scopes_;
 	sub.active_recursive_ctes_ = active_recursive_ctes_;

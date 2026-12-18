@@ -275,8 +275,9 @@ IsIndexScalarOperand(const yaap::Expression *expr) noexcept
 		return false;
 	if (expr->type == yaap::ExpressionType::BOUND_CONSTANT)
 		return !static_cast<const yaap::BoundConstantExpression *>(expr)->IsNull();
-	return expr->type == yaap::ExpressionType::BOUND_PARAM ||
-		   expr->type == yaap::ExpressionType::BOUND_SQL_VALUE;
+	if (expr->type == yaap::ExpressionType::BOUND_PARAM)
+		return static_cast<const yaap::BoundParamExpression *>(expr)->IsExtern();
+	return expr->type == yaap::ExpressionType::BOUND_SQL_VALUE;
 }
 
 Oid

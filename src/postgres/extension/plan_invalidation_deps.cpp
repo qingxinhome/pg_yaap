@@ -1,11 +1,11 @@
-#include "postgres/binding/optimizer_plan_bundle.hpp"
+#include "plan_invalidation_deps.hpp"
 
 #include <algorithm>
 #include <cstring>
 
-#include "postgres/functions/function_binder.hpp"
 #include "expression/expression.hpp"
 #include "physical/physical_plan.hpp"
+#include "postgres/functions/function_binder.hpp"
 
 namespace pg_yaap {
 

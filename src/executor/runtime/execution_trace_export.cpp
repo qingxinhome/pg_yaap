@@ -1,12 +1,11 @@
 #include "runtime/execution_trace.hpp"
 
 extern "C" {
-#include "catalog/pg_authid_d.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
-#include "utils/acl.h"
 #include "utils/elog.h"
 #include "utils/memutils.h"
+#include "postgres/compat/pg_server_priv.h"
 }
 
 #include "postgres/compat/pg_yaap_guc.h"
@@ -1229,8 +1228,7 @@ YaapTraceCollectAndExport(PipelineSharedControl *control,
 			elog(NOTICE,
 			     "pg_yaap[trace] trace collected but not written: set pg_yaap.trace_output_dir to an absolute directory");
 		}
-		else if (!superuser() &&
-		         !has_privs_of_role(GetUserId(), ROLE_PG_WRITE_SERVER_FILES))
+		else if (!pg_yaap_compat_can_write_server_files())
 		{
 			elog(WARNING,
 			     "pg_yaap[trace] trace file export requires superuser or pg_write_server_files");

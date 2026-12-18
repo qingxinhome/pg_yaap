@@ -133,9 +133,7 @@ HoistOuterOnlyFiltersFromSpine(LogicalOperator *op,
 				const bool is_limit_all =
 					!lim->limit_count ||
 					(lim->limit_count->type == ExpressionType::BOUND_CONSTANT &&
-					 static_cast<const BoundConstantExpression *>(lim->limit_count.get())->IsNull() &&
-					 !IsParamConstant(
-						 static_cast<const BoundConstantExpression *>(lim->limit_count.get())));
+					 static_cast<const BoundConstantExpression *>(lim->limit_count.get())->IsNull());
 				int64_t cnt = -1;
 				const bool is_pos_limit =
 					is_limit_all ||
@@ -380,9 +378,7 @@ AllSingleTableRefsHoistableFromSpine(const LogicalOperator *op,
 			const bool is_limit_all =
 				!lim->limit_count ||
 				(lim->limit_count->type == ExpressionType::BOUND_CONSTANT &&
-				 static_cast<const BoundConstantExpression *>(lim->limit_count.get())->IsNull() &&
-				 !IsParamConstant(
-					 static_cast<const BoundConstantExpression *>(lim->limit_count.get())));
+				 static_cast<const BoundConstantExpression *>(lim->limit_count.get())->IsNull());
 			int64_t cnt = -1;
 			const bool is_pos_limit =
 				is_limit_all ||

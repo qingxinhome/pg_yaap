@@ -1,5 +1,4 @@
 #include "compiler/pipeline_compiler_internal.hpp"
-#include "postgres/catalog/partition_pruner.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -399,13 +398,20 @@ CompileTableScanNode(const PhysicalTableScan &scan,
 	std::vector<yaap::PartitionLeafSpec> pruned_parts;
 	if (scan.is_partitioned)
 	{
-		pruned_parts = yaap::postgres::PrunePartitionedTableScan(
-			scan.relid,
-			scan.filters,
-			scan.table_index,
-			lctx.type_registry,
-			scan.partitions,
-			lctx.runtime_resolver);
+		if (lctx.runtime_partition_prune_fn != nullptr)
+		{
+			pruned_parts = lctx.runtime_partition_prune_fn(
+				scan.relid,
+				scan.filters,
+				scan.table_index,
+				lctx.type_registry,
+				scan.partitions,
+				lctx.runtime_resolver);
+		}
+		else
+		{
+			pruned_parts = scan.partitions;
+		}
 	}
 	const uint32_t n_partitions = static_cast<uint32_t>(pruned_parts.size());
 

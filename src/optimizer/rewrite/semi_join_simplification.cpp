@@ -147,8 +147,7 @@ StripSemiAntiMarkRedundantLimit(std::unique_ptr<LogicalOperator> &right_child,
 		return;
 	if (!lim->limit_count ||
 		(lim->limit_count->type == ExpressionType::BOUND_CONSTANT &&
-		 static_cast<const BoundConstantExpression *>(lim->limit_count.get())->IsNull() &&
-		 !IsParamConstant(static_cast<const BoundConstantExpression *>(lim->limit_count.get()))))
+		 static_cast<const BoundConstantExpression *>(lim->limit_count.get())->IsNull()))
 	{
 		*slot = std::move(lim->children[0]);
 		changed = true;

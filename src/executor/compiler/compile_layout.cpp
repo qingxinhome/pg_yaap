@@ -1,6 +1,5 @@
 #include "postgres/types/pg_edge_codec.hpp"
 #include "postgres/types/pg_numeric_layout.h"
-#include "postgres/types/type_binder.hpp"
 #include "compiler/compile_layout.hpp"
 #include "vector/pg_data_chunk.hpp"
 

@@ -496,7 +496,6 @@ RelationStatisticsHelper::EstimateSingleFilter(size_t input_cardinality,
 	if (filter->type == ExpressionType::BOUND_CONSTANT)
 	{
 		const auto *c = static_cast<const BoundConstantExpression *>(filter);
-		if (!IsParamConstant(c))
 		{
 			if (c->IsNull())
 				return 0;

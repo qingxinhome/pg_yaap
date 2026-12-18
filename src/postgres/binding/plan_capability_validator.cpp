@@ -1,31 +1,17 @@
 extern "C" {
-#include "access/heapam.h"
-#include "access/htup_details.h"
-#include "access/relation.h"
-#include "access/table.h"
-#include "access/tableam.h"
 #include "postgres/compat/pg_compat.h"
-#include "catalog/pg_am_d.h"
-#include "catalog/pg_index.h"
-#include "catalog/pg_statistic.h"
+#include "access/relation.h"
 #include "catalog/pg_type_d.h"
-#include "fmgr.h"
-#include "nodes/makefuncs.h"
-#include "nodes/primnodes.h"
-#include "nodes/supportnodes.h"
-#include "storage/bufmgr.h"
 #include "utils/lsyscache.h"
-#include "utils/memutils.h"
 #include "utils/rel.h"
-#include "utils/resowner.h"
-#include "utils/snapmgr.h"
-#include "utils/syscache.h"
 }
 
 #include "postgres/binding/plan_capability_validator.hpp"
+#include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
 #include "postgres/compat/pg_yaap_guc.h"
 #include "postgres/functions/function_binder.hpp"
+#include "postgres/functions/prosupport_validator.hpp"
 #include "postgres/types/pg_edge_codec.hpp"
 #include "types/external_type.hpp"
 #include "core/vector/data_chunk.hpp"
@@ -456,118 +442,6 @@ CollectBigintColumnLineage(const yaap::PhysicalOperator &op, BigintLineageMap &l
 }
 
 bool
-InspectRelAttrBigintStats(Oid relid,
-						  AttrNumber attnum,
-						  bool inh,
-						  int64_t cap,
-						  bool &out_found_stats)
-{
-	out_found_stats = false;
-	if (!OidIsValid(relid) || attnum <= 0)
-		return true;
-	return InvokePgKernelCall([&]() -> bool {
-		if (get_atttype(relid, attnum) != INT8OID)
-			return false;
-		HeapTuple stat_tup = SearchSysCache3(
-			STATRELATTINH,
-			ObjectIdGetDatum(relid),
-			Int16GetDatum(attnum),
-			BoolGetDatum(inh));
-		if (!HeapTupleIsValid(stat_tup))
-			return false;
-		out_found_stats = true;
-		bool exceeds = false;
-		const int kinds[2] = {STATISTIC_KIND_MCV, STATISTIC_KIND_HISTOGRAM};
-		for (int kind : kinds)
-		{
-			AttStatsSlot sslot{};
-			if (!get_attstatsslot(&sslot, stat_tup, kind, InvalidOid, ATTSTATSSLOT_VALUES))
-				continue;
-			for (int i = 0; i < sslot.nvalues; ++i)
-			{
-				const int64_t v = DatumGetInt64(sslot.values[i]);
-				if (v <= -cap || v >= cap)
-				{
-					exceeds = true;
-					break;
-				}
-			}
-			free_attstatsslot(&sslot);
-			if (exceeds)
-				break;
-		}
-		ReleaseSysCache(stat_tup);
-		return exceeds;
-	});
-}
-
-bool
-UnanalyzedHeapRelAttrExceedsCap(Oid relid, AttrNumber attnum, int64_t cap)
-{
-	if (!OidIsValid(relid) || attnum <= 0)
-		return true;
-	constexpr BlockNumber kMaxExactSampleBlocks = 4;
-	constexpr uint32_t kMaxExactSampleTuples = 2048;
-	return InvokePgKernelCall([&]() -> bool {
-		if (get_atttype(relid, attnum) != INT8OID)
-			return false;
-		Relation rel = table_open(relid, NoLock);
-		if (rel == nullptr || rel->rd_rel == nullptr)
-		{
-			if (rel != nullptr)
-				table_close(rel, NoLock);
-			return true;
-		}
-		const char relkind = rel->rd_rel->relkind;
-		if ((relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW) ||
-			rel->rd_rel->relam != HEAP_TABLE_AM_OID)
-		{
-			table_close(rel, NoLock);
-			return true;
-		}
-		const BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
-		if (nblocks == 0)
-		{
-			table_close(rel, NoLock);
-			return false;
-		}
-		if (nblocks > kMaxExactSampleBlocks)
-		{
-			table_close(rel, NoLock);
-			return true;
-		}
-
-		TupleDesc tupdesc = RelationGetDescr(rel);
-		TableScanDesc sdesc = table_beginscan(rel, SnapshotAny, 0, nullptr);
-		bool exceeds = false;
-		uint32_t seen = 0;
-		HeapTuple htup = nullptr;
-		while ((htup = heap_getnext(sdesc, ForwardScanDirection)) != nullptr)
-		{
-			if (++seen > kMaxExactSampleTuples)
-			{
-				exceeds = true;
-				break;
-			}
-			bool isnull = false;
-			const Datum d = heap_getattr(htup, attnum, tupdesc, &isnull);
-			if (!isnull)
-			{
-				const int64_t v = DatumGetInt64(d);
-				if (v <= -cap || v >= cap)
-				{
-					exceeds = true;
-					break;
-				}
-			}
-		}
-		table_endscan(sdesc);
-		table_close(rel, NoLock);
-		return exceeds;
-	});
-}
-
-bool
 TableScanColExceedsCap(const yaap::PhysicalTableScan &scan, size_t col_idx, int64_t cap)
 {
 	if (!scan.is_partitioned)
@@ -577,10 +451,10 @@ TableScanColExceedsCap(const yaap::PhysicalTableScan &scan, size_t col_idx, int6
 		if (!OidIsValid(relid))
 			return true;
 		bool found_stats = false;
-		if (InspectRelAttrBigintStats(relid, attno, false, cap, found_stats))
+		if (PgStatsProvider::RelAttrBigintExceedsCap(static_cast<uint32_t>(relid), attno, false, cap, found_stats))
 			return true;
 		if (!found_stats)
-			return UnanalyzedHeapRelAttrExceedsCap(relid, attno, cap);
+			return PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(static_cast<uint32_t>(relid), attno, cap);
 		return false;
 	}
 
@@ -591,8 +465,8 @@ TableScanColExceedsCap(const yaap::PhysicalTableScan &scan, size_t col_idx, int6
 	const Oid parent_oid = static_cast<Oid>(scan.relid);
 	if (OidIsValid(parent_oid))
 	{
-		if (InspectRelAttrBigintStats(
-				parent_oid, static_cast<AttrNumber>(col_idx + 1), true, cap, found_parent_stats))
+		if (PgStatsProvider::RelAttrBigintExceedsCap(
+				static_cast<uint32_t>(parent_oid), static_cast<int16_t>(col_idx + 1), true, cap, found_parent_stats))
 			return true;
 	}
 	for (const auto &leaf : scan.partitions)
@@ -606,10 +480,10 @@ TableScanColExceedsCap(const yaap::PhysicalTableScan &scan, size_t col_idx, int6
 		}
 		const AttrNumber leaf_att = static_cast<AttrNumber>(leaf.parent_to_leaf_attno[col_idx]);
 		bool found_leaf_stats = false;
-		if (InspectRelAttrBigintStats(leaf_oid, leaf_att, false, cap, found_leaf_stats))
+		if (PgStatsProvider::RelAttrBigintExceedsCap(static_cast<uint32_t>(leaf_oid), leaf_att, false, cap, found_leaf_stats))
 			return true;
 		if (!found_leaf_stats && !found_parent_stats &&
-			UnanalyzedHeapRelAttrExceedsCap(leaf_oid, leaf_att, cap))
+			PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(static_cast<uint32_t>(leaf_oid), leaf_att, cap))
 		{
 			return true;
 		}
@@ -720,8 +594,6 @@ ExprBigintExceedsCapImpl(const yaap::Expression *expr,
 			if (expr->return_type.id != LogicalTypeId::BIGINT)
 				return false;
 			const auto &c = static_cast<const yaap::BoundConstantExpression &>(*expr);
-			if (!c.IsNull() && c.Text().size() >= 6 && c.Text().compare(0, 6, "param$") == 0)
-				return true;
 			if (!c.IsNull() && c.val.HasInt64())
 			{
 				const int64_t v = c.val.GetInt64();
@@ -1048,195 +920,6 @@ InferTightDecimalBounds(const yaap::Expression *expr, int &out_int_digits, int &
 	}
 }
 
-bool
-VerifyPgProsupportSimplify(const yaap::BoundFunctionExpression &fn)
-{
-	if (fn.bound_fn.provider != yaap::core::FunctionProviderKind::HOST_ADAPTER ||
-		!fn.bound_fn.properties.has_support_fn ||
-		fn.bound_fn.host_payload.size() != sizeof(PgFuncBindingPayload))
-	{
-		return true;
-	}
-	auto unwrap_const = [](const yaap::Expression *e) -> const yaap::BoundConstantExpression * {
-		while (e && e->type == yaap::ExpressionType::BOUND_CAST)
-		{
-			const auto &cast = static_cast<const yaap::BoundCastExpression &>(*e);
-			if (cast.bound_fn.IsNative() &&
-				(cast.bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastReinterpret ||
-				 (cast.bound_fn.native_kernel_id == yaap::core::NativeKernelId::kCastIntToInt &&
-				  cast.child &&
-				  cast.child->return_type.StoragePhysicalType() <= cast.return_type.StoragePhysicalType())))
-			{
-				e = cast.child.get();
-			}
-			else
-			{
-				break;
-			}
-		}
-		if (e && e->type == yaap::ExpressionType::BOUND_CONSTANT)
-			return static_cast<const yaap::BoundConstantExpression *>(e);
-		return nullptr;
-	};
-
-	PgFuncBindingPayload payload{};
-	std::memcpy(&payload, fn.bound_fn.host_payload.data(), sizeof(payload));
-	if (payload.func_oid == 0 || fn.children.size() != payload.n_args || fn.children.size() > 16)
-		return true;
-
-	struct ConstArgSpec {
-		bool is_const = false;
-		bool is_null = false;
-		Oid oid = InvalidOid;
-		int32 typmod = -1;
-		int64_t i64 = 0;
-	};
-	ConstArgSpec specs[16]{};
-	bool has_const_int_or_bool = false;
-	for (size_t i = 0; i < fn.children.size(); ++i)
-	{
-		specs[i].oid = static_cast<Oid>(payload.arg_codecs[i].pg_type_oid);
-		specs[i].typmod = payload.arg_codecs[i].pg_typmod;
-		if (!OidIsValid(specs[i].oid))
-			return true;
-		if (const auto *c = unwrap_const(fn.children[i].get()))
-		{
-			if (c->Text().size() >= 6 && c->Text().compare(0, 6, "param$") == 0)
-				continue;
-			if (c->IsNull())
-			{
-				specs[i].is_const = true;
-				specs[i].is_null = true;
-			}
-			else if ((specs[i].oid == INT4OID || specs[i].oid == INT2OID ||
-					  specs[i].oid == INT8OID || specs[i].oid == BOOLOID) &&
-					 c->val.HasInt64())
-			{
-				specs[i].is_const = true;
-				specs[i].i64 = c->val.GetInt64();
-				has_const_int_or_bool = true;
-			}
-		}
-	}
-	if (!has_const_int_or_bool)
-		return true;
-
-	volatile bool ok = true;
-	MemoryContext volatile saved_mcxt = CurrentMemoryContext;
-	MemoryContext volatile tmp_mcxt = nullptr;
-	ResourceOwner volatile saved_resowner = CurrentResourceOwner;
-	ResourceOwner volatile tmp_resowner = nullptr;
-	ErrorData *volatile rethrow_edata = nullptr;
-	const size_t nargs = fn.children.size();
-	PG_TRY();
-	{
-		const Oid prosupport = get_func_support(static_cast<Oid>(payload.func_oid));
-		if (OidIsValid(prosupport))
-		{
-			tmp_mcxt = AllocSetContextCreate(
-				saved_mcxt, "yaap_prosupport_verify", ALLOCSET_SMALL_SIZES);
-			tmp_resowner = ResourceOwnerCreate(saved_resowner, "yaap_prosupport_verify");
-			CurrentResourceOwner = tmp_resowner;
-			MemoryContextSwitchTo(tmp_mcxt);
-
-			List *arg_list = NIL;
-			for (size_t i = 0; i < nargs; ++i)
-			{
-				Node *arg_node = nullptr;
-				if (specs[i].is_const && specs[i].is_null)
-				{
-					arg_node = reinterpret_cast<Node *>(
-						makeNullConst(specs[i].oid, specs[i].typmod, InvalidOid));
-				}
-				else if (specs[i].is_const)
-				{
-					int16 typlen = 4;
-					bool typbyval = true;
-					get_typlenbyval(specs[i].oid, &typlen, &typbyval);
-					Datum d = Int64GetDatum(specs[i].i64);
-					if (specs[i].oid == INT4OID)
-						d = Int32GetDatum(static_cast<int32>(specs[i].i64));
-					else if (specs[i].oid == INT2OID)
-						d = Int16GetDatum(static_cast<int16>(specs[i].i64));
-					else if (specs[i].oid == BOOLOID)
-						d = BoolGetDatum(specs[i].i64 != 0);
-					arg_node = reinterpret_cast<Node *>(
-						makeConst(specs[i].oid, specs[i].typmod, InvalidOid, typlen, d, false, typbyval));
-				}
-				else
-				{
-					Param *prm = makeNode(Param);
-					prm->paramkind = PARAM_EXTERN;
-					prm->paramid = static_cast<int>(i + 1);
-					prm->paramtype = specs[i].oid;
-					prm->paramtypmod = specs[i].typmod;
-					prm->paramcollid = static_cast<Oid>(payload.input_collid);
-					prm->location = -1;
-					arg_node = reinterpret_cast<Node *>(prm);
-				}
-				arg_list = lappend(arg_list, arg_node);
-			}
-
-			FuncExpr *fexpr = makeFuncExpr(
-				static_cast<Oid>(payload.func_oid),
-				static_cast<Oid>(payload.return_codec.pg_type_oid),
-				arg_list,
-				InvalidOid,
-				static_cast<Oid>(payload.input_collid),
-				COERCE_EXPLICIT_CALL);
-			fexpr->funcvariadic = (payload.fn_variadic != 0);
-
-			SupportRequestSimplify req;
-			req.type = T_SupportRequestSimplify;
-			req.root = nullptr;
-			req.fcall = fexpr;
-			(void) OidFunctionCall1(prosupport, PointerGetDatum(&req));
-
-			MemoryContextSwitchTo(saved_mcxt);
-			CurrentResourceOwner = saved_resowner;
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-	}
-	PG_CATCH();
-	{
-		const int errcode_val = geterrcode();
-		if (errcode_val == ERRCODE_QUERY_CANCELED ||
-			errcode_val == ERRCODE_ADMIN_SHUTDOWN ||
-			errcode_val == ERRCODE_OUT_OF_MEMORY)
-		{
-			MemoryContextSwitchTo(TopMemoryContext);
-			rethrow_edata = CopyErrorData();
-		}
-		CurrentResourceOwner = saved_resowner;
-		MemoryContextSwitchTo(saved_mcxt);
-		FlushErrorState();
-		if (tmp_resowner != nullptr)
-		{
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_LOCKS, false, false);
-			ResourceOwnerRelease(tmp_resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
-			ResourceOwnerDelete(tmp_resowner);
-			tmp_resowner = nullptr;
-		}
-		if (tmp_mcxt != nullptr)
-		{
-			MemoryContextDelete(tmp_mcxt);
-			tmp_mcxt = nullptr;
-		}
-		ok = false;
-	}
-	PG_END_TRY();
-	if (rethrow_edata != nullptr)
-		throw yaap::postgres::PgKernelErrorException(rethrow_edata);
-	return ok;
-}
-
 CapabilityValidationResult
 ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = false)
 {
@@ -1258,8 +941,15 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 			return {true, ""};
 		case yaap::ExpressionType::BOUND_CONSTANT:
 			return {true, ""};
-		case yaap::ExpressionType::BOUND_SQL_VALUE:
 		case yaap::ExpressionType::BOUND_PARAM:
+		{
+			if (static_cast<const yaap::BoundParamExpression &>(*expr).IsSublink())
+				return Reject("unrewritten sublink parameter");
+			if (!expr->return_type.IsPassThroughSafe())
+				return Reject("runtime value/param has unsupported pass-through type");
+			return {true, ""};
+		}
+		case yaap::ExpressionType::BOUND_SQL_VALUE:
 		{
 			if (!expr->return_type.IsPassThroughSafe())
 				return Reject("unsupported runtime parameter or SQLValueFunction return type");
@@ -1276,7 +966,7 @@ ValidateExpression(const yaap::Expression *expr, bool allow_root_aggregate = fal
 				return Reject("un-expanded deferred expression: " + fn.function_name);
 			if (!IsStructuralControlFunction(fn) && !fn.bound_fn.IsValid())
 				return Reject("unbound scalar function: " + fn.function_name);
-			if (!VerifyPgProsupportSimplify(fn))
+			if (!VerifyBoundFuncProsupportSimplify(fn))
 				return Reject("PostgreSQL prosupport rejected constant arguments for: " + fn.function_name);
 			if (strict_numeric && !IsStructuralControlFunction(fn) &&
 				fn.bound_fn.provider == yaap::core::FunctionProviderKind::HOST_ADAPTER &&

@@ -1,7 +1,7 @@
 #include "functions/kernels/builtin_kernels.hpp"
 #include "functions/kernels/kernel_common.hpp"
 #include "functions/kernels/unary_executor.hpp"
-#include "expression/host_runtime_bridge.hpp"
+#include "functions/host_runtime_bridge.hpp"
 #include "types/temporal_compare.hpp"
 #include "util/bitmask_util.hpp"
 

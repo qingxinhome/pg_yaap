@@ -1,7 +1,13 @@
 extern "C" {
 #include "postgres.h"
+#include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "catalog/pg_am_d.h"
+#include "storage/bufmgr.h"
+#include "utils/snapmgr.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_type_d.h"
@@ -20,6 +26,7 @@ extern "C" {
 
 #include "postgres/catalog/pg_stats_provider.hpp"
 #include "postgres/compat/pg_cpp_guard.hpp"
+#include "postgres/types/pg_numeric_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -844,6 +851,260 @@ PgStatsProvider::EstimatePartitionLeafCardinality(uint32_t relid)
 	if (reltuples > 0.0)
 		return static_cast<size_t>(reltuples);
 	return static_cast<size_t>(pages) * 100u;
+}
+
+bool
+PgStatsProvider::RelAttrBigintExceedsCap(
+	uint32_t raw_relid,
+	int16_t raw_attnum,
+	bool inh,
+	int64_t cap,
+	bool &out_found_stats)
+{
+	out_found_stats = false;
+	const Oid relid = static_cast<Oid>(raw_relid);
+	const AttrNumber attnum = static_cast<AttrNumber>(raw_attnum);
+	if (!OidIsValid(relid) || attnum <= 0)
+		return true;
+	return InvokePgKernelCall([&]() -> bool {
+		if (get_atttype(relid, attnum) != INT8OID)
+			return false;
+		HeapTuple stat_tup = SearchSysCache3(
+			STATRELATTINH,
+			ObjectIdGetDatum(relid),
+			Int16GetDatum(attnum),
+			BoolGetDatum(inh));
+		if (!HeapTupleIsValid(stat_tup))
+			return false;
+		out_found_stats = true;
+		bool exceeds = false;
+		const int kinds[2] = {STATISTIC_KIND_MCV, STATISTIC_KIND_HISTOGRAM};
+		for (int kind : kinds)
+		{
+			AttStatsSlot sslot{};
+			if (!get_attstatsslot(&sslot, stat_tup, kind, InvalidOid, ATTSTATSSLOT_VALUES))
+				continue;
+			for (int i = 0; i < sslot.nvalues; ++i)
+			{
+				const int64_t v = DatumGetInt64(sslot.values[i]);
+				if (v <= -cap || v >= cap)
+				{
+					exceeds = true;
+					break;
+				}
+			}
+			free_attstatsslot(&sslot);
+			if (exceeds)
+				break;
+		}
+		ReleaseSysCache(stat_tup);
+		return exceeds;
+	});
+}
+
+bool
+PgStatsProvider::UnanalyzedRelAttrBigintExceedsCap(
+	uint32_t raw_relid,
+	int16_t raw_attnum,
+	int64_t cap)
+{
+	const Oid relid = static_cast<Oid>(raw_relid);
+	const AttrNumber attnum = static_cast<AttrNumber>(raw_attnum);
+	if (!OidIsValid(relid) || attnum <= 0)
+		return true;
+	constexpr BlockNumber kMaxExactSampleBlocks = 4;
+	constexpr uint32_t kMaxExactSampleTuples = 2048;
+	return InvokePgKernelCall([&]() -> bool {
+		if (get_atttype(relid, attnum) != INT8OID)
+			return false;
+		Relation rel = table_open(relid, NoLock);
+		if (rel == nullptr || rel->rd_rel == nullptr)
+		{
+			if (rel != nullptr)
+				table_close(rel, NoLock);
+			return true;
+		}
+		const char relkind = rel->rd_rel->relkind;
+		if ((relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW) ||
+			rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+		{
+			table_close(rel, NoLock);
+			return true;
+		}
+		const BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
+		if (nblocks == 0)
+		{
+			table_close(rel, NoLock);
+			return false;
+		}
+		if (nblocks > kMaxExactSampleBlocks)
+		{
+			table_close(rel, NoLock);
+			return true;
+		}
+
+		TupleDesc tupdesc = RelationGetDescr(rel);
+		TableScanDesc sdesc = table_beginscan(rel, SnapshotAny, 0, nullptr);
+		bool exceeds = false;
+		uint32_t seen = 0;
+		HeapTuple htup = nullptr;
+		while ((htup = heap_getnext(sdesc, ForwardScanDirection)) != nullptr)
+		{
+			if (++seen > kMaxExactSampleTuples)
+			{
+				exceeds = true;
+				break;
+			}
+			bool isnull = false;
+			const Datum d = heap_getattr(htup, attnum, tupdesc, &isnull);
+			if (!isnull)
+			{
+				const int64_t v = DatumGetInt64(d);
+				if (v <= -cap || v >= cap)
+				{
+					exceeds = true;
+					break;
+				}
+			}
+		}
+		table_endscan(sdesc);
+		table_close(rel, NoLock);
+		return exceeds;
+	});
+}
+
+bool
+PgStatsProvider::InspectBareNumericAttrStats(
+	uint32_t raw_relid,
+	int16_t raw_attnum,
+	bool inh,
+	bool &out_found_tuple,
+	int &io_max_int_digits,
+	int &io_max_scale,
+	bool &io_needs_wide128)
+{
+	out_found_tuple = false;
+	const Oid relid = static_cast<Oid>(raw_relid);
+	const AttrNumber attnum = static_cast<AttrNumber>(raw_attnum);
+	if (!OidIsValid(relid) || attnum <= 0)
+		return true;
+
+	ScopedSysCacheTuple stat_tup = ScopedSysCacheTuple::Search3(
+		STATRELATTINH,
+		ObjectIdGetDatum(relid),
+		Int16GetDatum(attnum),
+		BoolGetDatum(inh));
+	if (!stat_tup.valid())
+		return true;
+	out_found_tuple = true;
+
+	auto inspect_datum = [&](Datum raw_d) -> bool {
+		const struct varlena *raw_vl =
+			reinterpret_cast<const struct varlena *>(DatumGetPointer(raw_d));
+		if (raw_vl == nullptr)
+			return true;
+		struct varlena *packed = nullptr;
+		if (VARATT_IS_EXTENDED(raw_vl))
+		{
+			packed = InvokePgKernelCall([&]() {
+				return pg_detoast_datum_packed(const_cast<struct varlena *>(raw_vl));
+			});
+		}
+		else
+		{
+			packed = const_cast<struct varlena *>(raw_vl);
+		}
+		struct PackedGuard {
+			const struct varlena *raw;
+			struct varlena *det;
+			~PackedGuard()
+			{
+				if (det != nullptr && det != raw)
+					InvokePgKernelCall([d = det]() { pfree(d); });
+			}
+		} guard{raw_vl, packed};
+
+		if (PgNumericIsSpecial(packed))
+			return true;
+
+		const int dscale = PgNumericDscale(packed);
+		const int ndigits = PgNumericNDigits(packed);
+		const int weight = PgNumericWeight(packed);
+		const char *digits_bytes = PgNumericDigitsBytes(packed);
+
+		int actual_scale = std::max(0, dscale);
+		int int_digits = 0;
+		if (ndigits > 0)
+		{
+			if (weight >= 0)
+			{
+				const int16 d0 = PgNumericDigitAt(digits_bytes, 0);
+				const int lead = (d0 >= 1000) ? 4 : (d0 >= 100 ? 3 : (d0 >= 10 ? 2 : 1));
+				int_digits = lead + weight * kPgNumericDecDigits;
+			}
+			for (int i = std::max(0, weight + 1); i < ndigits; ++i)
+			{
+				const int16 dg = PgNumericDigitAt(digits_bytes, i);
+				if (dg <= 0)
+					continue;
+				int trim = 0;
+				if (dg % 1000 == 0) trim = 3;
+				else if (dg % 100 == 0) trim = 2;
+				else if (dg % 10 == 0) trim = 1;
+				const int pos_scale = (i - weight) * kPgNumericDecDigits - trim;
+				if (pos_scale > actual_scale)
+					actual_scale = pos_scale;
+			}
+		}
+
+		if (actual_scale > 18 || int_digits > 38)
+			return false;
+
+		const int cand_scale = std::max(
+			yaap::core::kDefaultNumericScale,
+			std::max(io_max_scale, actual_scale));
+		if (int_digits + cand_scale > 38)
+			return false;
+
+		yaap::core::NumericWideInt wide_val = 0;
+		if (!TryFastNumericToScaledWideInt(PointerGetDatum(packed), cand_scale, &wide_val))
+			return false;
+
+		int64_t i64_val = 0;
+		if (actual_scale > yaap::core::kDefaultNumericScale ||
+			!TryFastNumericToScaledInt64(
+				PointerGetDatum(packed), yaap::core::kDefaultNumericScale, &i64_val))
+		{
+			io_needs_wide128 = true;
+		}
+		if (int_digits > io_max_int_digits)
+			io_max_int_digits = int_digits;
+		if (actual_scale > io_max_scale)
+			io_max_scale = actual_scale;
+		return true;
+	};
+
+	const int kinds[2] = {STATISTIC_KIND_MCV, STATISTIC_KIND_HISTOGRAM};
+	for (int kind : kinds)
+	{
+		AttStatsSlot sslot{};
+		const bool has_slot = InvokePgKernelCall([&]() {
+			return get_attstatsslot(&sslot, stat_tup.get(), kind, InvalidOid, ATTSTATSSLOT_VALUES);
+		});
+		if (!has_slot)
+			continue;
+		struct SlotGuard {
+			AttStatsSlot *s;
+			~SlotGuard() { InvokePgKernelCall([p = s]() { free_attstatsslot(p); }); }
+		} slot_guard{&sslot};
+
+		for (int i = 0; i < sslot.nvalues; ++i)
+		{
+			if (!inspect_datum(sslot.values[i]))
+				return false;
+		}
+	}
+	return (io_max_int_digits + std::max(yaap::core::kDefaultNumericScale, io_max_scale)) <= 38;
 }
 
 }  // namespace yaap::postgres

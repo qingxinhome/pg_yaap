@@ -35,10 +35,7 @@ RewriteExprWithConstMap(std::unique_ptr<Expression> &expr_ptr,
 				if (cloned)
 				{
 					if (it->second.force_runtime_derived)
-					{
-						cloned->runtime_derived = true;
-						cloned->from_not_null_test = false;
-					}
+						cloned->provenance = ConstProvenance::RUNTIME_DERIVED;
 					expr_ptr = std::move(cloned);
 					changed = true;
 				}
@@ -99,9 +96,7 @@ IsRewritableConstColRef(const Expression *e, const ProjectionConstantMap &cmap)
 bool
 IsPureConstantOrderExpr(const Expression *e)
 {
-	if (!e || e->type != ExpressionType::BOUND_CONSTANT)
-		return false;
-	return !IsParamConstant(static_cast<const BoundConstantExpression *>(e));
+	return e != nullptr && e->type == ExpressionType::BOUND_CONSTANT;
 }
 
 }  // namespace
@@ -132,7 +127,7 @@ PropagateNonNullableProjectionConstants(LogicalOperator *op,
 				{
 					const auto *c =
 						static_cast<const BoundConstantExpression *>(proj->expressions[idx].get());
-					if (!IsParamConstant(c) && c->return_type.IsValid())
+					if (c->return_type.IsValid())
 						out[{proj->table_index.index, idx}] = PropagatedConstant{c, false};
 				}
 			}
