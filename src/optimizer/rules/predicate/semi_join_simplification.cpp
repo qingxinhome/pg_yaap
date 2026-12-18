@@ -1,5 +1,6 @@
 #include "optimizer/rules/predicate/semi_join_simplification.hpp"
 
+#include "optimizer/logical_operator.hpp"
 #include "optimizer/rewrite/semi_join_simplification.hpp"
 
 namespace yaap {
