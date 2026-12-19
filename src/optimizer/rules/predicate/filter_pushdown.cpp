@@ -1781,6 +1781,54 @@ FilterPushdown::Rewrite(std::unique_ptr<LogicalOperator> plan)
 					!static_cast<const LogicalComparisonJoin *>(inner_op)->dependent &&
 					!static_cast<const LogicalComparisonJoin *>(inner_op)->null_keys_match &&
 					static_cast<const LogicalComparisonJoin *>(inner_op)->join_type == JOIN_INNER;
+				auto subtree_has_reorderable_cross_product =
+					[](auto &&self, const LogicalOperator *sub) noexcept -> bool {
+						if (sub == nullptr)
+							return false;
+						if (sub->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT)
+						{
+							if (sub->children.size() == 2)
+							{
+								if (IsDummyRootedGateSubtree(sub->children[0].get()))
+									return self(self, sub->children[1].get());
+								if (IsDummyRootedGateSubtree(sub->children[1].get()))
+									return self(self, sub->children[0].get());
+							}
+							return true;
+						}
+						if (sub->type == LogicalOperatorType::LOGICAL_FILTER ||
+							sub->type == LogicalOperatorType::LOGICAL_PROJECTION)
+						{
+							return sub->children.size() == 1 &&
+								   self(self, sub->children[0].get());
+						}
+						if (sub->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN)
+						{
+							const auto *cj = static_cast<const LogicalComparisonJoin *>(sub);
+							if (!cj->dependent && cj->join_type == JOIN_INNER &&
+								sub->children.size() == 2)
+							{
+								return self(self, sub->children[0].get()) ||
+									   self(self, sub->children[1].get());
+							}
+						}
+						return false;
+					};
+				if (inner_is_plain_inner_join)
+				{
+					if (can_push_inner_left &&
+						subtree_has_reorderable_cross_product(
+							subtree_has_reorderable_cross_product, inner_op->children[0].get()))
+					{
+						can_push_inner_left = false;
+					}
+					if (can_push_inner_right &&
+						subtree_has_reorderable_cross_product(
+							subtree_has_reorderable_cross_product, inner_op->children[1].get()))
+					{
+						can_push_inner_right = false;
+					}
+				}
 				const bool allow_throwing_on_left =
 					!other_side_can_filter_rows ||
 					inner_is_nongated_cross ||

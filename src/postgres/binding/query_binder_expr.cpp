@@ -4728,6 +4728,18 @@ QueryBinder::BindExpression(::Node *pg_expr)
 			if (!plan)
 				throw yaap::UnsupportedQueryException("Failed to bind SubLink subquery");
 			next_table_index_ = child.next_table_index_;
+			if (sublink->subLinkType == EXPR_SUBLINK &&
+				SafeExprTypmod(pg_expr) < VARHDRSZ &&
+				sublink_lt.id == LogicalTypeId::DECIMAL)
+			{
+				auto sub_outputs = CollectProducedOutputs(plan.get());
+				if (sub_outputs.size() == 1 &&
+					sub_outputs[0].logical_type.id == LogicalTypeId::DECIMAL)
+				{
+					sublink_lt = sub_outputs[0].logical_type;
+					subquery_expr->return_type = sublink_lt;
+				}
+			}
 			if (sublink->subLinkType == ARRAY_SUBLINK)
 			{
 				if (sublink->testexpr != nullptr)

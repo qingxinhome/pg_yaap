@@ -334,8 +334,19 @@ CompileLimitNode(const PhysicalLimit &limit,
 			elog(LOG, "pg_yaap: optimizer limit rejected: WITH TIES without ORDER BY");
 		return false;
 	}
+	std::vector<const PhysicalProjection *> peeled_projs;
+	const PhysicalOperator *limit_input = limit.children[0].get();
+	while (limit_input != nullptr &&
+	       limit_input->type == PhysicalOperatorType::PROJECTION)
+	{
+		const auto &proj = static_cast<const PhysicalProjection &>(*limit_input);
+		if (proj.is_onetime_gate || proj.children.size() != 1 || proj.children[0] == nullptr)
+			break;
+		peeled_projs.push_back(&proj);
+		limit_input = proj.children[0].get();
+	}
 	CompiledStream child;
-	if (!CompileOptimizerNode(*limit.children[0], lctx, child) || !child.valid())
+	if (!CompileOptimizerNode(*limit_input, lctx, child) || !child.valid())
 		return false;
 	pipeline::OpDescriptor desc{};
 	desc.kind = pipeline::OpKind::LIMIT;
@@ -345,6 +356,14 @@ CompileLimitNode(const PhysicalLimit &limit,
 	desc.body.limit.offset_param_slot = offset_param_slot;
 	desc.body.limit.has_limit = has_limit;
 	lctx.builder->AppendMidOp(child.pipeline_id, desc, true);
+	for (auto it = peeled_projs.rbegin(); it != peeled_projs.rend(); ++it)
+	{
+		CompiledStream proj_stream;
+		if (!CompileProjectionFromStream(**it, lctx, child, proj_stream, 0) ||
+		    !proj_stream.valid())
+			return false;
+		child = std::move(proj_stream);
+	}
 	out = std::move(child);
 	return true;
 }

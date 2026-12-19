@@ -1,5 +1,6 @@
 extern "C" {
 #include "postgres.h"
+#include "catalog/pg_attribute.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
@@ -10,6 +11,7 @@ extern "C" {
 #include "utils/elog.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "utils/syscache.h"
 }
 
 #include <cstring>
@@ -44,6 +46,8 @@ typedef struct YaapPermissionFlattenContext
 	bool		unplanned_subquery;
 	bool		enclosing_singleton_const_false;
 	bool		inherit_singleton_const_false;
+	bool		enclosing_multi_rel_dummy_from;
+	bool		inherit_multi_rel_dummy_from;
 	bool		eval_const_error;
 	bool		capture_rethrow;
 	ErrorData  *rethrow_edata;
@@ -322,6 +326,244 @@ pg_yaap_quals_have_const_false_or_null(const Node *qual)
 }
 
 static int
+pg_yaap_count_effective_from_rels(const Query *q, const Node *jtnode, int depth);
+
+static bool
+pg_yaap_rel_att_is_notnull(Oid relid, AttrNumber attno)
+{
+	HeapTuple	tp;
+	bool		is_notnull = false;
+
+	if (!OidIsValid(relid) || attno <= 0)
+		return false;
+	tp = SearchSysCache2(ATTNUM, ObjectIdGetDatum(relid), Int16GetDatum(attno));
+	if (HeapTupleIsValid(tp))
+	{
+		Form_pg_attribute att = (Form_pg_attribute) GETSTRUCT(tp);
+
+		is_notnull = (!att->attisdropped && att->attnotnull);
+		ReleaseSysCache(tp);
+	}
+	return is_notnull;
+}
+
+static bool
+pg_yaap_var_is_nonnullable_notnull(const Query *q,
+								   const Var *v,
+								   const Bitmapset *nonnullable_rtes,
+								   int depth)
+{
+	const RangeTblEntry *rte;
+	const Query *subq = NULL;
+
+	if (q == NULL || v == NULL || depth > 8 ||
+		v->varlevelsup != 0 ||
+		v->varattno <= 0 ||
+		!bms_is_empty(v->varnullingrels) ||
+		!bms_is_member(v->varno, nonnullable_rtes) ||
+		v->varno <= 0 ||
+		v->varno > list_length(q->rtable))
+		return false;
+	rte = rt_fetch(v->varno, q->rtable);
+	if (rte == NULL)
+		return false;
+	if (rte->rtekind == RTE_RELATION)
+		return pg_yaap_rel_att_is_notnull(rte->relid, v->varattno);
+	if (rte->rtekind == RTE_SUBQUERY &&
+		!rte->security_barrier &&
+		pg_yaap_is_simple_pullup_subquery(rte->subquery))
+	{
+		subq = rte->subquery;
+	}
+	else if (rte->rtekind == RTE_CTE)
+	{
+		const CommonTableExpr *cte = pg_yaap_lookup_inlined_level0_cte(q, rte);
+
+		if (cte != NULL &&
+			pg_yaap_is_simple_pullup_subquery((const Query *) cte->ctequery))
+			subq = (const Query *) cte->ctequery;
+	}
+	if (subq != NULL &&
+		subq->jointree != NULL &&
+		v->varattno <= list_length(subq->targetList))
+	{
+		const TargetEntry *tle = list_nth_node(TargetEntry,
+											   subq->targetList,
+											   v->varattno - 1);
+
+		if (tle != NULL && tle->expr != NULL)
+		{
+			const Node *expr = (const Node *) tle->expr;
+
+			while (expr != NULL && IsA(expr, RelabelType))
+				expr = (const Node *) ((const RelabelType *) expr)->arg;
+			if (expr != NULL && IsA(expr, Var))
+			{
+				Bitmapset  *sub_nonnullable = NULL;
+				bool		ok;
+
+				pg_yaap_collect_nonnullable_rtindexes(
+					(Node *) subq->jointree, &sub_nonnullable);
+				ok = pg_yaap_var_is_nonnullable_notnull(
+					subq, (const Var *) expr, sub_nonnullable, depth + 1);
+				if (sub_nonnullable != NULL)
+					bms_free(sub_nonnullable);
+				return ok;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+pg_yaap_quals_have_notnull_is_null(const Query *q,
+								   const Node *qual,
+								   const Bitmapset *nonnullable_rtes,
+								   int depth)
+{
+	if (qual == NULL)
+		return false;
+	if (IsA(qual, NullTest))
+	{
+		const NullTest *nt = (const NullTest *) qual;
+		const Node *arg;
+
+		if (nt->nulltesttype != IS_NULL || nt->argisrow || nt->arg == NULL)
+			return false;
+		arg = (const Node *) nt->arg;
+		while (arg != NULL && IsA(arg, RelabelType))
+			arg = (const Node *) ((const RelabelType *) arg)->arg;
+		if (arg != NULL && IsA(arg, Var))
+			return pg_yaap_var_is_nonnullable_notnull(
+				q, (const Var *) arg, nonnullable_rtes, depth);
+		return false;
+	}
+	if (IsA(qual, List))
+	{
+		ListCell   *lc;
+
+		foreach(lc, (const List *) qual)
+		{
+			if (pg_yaap_quals_have_notnull_is_null(
+					q, (const Node *) lfirst(lc), nonnullable_rtes, depth))
+				return true;
+		}
+		return false;
+	}
+	if (IsA(qual, BoolExpr))
+	{
+		const BoolExpr *be = (const BoolExpr *) qual;
+
+		if (be->boolop == AND_EXPR)
+		{
+			ListCell   *lc;
+
+			foreach(lc, be->args)
+			{
+				if (pg_yaap_quals_have_notnull_is_null(
+						q, (const Node *) lfirst(lc), nonnullable_rtes, depth))
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+pg_yaap_nonnullable_spine_has_base_dummy_rel(const Query *q,
+											 const Node *jtnode,
+											 const Bitmapset *nonnullable_rtes,
+											 int depth)
+{
+	if (q == NULL || jtnode == NULL || depth > 16)
+		return false;
+	if (IsA(jtnode, RangeTblRef))
+	{
+		Index		rti = ((const RangeTblRef *) jtnode)->rtindex;
+		const Query *subq = NULL;
+
+		if (!bms_is_member(rti, nonnullable_rtes) ||
+			rti <= 0 || rti > (Index) list_length(q->rtable))
+			return false;
+		const RangeTblEntry *rte = rt_fetch(rti, q->rtable);
+
+		if (rte != NULL && rte->rtekind == RTE_SUBQUERY &&
+			!rte->security_barrier &&
+			pg_yaap_is_simple_pullup_subquery(rte->subquery))
+		{
+			subq = rte->subquery;
+		}
+		else if (rte != NULL && rte->rtekind == RTE_CTE)
+		{
+			const CommonTableExpr *cte = pg_yaap_lookup_inlined_level0_cte(q, rte);
+
+			if (cte != NULL &&
+				pg_yaap_is_simple_pullup_subquery((const Query *) cte->ctequery))
+				subq = (const Query *) cte->ctequery;
+		}
+		if (subq != NULL && subq->jointree != NULL)
+		{
+			Bitmapset  *sub_nonnullable = NULL;
+			bool		dummy = false;
+
+			if (pg_yaap_quals_have_const_false_or_null(subq->jointree->quals) &&
+				pg_yaap_count_effective_from_rels(
+					subq, (const Node *) subq->jointree, depth + 1) == 1)
+				return true;
+			pg_yaap_collect_nonnullable_rtindexes(
+				(Node *) subq->jointree, &sub_nonnullable);
+			dummy = pg_yaap_nonnullable_spine_has_base_dummy_rel(
+				subq, (const Node *) subq->jointree, sub_nonnullable, depth + 1);
+			if (sub_nonnullable != NULL)
+				bms_free(sub_nonnullable);
+			return dummy;
+		}
+		return false;
+	}
+	if (IsA(jtnode, FromExpr))
+	{
+		const FromExpr *fe = (const FromExpr *) jtnode;
+		ListCell   *lc;
+
+		if (pg_yaap_quals_have_notnull_is_null(q, fe->quals, nonnullable_rtes, depth))
+			return true;
+		foreach(lc, fe->fromlist)
+		{
+			if (pg_yaap_nonnullable_spine_has_base_dummy_rel(
+					q, (const Node *) lfirst(lc), nonnullable_rtes, depth + 1))
+				return true;
+		}
+		return false;
+	}
+	if (IsA(jtnode, JoinExpr))
+	{
+		const JoinExpr *je = (const JoinExpr *) jtnode;
+
+		switch (je->jointype)
+		{
+			case JOIN_INNER:
+				if (pg_yaap_quals_have_notnull_is_null(q, je->quals, nonnullable_rtes, depth))
+					return true;
+				return pg_yaap_nonnullable_spine_has_base_dummy_rel(
+						   q, je->larg, nonnullable_rtes, depth + 1) ||
+					   pg_yaap_nonnullable_spine_has_base_dummy_rel(
+						   q, je->rarg, nonnullable_rtes, depth + 1);
+			case JOIN_LEFT:
+			case JOIN_SEMI:
+			case JOIN_ANTI:
+				return pg_yaap_nonnullable_spine_has_base_dummy_rel(
+					q, je->larg, nonnullable_rtes, depth + 1);
+			case JOIN_RIGHT:
+				return pg_yaap_nonnullable_spine_has_base_dummy_rel(
+					q, je->rarg, nonnullable_rtes, depth + 1);
+			default:
+				return false;
+		}
+	}
+	return false;
+}
+
+static int
 pg_yaap_count_effective_from_rels(const Query *q, const Node *jtnode, int depth)
 {
 	if (q == NULL || jtnode == NULL || depth > 16)
@@ -583,8 +825,12 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		volatile int saved_level = ctx->query_level;
 		volatile bool saved_enclosing_false = ctx->enclosing_singleton_const_false;
 		volatile bool saved_inherit_false = ctx->inherit_singleton_const_false;
+		volatile bool saved_enclosing_multi_dummy = ctx->enclosing_multi_rel_dummy_from;
+		volatile bool saved_inherit_multi_dummy = ctx->inherit_multi_rel_dummy_from;
 		const bool	inherited_singleton_false = saved_inherit_false;
+		const bool	inherited_multi_rel_dummy = saved_inherit_multi_dummy;
 		volatile bool this_singleton_const_false = false;
+		volatile bool this_multi_rel_dummy_from = false;
 		MemoryContext volatile saved_cxt = CurrentMemoryContext;
 		MemoryContext volatile tmp_cxt = NULL;
 		ResourceOwner volatile saved_resowner = CurrentResourceOwner;
@@ -592,6 +838,7 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		volatile bool stop = false;
 
 		ctx->inherit_singleton_const_false = false;
+		ctx->inherit_multi_rel_dummy_from = false;
 
 		/*
 		 * Match PostgreSQL's planner order (preprocess_expression ->
@@ -704,13 +951,38 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 
 		if (!ctx->unplanned_subquery &&
 			walk_query->setOperations == NULL &&
-			walk_query->jointree != NULL &&
-			(inherited_singleton_false ||
-			 pg_yaap_quals_have_const_false_or_null(walk_query->jointree->quals)) &&
-			pg_yaap_count_effective_from_rels(
-				walk_query, (const Node *) walk_query->jointree, 0) == 1)
+			walk_query->jointree != NULL)
 		{
-			this_singleton_const_false = true;
+			const int eff_from_rels = pg_yaap_count_effective_from_rels(
+				walk_query, (const Node *) walk_query->jointree, 0);
+
+			if ((inherited_singleton_false ||
+				 pg_yaap_quals_have_const_false_or_null(walk_query->jointree->quals)) &&
+				eff_from_rels == 1)
+			{
+				this_singleton_const_false = true;
+			}
+			else if (ctx->rtable != NULL &&
+					 ctx->permInfos != NULL &&
+					 eff_from_rels >= 2)
+			{
+				if (inherited_multi_rel_dummy)
+				{
+					this_multi_rel_dummy_from = true;
+				}
+				else
+				{
+					Bitmapset  *nonnullable_rtes = NULL;
+
+					pg_yaap_collect_nonnullable_rtindexes(
+						(Node *) walk_query->jointree, &nonnullable_rtes);
+					if (pg_yaap_nonnullable_spine_has_base_dummy_rel(
+							walk_query, (const Node *) walk_query->jointree, nonnullable_rtes, 0))
+						this_multi_rel_dummy_from = true;
+					if (nonnullable_rtes != NULL)
+						bms_free(nonnullable_rtes);
+				}
+			}
 		}
 
 		ctx->current_rteperminfos = walk_query->rteperminfos;
@@ -718,6 +990,7 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		ctx->current_from_rtes = this_from_rtes;
 		ctx->query_level++;
 		ctx->enclosing_singleton_const_false = this_singleton_const_false;
+		ctx->enclosing_multi_rel_dummy_from = this_multi_rel_dummy_from;
 		PG_TRY();
 		{
 			stop = query_tree_walker(walk_query, pg_yaap_flatten_permissions_walker, context,
@@ -733,12 +1006,14 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 					CommonTableExpr *cte = lfirst_node(CommonTableExpr, clc);
 					volatile bool saved_unplanned = ctx->unplanned_subquery;
 					volatile bool saved_cte_inherit = ctx->inherit_singleton_const_false;
+					volatile bool saved_cte_multi_inherit = ctx->inherit_multi_rel_dummy_from;
 					bool		cte_unplanned = false;
 					bool		cte_inherit_false = false;
+					bool		cte_inherit_multi_dummy = false;
 
 					if (cte == NULL || cte->ctequery == NULL)
 						continue;
-					if (this_singleton_const_false &&
+					if ((this_singleton_const_false || this_multi_rel_dummy_from) &&
 						!cte->cterecursive &&
 						cte->ctematerialized != CTEMaterializeAlways &&
 						cte->cterefcount == 1 &&
@@ -746,14 +1021,25 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 						pg_yaap_jointree_refs_level0_cte(
 							walk_query, this_from_rtes, cte->ctename))
 					{
-						if (!pg_yaap_is_simple_pullup_subquery((const Query *) cte->ctequery))
+						if (this_multi_rel_dummy_from)
+						{
+							if (!pg_yaap_is_simple_pullup_subquery((const Query *) cte->ctequery))
+								continue;
+							cte_inherit_multi_dummy = true;
+						}
+						else if (!pg_yaap_is_simple_pullup_subquery((const Query *) cte->ctequery))
+						{
 							cte_unplanned = true;
+						}
 						else
+						{
 							cte_inherit_false = true;
+						}
 					}
 					if (cte_unplanned)
 						ctx->unplanned_subquery = true;
 					ctx->inherit_singleton_const_false = cte_inherit_false;
+					ctx->inherit_multi_rel_dummy_from = cte_inherit_multi_dummy;
 					PG_TRY();
 					{
 						stop = pg_yaap_flatten_permissions_walker(cte->ctequery, context);
@@ -762,11 +1048,13 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 					{
 						ctx->unplanned_subquery = saved_unplanned;
 						ctx->inherit_singleton_const_false = saved_cte_inherit;
+						ctx->inherit_multi_rel_dummy_from = saved_cte_multi_inherit;
 						PG_RE_THROW();
 					}
 					PG_END_TRY();
 					ctx->unplanned_subquery = saved_unplanned;
 					ctx->inherit_singleton_const_false = saved_cte_inherit;
+					ctx->inherit_multi_rel_dummy_from = saved_cte_multi_inherit;
 					if (stop)
 						break;
 				}
@@ -774,6 +1062,8 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		}
 		PG_CATCH();
 		{
+			ctx->inherit_multi_rel_dummy_from = saved_inherit_multi_dummy;
+			ctx->enclosing_multi_rel_dummy_from = saved_enclosing_multi_dummy;
 			ctx->inherit_singleton_const_false = saved_inherit_false;
 			ctx->enclosing_singleton_const_false = saved_enclosing_false;
 			ctx->current_from_rtes = saved_from_rtes;
@@ -787,6 +1077,8 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
+		ctx->inherit_multi_rel_dummy_from = saved_inherit_multi_dummy;
+		ctx->enclosing_multi_rel_dummy_from = saved_enclosing_multi_dummy;
 		ctx->inherit_singleton_const_false = saved_inherit_false;
 		ctx->enclosing_singleton_const_false = saved_enclosing_false;
 		ctx->current_from_rtes = saved_from_rtes;
@@ -838,12 +1130,25 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		{
 			volatile bool saved_unplanned = ctx->unplanned_subquery;
 			volatile bool saved_subq_inherit = ctx->inherit_singleton_const_false;
+			volatile bool saved_subq_multi_inherit = ctx->inherit_multi_rel_dummy_from;
 			volatile bool stop = false;
 			bool		subq_in_from = false;
 
-			if (ctx->enclosing_singleton_const_false)
+			if (ctx->enclosing_singleton_const_false || ctx->enclosing_multi_rel_dummy_from)
 				subq_in_from = pg_yaap_rte_is_in_from(
 					ctx->current_query, ctx->current_from_rtes, rte);
+
+			if (ctx->enclosing_multi_rel_dummy_from && subq_in_from)
+			{
+				if (rte->security_barrier ||
+					!pg_yaap_is_simple_pullup_subquery(rte->subquery))
+					return false;
+				ctx->inherit_multi_rel_dummy_from = true;
+			}
+			else
+			{
+				ctx->inherit_multi_rel_dummy_from = false;
+			}
 
 			if (ctx->enclosing_singleton_const_false && subq_in_from)
 			{
@@ -866,11 +1171,13 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 			{
 				ctx->unplanned_subquery = saved_unplanned;
 				ctx->inherit_singleton_const_false = saved_subq_inherit;
+				ctx->inherit_multi_rel_dummy_from = saved_subq_multi_inherit;
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
 			ctx->unplanned_subquery = saved_unplanned;
 			ctx->inherit_singleton_const_false = saved_subq_inherit;
+			ctx->inherit_multi_rel_dummy_from = saved_subq_multi_inherit;
 			return stop;
 		}
 		return false;
@@ -880,10 +1187,14 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		SubLink	   *sublink = (SubLink *) node;
 		volatile bool saved_enclosing_false = ctx->enclosing_singleton_const_false;
 		volatile bool saved_sublink_inherit = ctx->inherit_singleton_const_false;
+		volatile bool saved_enclosing_multi_dummy = ctx->enclosing_multi_rel_dummy_from;
+		volatile bool saved_sublink_multi_inherit = ctx->inherit_multi_rel_dummy_from;
 		volatile bool stop = false;
 
 		ctx->enclosing_singleton_const_false = false;
 		ctx->inherit_singleton_const_false = false;
+		ctx->enclosing_multi_rel_dummy_from = false;
+		ctx->inherit_multi_rel_dummy_from = false;
 		PG_TRY();
 		{
 			if (sublink->testexpr != NULL &&
@@ -897,11 +1208,15 @@ pg_yaap_flatten_permissions_walker(Node *node, void *context)
 		{
 			ctx->enclosing_singleton_const_false = saved_enclosing_false;
 			ctx->inherit_singleton_const_false = saved_sublink_inherit;
+			ctx->enclosing_multi_rel_dummy_from = saved_enclosing_multi_dummy;
+			ctx->inherit_multi_rel_dummy_from = saved_sublink_multi_inherit;
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
 		ctx->enclosing_singleton_const_false = saved_enclosing_false;
 		ctx->inherit_singleton_const_false = saved_sublink_inherit;
+		ctx->enclosing_multi_rel_dummy_from = saved_enclosing_multi_dummy;
+		ctx->inherit_multi_rel_dummy_from = saved_sublink_multi_inherit;
 		return stop;
 	}
 	return expression_tree_walker(node, pg_yaap_flatten_permissions_walker, context);

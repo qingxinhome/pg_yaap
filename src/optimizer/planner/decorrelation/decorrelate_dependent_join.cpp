@@ -4,6 +4,7 @@
 #include "optimizer/rewrite/binding_remapper.hpp"
 #include "optimizer/analysis/expression_identity.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/rewrite/expression_rewriter.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 #include "optimizer/logical_operator.hpp"
@@ -779,11 +780,65 @@ DecorrelateDependentJoin::DecorrelateScalarAggregateJoin(std::unique_ptr<Logical
 }
 
 std::unique_ptr<LogicalOperator>
-DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan, bool *changed)
+DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan,
+								  bool *changed,
+								  bool ancestor_has_throwing)
 {
 	if (!plan) {
 		return nullptr;
 	}
+
+	bool local_filter_or_cond_may_throw = false;
+	if (plan->type == LogicalOperatorType::LOGICAL_FILTER) {
+		for (const auto &e : static_cast<const LogicalFilter *>(plan.get())->expressions) {
+			if (e && !IsGuaranteedNonThrowingOptimizerExpr(e.get())) {
+				local_filter_or_cond_may_throw = true;
+				break;
+			}
+		}
+	} else if (plan->type == LogicalOperatorType::LOGICAL_LIMIT) {
+		const auto *lim = static_cast<const LogicalLimit *>(plan.get());
+		if ((lim->limit_count && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_count.get())) ||
+			(lim->limit_offset && !IsGuaranteedNonThrowingOptimizerExpr(lim->limit_offset.get()))) {
+			local_filter_or_cond_may_throw = true;
+		}
+	} else if (plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+			   plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			   plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+		for (const auto &c : static_cast<const LogicalComparisonJoin *>(plan.get())->conditions) {
+			if (c && !IsGuaranteedNonThrowingOptimizerExpr(c.get())) {
+				local_filter_or_cond_may_throw = true;
+				break;
+			}
+		}
+	}
+	const bool base_anc_throwing = ancestor_has_throwing || local_filter_or_cond_may_throw;
+
+	auto child_anc_throwing = [&](size_t child_idx) -> bool {
+		if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+			 plan->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			 plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+			plan->children.size() == 2) {
+			const auto *j = static_cast<const LogicalComparisonJoin *>(plan.get());
+			if (child_idx == 0) {
+				const bool right_throws =
+					(j->join_type == JOIN_INNER || j->join_type == JOIN_RIGHT) &&
+					!j->dependent &&
+					!IsSubplanGuaranteedNonThrowing(plan->children[1].get(), true);
+				return base_anc_throwing || right_throws;
+			}
+			if (child_idx == 1) {
+				return base_anc_throwing ||
+					   !IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true);
+			}
+		} else if (plan->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
+				   plan->children.size() == 2) {
+			const size_t other = (child_idx == 0) ? 1 : 0;
+			return base_anc_throwing ||
+				   !IsSubplanGuaranteedNonThrowing(plan->children[other].get(), true);
+		}
+		return base_anc_throwing;
+	};
 
 	bool left_already_rewritten = false;
 	if ((plan->type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
@@ -791,7 +846,8 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan, bool *c
 		plan->children.size() == 2) {
 		auto *join_check = static_cast<LogicalComparisonJoin *>(plan.get());
 		if (join_check->dependent) {
-			plan->children[0] = Rewrite(std::move(plan->children[0]), changed);
+			plan->children[0] = Rewrite(
+				std::move(plan->children[0]), changed, child_anc_throwing(0));
 			left_already_rewritten = true;
 			std::set<size_t> exposed_left_tables;
 			CollectExposedOutputTables(plan->children[0].get(), exposed_left_tables);
@@ -808,8 +864,12 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan, bool *c
 						(plan->type == LogicalOperatorType::LOGICAL_FILTER && !plan->children.empty())
 							? plan->children[0].get()
 							: plan.get();
+					const bool post_left_throws =
+						base_anc_throwing ||
+						!IsSubplanGuaranteedNonThrowing(delim_node->children[0].get(), true);
 					for (size_t i = 1; i < delim_node->children.size(); ++i) {
-						delim_node->children[i] = Rewrite(std::move(delim_node->children[i]), changed);
+						delim_node->children[i] = Rewrite(
+							std::move(delim_node->children[i]), changed, post_left_throws);
 					}
 					zero_on_null_count_bindings_.insert(pending_zeros.begin(), pending_zeros.end());
 					for (auto &kv : pending_fallbacks) {
@@ -825,7 +885,8 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan, bool *c
 	}
 
 	for (size_t i = left_already_rewritten ? 1 : 0; i < plan->children.size(); ++i) {
-		plan->children[i] = Rewrite(std::move(plan->children[i]), changed);
+		plan->children[i] = Rewrite(
+			std::move(plan->children[i]), changed, child_anc_throwing(i));
 	}
 
 	if (plan->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
@@ -888,6 +949,17 @@ DecorrelateDependentJoin::Rewrite(std::unique_ptr<LogicalOperator> plan, bool *c
 	};
 
 	if (force_leaf_delim || FindTopUngroupedAggregate(plan->children[1].get(), nullptr) != nullptr) {
+		try_flatten();
+		return plan;
+	}
+
+	const bool outer_or_anc_throwing =
+		base_anc_throwing || !IsSubplanGuaranteedNonThrowing(plan->children[0].get(), true);
+	if (outer_or_anc_throwing &&
+		(join->join_type == JOIN_INNER ||
+		 join->join_type == JOIN_SEMI ||
+		 join->join_type == JOIN_ANTI) &&
+		SubtreeBlocksSubqueryPullup(plan->children[1].get())) {
 		try_flatten();
 		return plan;
 	}

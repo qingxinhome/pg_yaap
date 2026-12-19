@@ -49,6 +49,7 @@
 #include "optimizer/planner/lowering/delim_join_cleanup.hpp"
 #include "optimizer/partition_pruner.hpp"
 #include "optimizer/planner/logical_planner.hpp"
+#include "optimizer/rewrite/column_pruning_rewriter.hpp"
 #include "optimizer/rewrite/constant_null_folding.hpp"
 #include "optimizer/rewrite/filter_rewrite_utils.hpp"
 #include "optimizer/rewrite/mark_join_normalization.hpp"
@@ -5955,6 +5956,147 @@ TestPhysicalPlanValidatorUnsupportedVsInvariant()
 	}
 }
 
+static void
+TestSqlsmithRun50274457533Remediation()
+{
+	/* 1. CollectOutputTables includes JOIN_MARK mark_index (7fed94f418d4). */
+	{
+		auto left = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9981u, "mark_l");
+		left->output_names = {"x"};
+		left->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+		auto right = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{2}, 2, 9982u, "mark_r");
+		right->output_names = {"y"};
+		right->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+
+		auto mj = std::make_unique<yaap::LogicalComparisonJoin>(yaap::JOIN_MARK);
+		mj->has_mark_index = true;
+		mj->mark_index = yaap::TableIndex{42};
+		mj->children.push_back(std::move(left));
+		mj->children.push_back(std::move(right));
+
+		std::set<size_t> tables;
+		yaap::CollectOutputTables(mj.get(), tables);
+		assert(tables.count(1) == 1);
+		assert(tables.count(2) == 1);
+		assert(tables.count(42) == 1);
+	}
+
+	/* 2. Syntactically unreferenced LOGICAL_WINDOW over a base-rel const-NULL filter is pruned
+	 *    during up-front pruning (0b7869327ab1), while dummy-rooted or post-folding windows keep
+	 *    the pull-up barrier (r49589). */
+	{
+		auto make_win_over_base = []() {
+			auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9983u, "win_base");
+			g->output_names = {"x"};
+			g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+			g->filters.push_back(std::make_unique<yaap::BoundConstantExpression>(
+				Value::Null(LogicalType::Boolean())));
+
+			auto w = std::make_unique<yaap::LogicalWindow>(yaap::TableIndex{2});
+			yaap::WindowExprNode we;
+			we.function_name = "max";
+			we.kind = yaap::WindowFunctionKind::MAX;
+			we.return_type = LogicalType::Varchar();
+			we.args.push_back(std::make_unique<yaap::BoundConstantExpression>(
+				Value::Null(LogicalType::Varchar())));
+			w->function_names.push_back("max");
+			w->output_names.push_back("w");
+			w->window_exprs.push_back(std::move(we));
+			w->children.push_back(std::move(g));
+
+			auto p = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{3});
+			p->output_names = {"c"};
+			p->expressions.push_back(std::make_unique<yaap::BoundConstantExpression>(
+				Value::Integer(1, "1")));
+			p->children.push_back(std::move(w));
+			return p;
+		};
+
+		/* Post-folding pruning (allow_unsafe_single_prune=false) keeps LOGICAL_WINDOW barrier. */
+		std::unique_ptr<yaap::LogicalOperator> post_fold =
+			yaap::PruneUnusedColumnsInPlan(make_win_over_base(), /*allow_unsafe_single_prune=*/false);
+		assert(post_fold != nullptr && post_fold->children.size() == 1);
+		assert(post_fold->children[0]->type == yaap::LogicalOperatorType::LOGICAL_WINDOW);
+		assert(!yaap::IsSubtreePullUpEmpty(post_fold.get(), /*plan_time_only=*/true));
+
+		/* Up-front pruning (allow_unsafe_single_prune=true) drops LOGICAL_WINDOW over base rel. */
+		std::unique_ptr<yaap::LogicalOperator> upfront_base =
+			yaap::PruneUnusedColumnsInPlan(make_win_over_base(), /*allow_unsafe_single_prune=*/true);
+		assert(upfront_base != nullptr && upfront_base->children.size() == 1);
+		assert(upfront_base->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+		assert(yaap::IsSubtreePullUpEmpty(upfront_base.get(), /*plan_time_only=*/true));
+
+		/* Up-front pruning over LOGICAL_FILTER(NULL) -> LOGICAL_DUMMY preserves LOGICAL_WINDOW. */
+		auto d = std::make_unique<yaap::LogicalDummyScan>(yaap::TableIndex{1});
+		auto df = std::make_unique<yaap::LogicalFilter>();
+		df->expressions.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Null(LogicalType::Boolean())));
+		df->children.push_back(std::move(d));
+		auto dw = std::make_unique<yaap::LogicalWindow>(yaap::TableIndex{2});
+		yaap::WindowExprNode dwe;
+		dwe.function_name = "min";
+		dwe.kind = yaap::WindowFunctionKind::MIN;
+		dwe.return_type = LogicalType::Varchar();
+		dwe.args.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Null(LogicalType::Varchar())));
+		dw->function_names.push_back("min");
+		dw->output_names.push_back("w");
+		dw->window_exprs.push_back(std::move(dwe));
+		dw->children.push_back(std::move(df));
+		auto dp = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{3});
+		dp->output_names = {"c"};
+		dp->expressions.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Integer(1, "1")));
+		dp->children.push_back(std::move(dw));
+
+		std::unique_ptr<yaap::LogicalOperator> upfront_dummy =
+			yaap::PruneUnusedColumnsInPlan(std::move(dp), /*allow_unsafe_single_prune=*/true);
+		assert(upfront_dummy != nullptr && upfront_dummy->children.size() == 1);
+		assert(upfront_dummy->children[0]->type == yaap::LogicalOperatorType::LOGICAL_WINDOW);
+		assert(!yaap::IsSubtreePullUpEmpty(upfront_dummy.get(), /*plan_time_only=*/true));
+	}
+
+	/* 3. FoldConstantNullExpressionsInPlan folds always-NULL window outputs so non-empty
+	 *    LOGICAL_WINDOW is pruned (0e68c94fc041). */
+	{
+		auto g = std::make_unique<yaap::LogicalGet>(yaap::TableIndex{1}, 1, 9984u, "win_live");
+		g->output_names = {"x"};
+		g->output_types = {yaap::ColumnTypeInfo{LogicalType::Integer()}};
+
+		auto w = std::make_unique<yaap::LogicalWindow>(yaap::TableIndex{2});
+		yaap::WindowExprNode we1;
+		we1.function_name = "max";
+		we1.kind = yaap::WindowFunctionKind::MAX;
+		we1.return_type = LogicalType::Varchar();
+		we1.args.push_back(std::make_unique<yaap::BoundConstantExpression>(
+			Value::Null(LogicalType::Varchar())));
+		w->function_names.push_back("max");
+		w->output_names.push_back("w1");
+		w->window_exprs.push_back(std::move(we1));
+		w->children.push_back(std::move(g));
+
+		auto p = std::make_unique<yaap::LogicalProjection>(yaap::TableIndex{3});
+		p->output_names = {"w1_out"};
+		p->expressions.push_back(std::make_unique<yaap::BoundColumnRefExpression>(
+			yaap::ColumnBinding{yaap::TableIndex{2}, yaap::ProjectionIndex{0}},
+			"w", "w1", LogicalType::Varchar()));
+		p->children.push_back(std::move(w));
+
+		std::unique_ptr<yaap::LogicalOperator> root = std::move(p);
+		yaap::FoldConstantNullExpressionsInPlan(root.get());
+		auto *proj = static_cast<yaap::LogicalProjection *>(root.get());
+		assert(proj->expressions.size() == 1 &&
+			   proj->expressions[0]->type == yaap::ExpressionType::BOUND_CONSTANT);
+		const auto *folded_c =
+			static_cast<const yaap::BoundConstantExpression *>(proj->expressions[0].get());
+		assert(folded_c->IsNull() && !folded_c->IsPlanTimeLiteral());
+
+		root = yaap::PruneUnusedColumnsInPlan(std::move(root), /*allow_unsafe_single_prune=*/false);
+		assert(root != nullptr && root->children.size() == 1);
+		assert(root->children[0]->type == yaap::LogicalOperatorType::LOGICAL_GET);
+	}
+}
+
 }  // namespace
 
 int
@@ -5976,6 +6118,7 @@ main()
 	TestSqlsmithRun49589314924Remediation();
 	TestSqlsmithRun49844975630Remediation();
 	TestPhysicalPlanValidatorUnsupportedVsInvariant();
+	TestSqlsmithRun50274457533Remediation();
 	std::printf("release_qual_core_compiler_unit: ALL TESTS PASSED\n");
 	return 0;
 }

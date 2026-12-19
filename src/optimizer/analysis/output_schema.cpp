@@ -52,10 +52,14 @@ CollectOutputTables(const LogicalOperator *op, std::set<size_t> &table_indexes)
 			return;
 		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+			const auto *join = static_cast<const LogicalComparisonJoin *>(op);
+			if (join->has_mark_index)
+				table_indexes.insert(join->mark_index.index);
 			for (const auto &child : op->children)
 				CollectOutputTables(child.get(), table_indexes);
 			return;
+		}
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 			table_indexes.insert(static_cast<const LogicalDelimGet *>(op)->table_index.index);
 			return;
