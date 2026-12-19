@@ -5,6 +5,98 @@ namespace pg_yaap {
 
 using namespace compiler_detail;
 
+namespace {
+
+bool
+PhysicalOperatorDirectExprMayThrow(const yaap::PhysicalOperator &op) noexcept
+{
+	for (const auto &owned : op.expression_storage)
+	{
+		if (owned != nullptr && !yaap::core::IsGuaranteedNonThrowingExpr(owned.get()))
+			return true;
+	}
+	return false;
+}
+
+bool
+StreamingSubtreeUnderUnorderedLimitMayThrow(const yaap::PhysicalOperator *op) noexcept
+{
+	if (op == nullptr)
+		return false;
+	if (PhysicalOperatorDirectExprMayThrow(*op))
+		return true;
+	switch (op->type)
+	{
+		case yaap::PhysicalOperatorType::ORDER_BY:
+		case yaap::PhysicalOperatorType::HASH_GROUP_BY:
+		case yaap::PhysicalOperatorType::DISTINCT:
+		case yaap::PhysicalOperatorType::WINDOW:
+			return false;
+		case yaap::PhysicalOperatorType::HASH_JOIN:
+		{
+			const auto &hj = static_cast<const yaap::PhysicalHashJoin &>(*op);
+			if (op->children.size() != 2)
+				return false;
+			const yaap::PhysicalOperator *probe_child =
+				hj.build_left ? op->children[1].get() : op->children[0].get();
+			if (StreamingSubtreeUnderUnorderedLimitMayThrow(probe_child))
+				return true;
+			if (hj.build_output)
+			{
+				const yaap::PhysicalOperator *build_child =
+					hj.build_left ? op->children[0].get() : op->children[1].get();
+				if (StreamingSubtreeUnderUnorderedLimitMayThrow(build_child))
+					return true;
+			}
+			return false;
+		}
+		case yaap::PhysicalOperatorType::CROSS_PRODUCT:
+			return !op->children.empty() &&
+			       StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[0].get());
+		case yaap::PhysicalOperatorType::MATERIALIZED_CTE:
+			return op->children.size() >= 2 &&
+			       StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[1].get());
+		case yaap::PhysicalOperatorType::RECURSIVE_CTE:
+			return op->children.size() >= 3 &&
+			       StreamingSubtreeUnderUnorderedLimitMayThrow(op->children[2].get());
+		default:
+			for (const auto &ch : op->children)
+			{
+				if (StreamingSubtreeUnderUnorderedLimitMayThrow(ch.get()))
+					return true;
+			}
+			return false;
+	}
+}
+
+bool
+PlanHasUnorderedLimitOverThrowingStreamingSubtree(const yaap::PhysicalOperator *op) noexcept
+{
+	if (op == nullptr)
+		return false;
+	if (op->type == yaap::PhysicalOperatorType::LIMIT)
+	{
+		const auto &lim = static_cast<const yaap::PhysicalLimit &>(*op);
+		if (!compiler_detail::IsTopNNode(lim))
+		{
+			if (PhysicalOperatorDirectExprMayThrow(lim) ||
+			    (lim.children.size() == 1 &&
+			     StreamingSubtreeUnderUnorderedLimitMayThrow(lim.children[0].get())))
+			{
+				return true;
+			}
+		}
+	}
+	for (const auto &ch : op->children)
+	{
+		if (PlanHasUnorderedLimitOverThrowingStreamingSubtree(ch.get()))
+			return true;
+	}
+	return false;
+}
+
+}  // namespace
+
 std::string
 DescribeOptimizerPlan(const OptimizerPlanBundle &bundle)
 {
@@ -35,6 +127,8 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 	}
 
 	auto cache = std::make_shared<PreCompiledPlanCache>();
+	if (PlanHasUnorderedLimitOverThrowingStreamingSubtree(bundle.physical_plan.get()))
+		bundle.requires_leader_only = true;
 	RuntimeParamCollector collector;
 	CollectParamsFromPlan(bundle.physical_plan.get(), collector);
 
@@ -50,7 +144,8 @@ PreCompileOptimizerPlan(OptimizerPlanBundle &bundle, std::string *out_failure_re
 			    yaap::core::LogicalType &out_type) -> bool {
 				return collector.Bind(expr, out_slot_idx, out_type);
 			};
-		const bool multi_worker = pg_yaap_parallel_max_workers > 1;
+		const bool multi_worker =
+			!bundle.requires_leader_only && pg_yaap_parallel_max_workers > 1;
 		const bool partition_probe = pg_yaap_hash_join_partition_probe;
 		std::string compile_reason;
 		compiler_detail::LoweringContext lctx{
@@ -125,7 +220,10 @@ CompileOptimizerPlanWithExternalCtes(
 		return yaap::core::FrozenCompiledPlan{};
 	}
 
-	const bool multi_worker = pg_yaap_parallel_max_workers > 1;
+	const bool multi_worker =
+		!bundle.requires_leader_only &&
+		!state->requires_leader_only &&
+		pg_yaap_parallel_max_workers > 1;
 	const bool partition_probe = pg_yaap_hash_join_partition_probe;
 	std::string local_reason;
 	std::string *reason_sink = out_failure_reason != nullptr ? out_failure_reason : &local_reason;

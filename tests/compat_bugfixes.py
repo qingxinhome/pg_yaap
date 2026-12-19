@@ -4034,6 +4034,7 @@ def main():
         test_sqlsmith_run_49773216798_fixes()
         test_sqlsmith_run_49844975630_fixes()
         test_sqlsmith_run_50097_50099_fixes()
+        test_sqlsmith_run_50274457533_fixes()
         print('ALL BUGFIX CHECKS PASSED', flush=True)
     finally:
         teardown_schema()
@@ -4589,6 +4590,273 @@ ANALYZE r50097_cp_r;
         extra_setup="SET pg_yaap.memory_limit = '64MB';\nSET pg_yaap.memory_soft_limit = '1MB';\n",
         workers_list=(1, 2),
     )
+
+
+def test_sqlsmith_run_50274457533_fixes():
+    """Regression coverage for Nightly SQLsmith run 50274457533 & Issues #124-#128."""
+    unpriv_role = f'yaap_r50274_unpriv_{os.getpid()}'
+    checked_sql(f"""
+SET search_path TO {SCHEMA}, public;
+CREATE TABLE r50274_dec (
+  id int PRIMARY KEY,
+  d18 numeric(18, 2),
+  d38 numeric(38, 10)
+);
+INSERT INTO r50274_dec VALUES
+  (1, 14.24, 123456789012345678901234.5678901234),
+  (2, -5.50, -98765432109876543210987.6543210987);
+
+CREATE TABLE r50274_blocks (
+  id int,
+  bad_seq text,
+  pad text
+) WITH (fillfactor = 10);
+INSERT INTO r50274_blocks
+SELECT g,
+       CASE WHEN g <= 10 THEN 'pg_catalog.pg_class' ELSE 'nonexistent_rel_50274_' || g END,
+       repeat('x', 600)
+FROM generate_series(1, 250) g;
+
+CREATE TABLE r50274_nn (
+  id int PRIMARY KEY,
+  nn_col boolean NOT NULL,
+  nullable_val int,
+  bad_flags text NOT NULL
+);
+INSERT INTO r50274_nn VALUES
+  (1, true, 10, 'invalid_flags'),
+  (2, false, 20, 'also_invalid');
+
+CREATE TABLE r50274_dim1 (k int PRIMARY KEY, v int);
+INSERT INTO r50274_dim1 SELECT g, g * 10 FROM generate_series(1, 80) g;
+CREATE TABLE r50274_dim2 (k int PRIMARY KEY, v int);
+INSERT INTO r50274_dim2 SELECT g, g * 10 FROM generate_series(1, 80) g;
+CREATE TABLE r50274_fact (id int PRIMARY KEY, k1 int, k2 int, amt numeric(12, 2));
+INSERT INTO r50274_fact SELECT g, (g % 80) + 1, ((g + 7) % 80) + 1, g * 1.25 FROM generate_series(1, 120) g;
+
+ANALYZE r50274_dec;
+ANALYZE r50274_blocks;
+ANALYZE r50274_nn;
+ANALYZE r50274_dim1;
+ANALYZE r50274_dim2;
+ANALYZE r50274_fact;
+
+DROP ROLE IF EXISTS {unpriv_role};
+CREATE ROLE {unpriv_role} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+GRANT USAGE ON SCHEMA {SCHEMA} TO {unpriv_role};
+GRANT SELECT ON ALL TABLES IN SCHEMA {SCHEMA} TO {unpriv_role};
+""")
+    role_setup = f'SET ROLE {unpriv_role};\n'
+    strict_setup = "SET pg_yaap.numeric_mode = 'strict';\n"
+    try:
+        # 1. 944db7e04f84: Scalar EXPR_SUBLINK preserves DECIMAL scale/width across kNegDec/kAbsDec/kFloorDec/kCeilDec/kRoundDec.
+        assert_parity(
+            'r50274_scalar_sublink_decimal_scale_and_unary_kernels',
+            'SELECT '
+            '  -(SELECT sum(d18) FROM r50274_dec WHERE id = 1), '
+            '  abs(-(SELECT sum(d18) FROM r50274_dec WHERE id = 1)), '
+            '  floor((SELECT sum(d38) FROM r50274_dec WHERE id = 1)), '
+            '  ceil((SELECT sum(d38) FROM r50274_dec WHERE id = 2)), '
+            '  round((SELECT sum(d38) FROM r50274_dec WHERE id = 1)) '
+            'FROM r50274_dec WHERE id = 1;',
+            expect_yaap=True,
+            extra_setup=strict_setup,
+            workers_list=(1, 2),
+        )
+
+        # 2. 26e1bb2dde3a: Host NUMERIC functions matched by pg_proc C name (numeric_div_trunc, numeric_power, numeric_fac).
+        assert_parity(
+            'r50274_host_numeric_c_proc_names_scale_and_fallback',
+            'SELECT '
+            '  pg_catalog.div(d38, 1000::numeric), '
+            '  round(pg_catalog.power(d18, 2::numeric), 4), '
+            '  pg_catalog.gcd(d18, 4.12::numeric), '
+            '  pg_catalog.lcm(d18, 4.12::numeric), '
+            '  pg_catalog.sign(d38) '
+            'FROM r50274_dec ORDER BY id;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r50274_host_numeric_factorial_falls_back_cleanly',
+            'SELECT pg_catalog.factorial(id::bigint) FROM r50274_dec ORDER BY id;',
+            expect_yaap=False,
+            workers_list=(1,),
+        )
+
+        # 3. 92d59c109849: Unordered LIMIT peels non-gate PROJECTION after OpKind::LIMIT and forces single-worker order.
+        assert_parity(
+            'r50274_unordered_limit_peels_throwing_projection_and_runs_leader_only',
+            "SELECT pg_catalog.pg_get_serial_sequence(bad_seq, 'oid') "
+            "FROM r50274_blocks LIMIT 5;",
+            expect_yaap=True,
+            workers_list=(1, 4),
+        )
+
+        # 4. 5ee0d34dcf18: Multi-rel FROM with NOT NULL column IS NULL skips discarded unpulled LATERAL subquery permInfos.
+        assert_parity(
+            'r50274_multirel_notnull_is_null_skips_discarded_lateral_subquery_acl',
+            'SELECT subq_0.c0 '
+            'FROM r50274_nn AS ref_0, '
+            '     LATERAL (SELECT subconninfo AS c0 FROM pg_catalog.pg_subscription LIMIT 5) AS subq_0 '
+            'WHERE ref_0.nn_col IS NULL LIMIT 10;',
+            expect_yaap=True,
+            extra_setup=role_setup,
+            workers_list=(1, 2),
+        )
+        assert_error(
+            'r50274_multirel_where_false_still_checks_subquery_acl',
+            'SELECT subq_0.c0 '
+            'FROM r50274_nn AS ref_0, '
+            '     LATERAL (SELECT subconninfo AS c0 FROM pg_catalog.pg_subscription LIMIT 5) AS subq_0 '
+            'WHERE FALSE LIMIT 10;',
+            'permission denied for table pg_subscription',
+            expect_yaap=True,
+            extra_setup=role_setup,
+            workers_list=(1, 2),
+        )
+
+        # 5. 0b7869327ab1: Syntactically unreferenced window over a base-rel subquery with plan-time NULL/FALSE
+        #    is removed like PostgreSQL remove_unused_subquery_outputs so IS_DUMMY_REL short-circuits outer gates,
+        #    while syntactically referenced window outputs keep the WindowAgg pull-up barrier even after NULL folding.
+        assert_parity(
+            'r50274_unreferenced_window_over_plan_false_base_rel_short_circuits_onetime_gate',
+            "SELECT NULL AS c1 "
+            "FROM (SELECT max(NULL::text) OVER (PARTITION BY id ORDER BY id) AS w FROM r50274_nn WHERE NULL) s "
+            "WHERE pg_catalog.datemultirange() && "
+            "      pg_catalog.daterange('2026-01-01'::date, '2026-01-02'::date, "
+            "                           (SELECT bad_flags FROM r50274_nn ORDER BY id LIMIT 1));",
+            expect_yaap=True,
+            extra_setup=strict_setup,
+            workers_list=(1, 2),
+        )
+        assert_error(
+            'r50274_referenced_window_over_plan_false_base_rel_preserves_onetime_gate',
+            "SELECT COALESCE(s.w, 'fallback') AS c1 "
+            "FROM (SELECT max(NULL::text) OVER (PARTITION BY id ORDER BY id) AS w FROM r50274_nn WHERE NULL) s "
+            "WHERE pg_catalog.datemultirange() && "
+            "      pg_catalog.daterange('2026-01-01'::date, '2026-01-02'::date, "
+            "                           (SELECT bad_flags FROM r50274_nn ORDER BY id LIMIT 1));",
+            'invalid range bound flags',
+            expect_yaap=True,
+            extra_setup=strict_setup,
+            workers_list=(1, 2),
+        )
+
+        # 6. 49120f7dd418: Outer throwing WHERE predicate runs before LATERAL filter across LIMIT/DISTINCT barrier.
+        for lim_clause in ('LIMIT ALL', 'LIMIT 5'):
+            assert_error(
+                f'r50274_outer_throwing_where_before_lateral_{lim_clause.lower().replace(" ", "_")}',
+                f'SELECT NULL AS c4 '
+                f'FROM r50274_nn AS ref_0, '
+                f'     LATERAL (SELECT 1 FROM r50274_dec WHERE ref_0.nullable_val IS NULL {lim_clause}) AS subq_0 '
+                f'WHERE pg_catalog.int8range(NULL, NULL, ref_0.bad_flags) IS NULL;',
+                'invalid range bound flags',
+                expect_yaap=True,
+                extra_setup=strict_setup,
+                workers_list=(1, 2),
+            )
+        assert_error(
+            'r50274_outer_throwing_where_before_dummy_lateral_limit_all',
+            'SELECT NULL AS c4 '
+            'FROM r50274_nn AS ref_0, '
+            '     LATERAL (SELECT WHERE ref_0.nullable_val IS NULL LIMIT ALL) AS subq_0 '
+            'WHERE pg_catalog.int8range(NULL, NULL, ref_0.bad_flags) IS NULL;',
+            'invalid range bound flags',
+            expect_yaap=True,
+            extra_setup=strict_setup,
+            workers_list=(1, 2),
+        )
+
+        # 7. 7fed94f418d4: Linear-time RewriteToProducedBinding spine walk + JOIN_MARK mark_index correlation in CASE guard.
+        deep_expr = 's.v'
+        for i in range(12):
+            deep_expr = (
+                f'CASE WHEN ({deep_expr}) >= {i} '
+                f'THEN s.v + (SELECT min(v) FROM r50274_dim1 WHERE k <= {i + 1}) ELSE 0 END'
+            )
+        assert_parity(
+            'r50274_deep_produced_binding_spine_and_mark_guard_equi_yaap',
+            f'SELECT {deep_expr}, '
+            f'  max(s.v) OVER (PARTITION BY s.k ORDER BY s.k), '
+            f'  CASE WHEN \'abc\' ^@ '
+            f'       CASE WHEN EXISTS (SELECT 1 FROM r50274_dec WHERE id = s.k) '
+            f'            THEN (SELECT bad_flags FROM r50274_nn WHERE id = 1) '
+            f'            ELSE \'z\' END '
+            f'       THEN (SELECT sum(id) FROM r50274_dec) '
+            f'       ELSE (SELECT count(*) FROM r50274_fact) END '
+            f'FROM (SELECT DISTINCT k, v FROM r50274_dim1 WHERE k <= 5) s ORDER BY s.k;',
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+        assert_parity(
+            'r50274_mark_guard_non_equi_delegates_without_dangling_binding',
+            'SELECT s.k, '
+            '  CASE WHEN EXISTS (SELECT s.k FROM r50274_dec WHERE id = 1 LIMIT 5) '
+            '       THEN (SELECT bad_flags FROM r50274_nn WHERE id = 1) '
+            '       ELSE \'z\' END '
+            'FROM (SELECT DISTINCT k, v FROM r50274_dim1 WHERE k <= 5) s ORDER BY s.k;',
+            expect_yaap=None,
+            workers_list=(1, 2),
+        )
+
+        # 8. 98d7977e9798: FilterPushdown avoids pushing JOIN_SINGLE into JOIN_INNER arm containing CROSS_PRODUCT.
+        cp_sql = (
+            'SELECT count(*) '
+            'FROM (SELECT f.id, f.k1, f.k2, d1.v AS v1, d2.v AS v2 '
+            '      FROM r50274_dim1 d1 CROSS JOIN r50274_dim2 d2 '
+            '      INNER JOIN r50274_fact f ON f.k1 = d1.k AND f.k2 = d2.k) j '
+            'WHERE j.v1 >= COALESCE((SELECT min(id) FROM r50274_dec), 0);'
+        )
+        cp_exp = checked_sql(setup_prefix(workers=2, enabled=True) + f'EXPLAIN (COSTS OFF) {cp_sql}')
+        if 'CROSS_PRODUCT' in cp_exp:
+            raise AssertionError(f'r50274_single_join_preserves_join_order_cross_elimination kept CROSS_PRODUCT:\n{cp_exp}')
+        assert_parity(
+            'r50274_single_join_preserves_join_order_cross_elimination',
+            cp_sql,
+            expect_yaap=True,
+            workers_list=(1, 2),
+        )
+
+        # 9. 918f1bca4d9d: OR-guarded EXISTS wraps non-throwing JOIN_INNER in a single guard filter, extracts pure outer
+        #    predicates across <= 1-row uncorrelated JOIN_SINGLE onto FILTER(DELIM_GET), and caps inner join with LIMIT 1.
+        guarded_exists_sql = (
+            'SELECT count(*) FROM r50274_fact f '
+            'WHERE (f.k1 > 20) '
+            '   OR EXISTS ('
+            '        SELECT a.v, b.v '
+            '        FROM r50274_dim1 a INNER JOIN r50274_dim2 b ON TRUE '
+            '        WHERE (SELECT min(id) FROM r50274_dec) < b.v OR a.v IS NOT NULL'
+            '      );'
+        )
+        assert_parity(
+            'r50274_guarded_exists_pure_outer_predicates_caps_inner_limit_1',
+            guarded_exists_sql,
+            expect_yaap=True,
+            extra_setup=strict_setup,
+            workers_list=(1, 2),
+        )
+
+        # 10. 0e68c94fc041: Constant-NULL folding folds always-NULL safe window outputs and prunes correlated WINDOW sort.
+        win_null_sql = (
+            'SELECT count(*), max(sub.w1), max(sub.w2) '
+            'FROM r50274_dim1 o, '
+            '     LATERAL (SELECT max(NULL::text) OVER (PARTITION BY i.k ORDER BY o.v) AS w1, '
+            '                     lag(NULL::int, 1, NULL::int) OVER (PARTITION BY i.k ORDER BY o.v) AS w2 '
+            '              FROM r50274_dim2 i LIMIT 10) sub;'
+        )
+        win_null_exp = checked_sql(setup_prefix(workers=1, enabled=True, extra=strict_setup) + f'EXPLAIN (COSTS OFF) {win_null_sql}')
+        if 'WINDOW' in win_null_exp:
+            raise AssertionError(f'r50274_constant_null_window_pruned unexpectedly retained WINDOW:\n{win_null_exp}')
+        assert_parity(
+            'r50274_constant_null_window_pruned',
+            win_null_sql,
+            expect_yaap=True,
+            extra_setup=strict_setup,
+            workers_list=(1, 2),
+        )
+    finally:
+        run_sql(f'DROP ROLE IF EXISTS {unpriv_role};')
 
 
 if __name__ == '__main__':

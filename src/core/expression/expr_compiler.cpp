@@ -2594,6 +2594,27 @@ private:
 			}
 			if (ret_lt.id == LogicalTypeId::BPCHAR && ret_lt.IsSingleByteChar())
 				ret_lt.flags &= ~kFlagBpcharSingleByte;
+			if (child_ops.size() == 1 &&
+				child_ops[0].type.id == LogicalTypeId::DECIMAL &&
+				ret_lt.id == LogicalTypeId::DECIMAL)
+			{
+				const NativeKernelId kid = effective_bf.native_kernel_id;
+				if (kid == NativeKernelId::kNegDec || kid == NativeKernelId::kAbsDec)
+				{
+					ret_lt = child_ops[0].type;
+				}
+				else if ((kid == NativeKernelId::kFloorDec ||
+						  kid == NativeKernelId::kCeilDec ||
+						  kid == NativeKernelId::kRoundDec) &&
+						 ret_lt.scale == 0 &&
+						 child_ops[0].BankType() == PhysicalType::INT128 &&
+						 ret_lt.StoragePhysicalType() != PhysicalType::INT128)
+				{
+					const uint16_t saved_flags = ret_lt.flags;
+					ret_lt = LogicalType::Decimal(38, 0);
+					ret_lt.flags |= saved_flags;
+				}
+			}
 		}
 
 		const uint16_t dst_slot = AllocScratchSlot();

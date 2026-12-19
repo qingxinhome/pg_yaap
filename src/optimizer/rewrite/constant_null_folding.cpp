@@ -2,10 +2,12 @@
 
 #include "optimizer/analysis/binding_analysis.hpp"
 #include "optimizer/analysis/expression_properties.hpp"
+#include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/output_schema.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -1104,6 +1106,219 @@ FoldConstantNullExpressionsInSubtree(LogicalOperator *op,
 		FoldConstantNullExpressionsInSubtree(ch.get(), unsafe_single_tables);
 }
 
+bool
+IsAlwaysNullSafeWindowExpr(const LogicalWindow &win, const WindowExprNode &we) noexcept
+{
+	if (win.rank_limit != 0 || !we.return_type.IsValid() || WindowClausesMayThrow(win))
+		return false;
+	const bool has_range_offset =
+		(we.frame_mode == WindowFrameMode::RANGE) &&
+		(we.frame_start == WindowFrameBound::OFFSET_PRECEDING ||
+		 we.frame_start == WindowFrameBound::OFFSET_FOLLOWING ||
+		 we.frame_end == WindowFrameBound::OFFSET_PRECEDING ||
+		 we.frame_end == WindowFrameBound::OFFSET_FOLLOWING);
+	if (has_range_offset || we.start_offset < 0 || we.end_offset < 0)
+		return false;
+	if (!IsGuaranteedNonThrowingOptimizerExpr(we.filter_expr.get()))
+		return false;
+	if (we.args.empty() || !IsNullConstantExpr(we.args[0].get()))
+		return false;
+	switch (we.kind)
+	{
+		case WindowFunctionKind::MIN:
+		case WindowFunctionKind::MAX:
+		case WindowFunctionKind::SUM:
+		case WindowFunctionKind::AVG:
+		case WindowFunctionKind::FIRST_VALUE:
+		case WindowFunctionKind::LAST_VALUE:
+			return we.args.size() == 1;
+		case WindowFunctionKind::LAG:
+		case WindowFunctionKind::LEAD:
+			if (we.args.size() >= 2 &&
+				!IsNullConstantExpr(we.args[1].get()) &&
+				!IsGuaranteedNonThrowingOptimizerExpr(we.args[1].get()))
+			{
+				return false;
+			}
+			if (we.args.size() >= 3 && !IsNullConstantExpr(we.args[2].get()))
+				return false;
+			return we.args.size() <= 3;
+		default:
+			return false;
+	}
+}
+
+void
+CollectNullConstantWindowOutputs(
+	const LogicalOperator *op,
+	const std::set<size_t> &unsafe_single_tables,
+	std::map<std::pair<size_t, size_t>, core::LogicalType> &out)
+{
+	if (!op)
+		return;
+	if (op->type == LogicalOperatorType::LOGICAL_WINDOW)
+	{
+		const auto *win = static_cast<const LogicalWindow *>(op);
+		if (unsafe_single_tables.count(win->table_index.index) == 0 &&
+			win->rank_limit == 0 &&
+			!WindowClausesMayThrow(*win))
+		{
+			for (size_t idx = 0; idx < win->window_exprs.size(); ++idx)
+			{
+				if (IsAlwaysNullSafeWindowExpr(*win, win->window_exprs[idx]))
+				{
+					out[{win->table_index.index, idx}] = win->window_exprs[idx].return_type;
+				}
+			}
+		}
+	}
+	for (const auto &ch : op->children)
+		CollectNullConstantWindowOutputs(ch.get(), unsafe_single_tables, out);
+}
+
+bool
+ReplaceWindowColumnRefsInExpr(
+	std::unique_ptr<Expression> &expr,
+	const std::map<std::pair<size_t, size_t>, core::LogicalType> &null_win_outputs)
+{
+	if (!expr)
+		return false;
+	switch (expr->type)
+	{
+		case ExpressionType::BOUND_COLUMN_REF: {
+			const auto *cr = static_cast<const BoundColumnRefExpression *>(expr.get());
+			auto it = null_win_outputs.find(
+				{cr->binding.table_index.index, cr->binding.column_index.index});
+			if (it != null_win_outputs.end())
+			{
+				const core::LogicalType lt =
+					cr->return_type.IsValid() ? cr->return_type : it->second;
+				expr = MakeFoldedConst(core::Value::Null(lt), /*runtime_derived=*/true);
+				return true;
+			}
+			return false;
+		}
+		case ExpressionType::BOUND_CAST:
+			return ReplaceWindowColumnRefsInExpr(
+				static_cast<BoundCastExpression *>(expr.get())->child, null_win_outputs);
+		case ExpressionType::BOUND_CONJUNCTION: {
+			bool changed = false;
+			for (auto &ch : static_cast<BoundConjunctionExpression *>(expr.get())->children)
+				changed |= ReplaceWindowColumnRefsInExpr(ch, null_win_outputs);
+			return changed;
+		}
+		case ExpressionType::BOUND_CASE: {
+			auto *c = static_cast<BoundCaseExpression *>(expr.get());
+			bool changed = false;
+			for (auto &chk : c->case_checks)
+			{
+				changed |= ReplaceWindowColumnRefsInExpr(chk.when_expr, null_win_outputs);
+				changed |= ReplaceWindowColumnRefsInExpr(chk.then_expr, null_win_outputs);
+			}
+			changed |= ReplaceWindowColumnRefsInExpr(c->else_expr, null_win_outputs);
+			return changed;
+		}
+		case ExpressionType::BOUND_FUNCTION: {
+			auto *fn = static_cast<BoundFunctionExpression *>(expr.get());
+			bool changed = false;
+			for (auto &ch : fn->children)
+				changed |= ReplaceWindowColumnRefsInExpr(ch, null_win_outputs);
+			changed |= ReplaceWindowColumnRefsInExpr(fn->filter_expr, null_win_outputs);
+			return changed;
+		}
+		case ExpressionType::BOUND_AGGREGATE: {
+			auto *agg = static_cast<BoundAggregateExpression *>(expr.get());
+			bool changed = false;
+			for (auto &ch : agg->children)
+				changed |= ReplaceWindowColumnRefsInExpr(ch, null_win_outputs);
+			changed |= ReplaceWindowColumnRefsInExpr(agg->filter_expr, null_win_outputs);
+			for (auto &ok : agg->order_by)
+				changed |= ReplaceWindowColumnRefsInExpr(ok.expr, null_win_outputs);
+			for (auto &da : agg->direct_args)
+				changed |= ReplaceWindowColumnRefsInExpr(da, null_win_outputs);
+			return changed;
+		}
+		default:
+			return false;
+	}
+}
+
+bool
+ReplaceWindowColumnRefsInSubtree(
+	LogicalOperator *op,
+	const std::map<std::pair<size_t, size_t>, core::LogicalType> &null_win_outputs)
+{
+	if (!op)
+		return false;
+	bool changed = false;
+	switch (op->type)
+	{
+		case LogicalOperatorType::LOGICAL_FILTER:
+			for (auto &e : static_cast<LogicalFilter *>(op)->expressions)
+				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			break;
+		case LogicalOperatorType::LOGICAL_GET:
+			for (auto &e : static_cast<LogicalGet *>(op)->filters)
+				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			break;
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			for (auto &e : static_cast<LogicalProjection *>(op)->expressions)
+				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+			for (auto &e : static_cast<LogicalComparisonJoin *>(op)->conditions)
+				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			break;
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			auto *agg = static_cast<LogicalAggregate *>(op);
+			for (auto &e : agg->groups)
+				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			for (auto &e : agg->expressions)
+				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_ORDER:
+			for (auto &node : static_cast<LogicalOrder *>(op)->orders)
+				changed |= ReplaceWindowColumnRefsInExpr(node.expression, null_win_outputs);
+			break;
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			for (auto &e : static_cast<LogicalDistinct *>(op)->expressions)
+				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			break;
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			auto *win = static_cast<LogicalWindow *>(op);
+			for (auto &e : win->partitions)
+				changed |= ReplaceWindowColumnRefsInExpr(e, null_win_outputs);
+			for (auto &node : win->orders)
+				changed |= ReplaceWindowColumnRefsInExpr(node.expression, null_win_outputs);
+			for (auto &wexpr : win->window_exprs)
+			{
+				for (auto &arg : wexpr.args)
+					changed |= ReplaceWindowColumnRefsInExpr(arg, null_win_outputs);
+				changed |= ReplaceWindowColumnRefsInExpr(wexpr.filter_expr, null_win_outputs);
+			}
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_LIMIT: {
+			auto *lim = static_cast<LogicalLimit *>(op);
+			changed |= ReplaceWindowColumnRefsInExpr(lim->limit_count, null_win_outputs);
+			changed |= ReplaceWindowColumnRefsInExpr(lim->limit_offset, null_win_outputs);
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_EXPAND_ROWS:
+			changed |= ReplaceWindowColumnRefsInExpr(
+				static_cast<LogicalExpandRows *>(op)->repeat_count, null_win_outputs);
+			break;
+		default:
+			break;
+	}
+	for (auto &ch : op->children)
+		changed |= ReplaceWindowColumnRefsInSubtree(ch.get(), null_win_outputs);
+	return changed;
+}
+
 }  // namespace
 
 void
@@ -1121,6 +1336,10 @@ FoldConstantNullExpressionsInPlan(LogicalOperator *op)
 	std::set<size_t> unsafe_single_tables;
 	CollectUnsafeSingleJoinTables(op, unsafe_single_tables);
 	FoldConstantNullExpressionsInSubtree(op, unsafe_single_tables);
+	std::map<std::pair<size_t, size_t>, core::LogicalType> null_win_outputs;
+	CollectNullConstantWindowOutputs(op, unsafe_single_tables, null_win_outputs);
+	if (!null_win_outputs.empty() && ReplaceWindowColumnRefsInSubtree(op, null_win_outputs))
+		FoldConstantNullExpressionsInSubtree(op, unsafe_single_tables);
 }
 
 void
